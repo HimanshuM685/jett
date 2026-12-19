@@ -32,7 +32,7 @@
 
 ## Run it
 
-Prerequisites: Rust 1.82+, Node 22+, `openssl`, `python3`. For a real paid run also the [Stellar CLI](https://developers.stellar.org/docs/tools/cli) (any recent version) and a facilitator API key. Optional: [llama.cpp](https://github.com/ggml-org/llama.cpp) for a real model.
+Prerequisites: Rust 1.87+, Node 22+, `openssl`, `python3`. For a real paid run also the [Stellar CLI](https://developers.stellar.org/docs/tools/cli) (any recent version) and a facilitator API key. Optional: [llama.cpp](https://github.com/ggml-org/llama.cpp) for a real model.
 
 ### 1. Free local run (no wallet)
 
@@ -72,7 +72,7 @@ Coordinator (secrets go in `.env`, which is git-ignored; see [.env.example](.env
 | `JETT_PRICE_PER_1K_TOKENS` | no | `1000` | Asset base units per 1000 reserved tokens (testnet USDC: 7 decimals, so 1000 = 0.0001 USDC). |
 | `JETT_NETWORK` / `JETT_ASSET` | no | `stellar:testnet` / testnet USDC contract | |
 | `JETT_FACILITATOR_URL` | no | OpenZeppelin testnet | |
-| `JETT_JOB_TIMEOUT_SECS` | no | `120` | Per-attempt job timeout. |
+| `JETT_JOB_TIMEOUT_SECS` | no | `120` | Per-attempt job timeout, sent to nodes with each job. Payment signatures stay valid for 3 times this plus 120s. |
 | `JETT_ADDR` | no | `127.0.0.1:8787` | Bind address. Plain HTTP: put TLS in front of any public bind. |
 | `JETT_PUBLIC_URL` | no | `http://127.0.0.1:8787` | Used in the 402's `resource.url`. |
 | `JETT_DEV_FREE` | no | off | `1` disables payment. Never on a public host. |

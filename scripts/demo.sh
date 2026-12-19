@@ -23,8 +23,8 @@ if [ "${JETT_DEV_FREE:-0}" != "1" ]; then
   if [ -z "${STELLAR_SECRET:-}" ]; then
     STELLAR_SECRET="$(stellar keys secret "${STELLAR_IDENTITY:-agent-1}")" \
       || { echo "No STELLAR_SECRET and no stellar identity '${STELLAR_IDENTITY:-agent-1}'. See examples/README.md" >&2; exit 1; }
-    export STELLAR_SECRET
   fi
+  export -n STELLAR_SECRET   # only pay.mjs gets it, not cargo, npm or the servers
 fi
 
 PIDS=()
@@ -46,9 +46,9 @@ grep -q joined "$LOGS/coordinator.log" || { echo "node did not join" >&2; cat "$
 echo "coordinator up, receipt pubkey: $(curl -s "$JETT_URL/pubkey")"
 if [ "${JETT_DEV_FREE:-0}" = "1" ]; then
   curl -s "$JETT_URL/v1/chat/completions" -H 'content-type: application/json' \
-    -d '{"model":"mock","messages":[{"role":"user","content":"hello jett"}]}' | tee "$LOGS/response.json"; echo
+    -d '{"messages":[{"role":"user","content":"hello jett"}]}' | tee "$LOGS/response.json"; echo
   node examples/verify_receipt.mjs "$LOGS/response.json" "$JETT_URL"
 else
-  node examples/pay.mjs "${1:-Say hello in five words.}"
+  STELLAR_SECRET="$STELLAR_SECRET" node examples/pay.mjs "${1:-Say hello in five words.}"
 fi
 echo "logs: $LOGS"

@@ -2,7 +2,8 @@ services:
   coordinator:
     build: { context: ., target: coordinator }
     restart: unless-stopped
-    init: true                  # forwards SIGTERM so `docker stop` is instant
+    init: true                  # forwards SIGTERM; the coordinator then finishes requests in flight
+    stop_grace_period: 8m       # 3 attempts x JETT_JOB_TIMEOUT_SECS (120) + 2m to settle; raise together
     env_file: .env
     environment:
       JETT_ADDR: 0.0.0.0:8787

@@ -2,7 +2,7 @@
 //! OpenAI-compatible server (llama.cpp `llama-server`).
 //! ponytail: non-streaming, no model download/attestation yet.
 use futures_util::{SinkExt, StreamExt};
-use jett_proto::{Hello, Job, JobResult, ToNode};
+use jett_proto::{Hello, Job, JobResult, ToNode, MAX_RESULT_BYTES};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -43,11 +43,7 @@ async fn main() {
         eprintln!("error: JETT_MODEL must be non-empty and JETT_CAPACITY between 1 and 64");
         std::process::exit(2);
     }
-    // Bounded: a hung local server fails the job instead of stalling the node forever.
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(110))
-        .build()
-        .unwrap();
+    let http = reqwest::Client::new(); // each job sets its own timeout, see `forward`
     loop {
         if let Err(e) = run(&cfg, &http).await {
             eprintln!("disconnected: {e}");
@@ -97,7 +93,7 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
                                 let _permit = sem.acquire_owned().await;
                                 let res = forward(&http, &local, job).await;
                                 tasks2.lock().unwrap().remove(&res.id);
-                                let _ = out.send(serde_json::to_string(&res).unwrap());
+                                let _ = out.send(encode(res));
                             });
                             t.insert(id, h.abort_handle());
                         }
@@ -128,6 +124,21 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
     result
 }
 
+/// Serialize a result. An oversized one would make the coordinator drop this node, so fail it.
+fn encode(res: JobResult) -> String {
+    let s = serde_json::to_string(&res).unwrap();
+    if s.len() <= MAX_RESULT_BYTES {
+        return s;
+    }
+    let body = json!({"error": "result too large"});
+    serde_json::to_string(&JobResult {
+        id: res.id,
+        ok: false,
+        body,
+    })
+    .unwrap()
+}
+
 async fn forward(http: &reqwest::Client, local: &str, job: Job) -> JobResult {
     let id = job.id;
     let fail = |id: String, e: String| JobResult {
@@ -135,7 +146,16 @@ async fn forward(http: &reqwest::Client, local: &str, job: Job) -> JobResult {
         ok: false,
         body: json!({"error": e}),
     };
-    match http.post(local).json(&job.body).send().await {
+    // Bounded: a hung local server fails the job instead of stalling the node forever. The
+    // coordinator normally cancels first; this is the backstop.
+    let timeout = Duration::from_secs(job.timeout_secs.unwrap_or(110));
+    match http
+        .post(local)
+        .timeout(timeout)
+        .json(&job.body)
+        .send()
+        .await
+    {
         Ok(r) => {
             let ok = r.status().is_success();
             match r.json::<Value>().await {
@@ -144,5 +164,22 @@ async fn forward(http: &reqwest::Client, local: &str, job: Job) -> JobResult {
             }
         }
         Err(e) => fail(id, e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn oversized_result_becomes_a_small_failure() {
+        let res = |n| JobResult {
+            id: "j".into(),
+            ok: true,
+            body: json!("x".repeat(n)),
+        };
+        let back = |s: String| serde_json::from_str::<JobResult>(&s).unwrap();
+        assert!(back(encode(res(10))).ok);
+        let big = back(encode(res(MAX_RESULT_BYTES)));
+        assert!(!big.ok && big.id == "j");
     }
 }

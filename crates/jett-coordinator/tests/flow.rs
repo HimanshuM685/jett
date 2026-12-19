@@ -9,9 +9,16 @@ use serde_json::{json, Value};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
+};
+use stellar_xdr::{
+    AccountId, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp, Limits, Memo,
+    MuxedAccount, Operation, OperationBody, Preconditions, PublicKey, ScAddress, ScVal,
+    SequenceNumber, SorobanAddressCredentials, SorobanAuthorizationEntry,
+    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, Transaction,
+    TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
 };
 use tokio_tungstenite::{
     connect_async,
@@ -31,25 +38,44 @@ struct Fac {
     verify: AtomicUsize,
     settle: AtomicUsize,
     invalid: AtomicBool,
+    /// When set, every call answers with this status and body.
+    verify_as: Mutex<Option<(u16, Value)>>,
+    settle_as: Mutex<Option<(u16, Value)>>,
+    settle_delay_ms: AtomicUsize,
 }
 
 async fn start_fac() -> (String, Arc<Fac>) {
-    use axum::{extract::State, routing::post, Json, Router};
+    use axum::{
+        extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router,
+    };
+    let canned = |m: &Mutex<Option<(u16, Value)>>| {
+        m.lock()
+            .unwrap()
+            .clone()
+            .map(|(s, b)| (StatusCode::from_u16(s).unwrap(), Json(b)).into_response())
+    };
     let fac = Arc::new(Fac::default());
     let app = Router::new()
-        .route("/verify", post(|State(f): State<Arc<Fac>>, Json(b): Json<Value>| async move {
+        .route("/verify", post(move |State(f): State<Arc<Fac>>, Json(b): Json<Value>| async move {
             f.verify.fetch_add(1, SeqCst);
             assert_eq!(b["x402Version"], 2);
             assert!(b["paymentPayload"].is_object() && b["paymentRequirements"].is_object());
+            if let Some(r) = canned(&f.verify_as) {
+                return r;
+            }
             if f.invalid.load(SeqCst) {
-                Json(json!({"isValid": false, "invalidReason": "invalid_exact_stellar_payload_signature"}))
+                Json(json!({"isValid": false, "invalidReason": "invalid_exact_stellar_payload_signature"})).into_response()
             } else {
-                Json(json!({"isValid": true, "payer": "GPAYER"}))
+                Json(json!({"isValid": true, "payer": "GPAYER"})).into_response()
             }
         }))
-        .route("/settle", post(|State(f): State<Arc<Fac>>| async move {
+        .route("/settle", post(move |State(f): State<Arc<Fac>>| async move {
             f.settle.fetch_add(1, SeqCst);
-            Json(json!({"success": true, "transaction": "abc123", "network": "stellar:testnet", "payer": "GPAYER"}))
+            tokio::time::sleep(Duration::from_millis(f.settle_delay_ms.load(SeqCst) as u64)).await;
+            if let Some(r) = canned(&f.settle_as) {
+                return r;
+            }
+            Json(json!({"success": true, "transaction": "abc123", "network": "stellar:testnet", "payer": "GPAYER"})).into_response()
         }))
         .with_state(fac.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -97,7 +123,12 @@ async fn start(fac_url: Option<&str>, timeout_ms: u64) -> Env {
 // ---- fake node ----
 #[derive(Clone)]
 enum Mode {
-    Reply { content: String, total_tokens: i64 },
+    Reply {
+        content: String,
+        total_tokens: i64,
+    },
+    /// Answer with exactly this body.
+    Raw(Value),
     Fail,
     Drop,
     Hang,
@@ -146,6 +177,11 @@ async fn fake_node(e: &Env, model: &str, mode: Mode) -> Counters {
                             ok: true,
                             body: json!({"choices": [{"message": {"content": content}}], "usage": {"total_tokens": total_tokens}}),
                         },
+                        Mode::Raw(body) => JobResult {
+                            id: job.id,
+                            ok: true,
+                            body: body.clone(),
+                        },
                         Mode::Fail => JobResult {
                             id: job.id,
                             ok: false,
@@ -193,13 +229,59 @@ fn decode(h: &str) -> Value {
     serde_json::from_slice(&STANDARD.decode(h).unwrap()).unwrap()
 }
 
+/// A transfer envelope whose auth nonce is derived from `nonce`. `fee` only changes the envelope
+/// around the signed auth entry, as a caller re-wrapping one payment would.
+fn envelope(nonce: &str, fee: u32) -> String {
+    let nonce = nonce
+        .bytes()
+        .fold(7i64, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
+    let payer = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([1; 32]))));
+    let call = InvokeContractArgs {
+        contract_address: ScAddress::Contract(stellar_xdr::ContractId(Hash([2; 32]))),
+        function_name: "transfer".try_into().unwrap(),
+        args: Default::default(),
+    };
+    let auth = SorobanAuthorizationEntry {
+        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+            address: payer,
+            nonce,
+            signature_expiration_ledger: 1,
+            signature: ScVal::Void,
+        }),
+        root_invocation: SorobanAuthorizedInvocation {
+            function: SorobanAuthorizedFunction::ContractFn(call.clone()),
+            sub_invocations: Default::default(),
+        },
+    };
+    let op = Operation {
+        source_account: None,
+        body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+            host_function: HostFunction::InvokeContract(call),
+            auth: vec![auth].try_into().unwrap(),
+        }),
+    };
+    let env = TransactionEnvelope::Tx(TransactionV1Envelope {
+        tx: Transaction {
+            source_account: MuxedAccount::Ed25519(Uint256([3; 32])),
+            fee,
+            seq_num: SequenceNumber(1),
+            cond: Preconditions::None,
+            memo: Memo::None,
+            operations: vec![op].try_into().unwrap(),
+            ext: TransactionExt::V0,
+        },
+        signatures: Default::default(),
+    });
+    STANDARD.encode(env.to_xdr(Limits::none()).unwrap())
+}
+
 /// Build a fake-but-well-formed payment for whatever the 402 asked for.
 fn signature(pr: &Value, nonce: &str, amount_override: Option<&str>) -> String {
     let mut accepted = pr["accepts"][0].clone();
     if let Some(a) = amount_override {
         accepted["amount"] = json!(a);
     }
-    let payload = json!({"x402Version": 2, "resource": pr["resource"], "accepted": accepted, "payload": {"transaction": nonce}});
+    let payload = json!({"x402Version": 2, "resource": pr["resource"], "accepted": accepted, "payload": {"transaction": envelope(nonce, 100)}});
     STANDARD.encode(payload.to_string())
 }
 
@@ -546,7 +628,7 @@ async fn caller_cannot_widen_the_work_a_node_does() {
     while e.hub.node_count() == 0 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let evil = json!({"model": "m", "stream": true, "max_tokens": 99999, "n": 8, "n_predict": 99999, "grammar": "x", "logit_bias": {"1": 5}, "messages": []});
+    let evil = json!({"model": "m", "stream": true, "max_tokens": 99999, "n": 8, "n_predict": 99999, "grammar": "x", "logit_bias": {"1": 5}, "response_format": {"type": "json_object"}, "json_schema": {}, "logprobs": true, "top_logprobs": 200, "n_probs": 9, "ignore_eos": true, "min_tokens": 9, "max_completion_tokens": 9, "temperature": 0.5, "messages": []});
     let body: Value = e
         .http
         .post(url(&e))
@@ -560,9 +642,11 @@ async fn caller_cannot_widen_the_work_a_node_does() {
     let seen = &body["seen"];
     assert_eq!(seen["stream"], false);
     assert_eq!(seen["max_tokens"], 4096);
-    for k in ["n", "n_predict", "grammar", "logit_bias"] {
-        assert!(seen.get(k).is_none(), "{k} leaked");
-    }
+    let keys: Vec<_> = seen.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        ["max_tokens", "messages", "model", "stream", "temperature"]
+    );
 }
 
 #[tokio::test]
@@ -577,4 +661,198 @@ async fn bad_json_and_bad_node_token_are_rejected() {
     req.headers_mut()
         .insert("authorization", HeaderValue::from_static("Bearer wrong"));
     assert!(connect_async(req).await.is_err());
+}
+
+/// Like `pay`, but for any request body.
+async fn pay_for(e: &Env, nonce: &str, body: &Value) -> reqwest::Response {
+    let r = e.http.post(url(e)).json(body).send().await.unwrap();
+    let pr = decode(r.headers()["payment-required"].to_str().unwrap());
+    e.http
+        .post(url(e))
+        .header("payment-signature", signature(&pr, nonce, None))
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn rewrapped_payment_is_still_a_replay() {
+    let (fu, fac) = start_fac().await;
+    let e = start(Some(&fu), 2000).await;
+    let node = fake_node(&e, "m", reply("hello")).await;
+    assert_eq!(pay(&e, "wrap").await.status(), 200);
+    let pr = payment_required(&e).await;
+    let base = decode(&signature(&pr, "wrap", None));
+    let mut extra_key = base.clone();
+    extra_key["x"] = json!(1);
+    let mut new_envelope = base;
+    new_envelope["payload"]["transaction"] = json!(envelope("wrap", 101));
+    for p in [extra_key, new_envelope] {
+        let r = e
+            .http
+            .post(url(&e))
+            .header("payment-signature", STANDARD.encode(p.to_string()))
+            .json(&chat_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 402);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"], "payment already used");
+    }
+    assert_eq!(node.jobs.load(SeqCst), 1);
+    assert_eq!(fac.settle.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn payment_without_a_parsable_transaction_is_rejected() {
+    let (fu, fac) = start_fac().await;
+    let e = start(Some(&fu), 2000).await;
+    let pr = payment_required(&e).await;
+    let mut p = decode(&signature(&pr, "x", None));
+    p["payload"]["transaction"] = json!("AAAA");
+    let r = e
+        .http
+        .post(url(&e))
+        .header("payment-signature", STANDARD.encode(p.to_string()))
+        .json(&chat_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(fac.verify.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn signature_lifetime_covers_every_attempt_plus_settlement() {
+    let (fu, _) = start_fac().await;
+    let e = start(Some(&fu), 100_000).await;
+    let pr = payment_required(&e).await;
+    assert!(pr["accepts"][0]["maxTimeoutSeconds"].as_u64().unwrap() > 3 * 100);
+}
+
+#[tokio::test]
+async fn settle_failures_are_told_apart() {
+    // (facilitator status, body, status for the caller, tx hash passed on, payment reusable)
+    let hash = json!({"success": false, "transaction": "h1", "errorReason": "not_confirmed"});
+    let refused = json!({"success": false, "transaction": "", "errorReason": "bad_sim"});
+    let cases = [
+        (200, hash, 424, json!("h1"), false),
+        (500, json!({"error": "oops"}), 424, Value::Null, false),
+        (200, refused.clone(), 402, Value::Null, false),
+        (400, refused, 402, Value::Null, false),
+        (429, json!({"error": "slow down"}), 502, Value::Null, true),
+        (401, json!({"success": false}), 502, Value::Null, true),
+    ];
+    for (fac_status, fac_body, want, tx, reusable) in cases {
+        let (fu, fac) = start_fac().await;
+        let e = start(Some(&fu), 2000).await;
+        fake_node(&e, "m", reply("hello")).await;
+        *fac.settle_as.lock().unwrap() = Some((fac_status, fac_body.clone()));
+        let r = pay(&e, "s").await;
+        assert_eq!(r.status(), want, "{fac_status} {fac_body}");
+        assert_eq!(r.headers().contains_key("payment-required"), want == 402);
+        assert_eq!(r.json::<Value>().await.unwrap()["x402_tx"], tx);
+        *fac.settle_as.lock().unwrap() = None;
+        let again = if reusable { 200 } else { 402 };
+        assert_eq!(
+            pay(&e, "s").await.status(),
+            again,
+            "{fac_status} {fac_body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_verify_is_not_blamed_on_the_payment() {
+    let (fu, fac) = start_fac().await;
+    let e = start(Some(&fu), 2000).await;
+    *fac.verify_as.lock().unwrap() = Some((429, json!({"error": "rate limited"})));
+    assert_eq!(pay(&e, "rl").await.status(), 502);
+}
+
+#[tokio::test]
+async fn empty_answers_are_never_settled_but_tool_calls_are() {
+    let (fu, fac) = start_fac().await;
+    let empty = [
+        json!({"choices": []}),
+        json!({"choices": [{"message": {"content": ""}}]}),
+        json!({"choices": [{"message": {"content": null, "reasoning_content": "hm"}}]}),
+    ];
+    for body in empty {
+        let e = start(Some(&fu), 2000).await;
+        fake_node(&e, "m", Mode::Raw(body)).await;
+        assert_eq!(pay(&e, "e").await.status(), 502);
+    }
+    assert_eq!(fac.settle.load(SeqCst), 0);
+    let e = start(Some(&fu), 2000).await;
+    let call = json!({"choices": [{"message": {"content": null, "tool_calls": [{"id": "1"}]}}]});
+    fake_node(&e, "m", Mode::Raw(call)).await;
+    assert_eq!(pay(&e, "t").await.status(), 200);
+}
+
+#[tokio::test]
+async fn node_usage_cannot_corrupt_the_receipt() {
+    let tokens = |usage: Value| async move {
+        let e = start(None, 2000).await;
+        let body = json!({"choices": [{"message": {"content": "hi"}}], "usage": usage});
+        fake_node(&e, "m", Mode::Raw(body)).await;
+        let r = e.http.post(url(&e)).json(&chat_body()).send().await;
+        let v: Value = r.unwrap().json().await.unwrap();
+        v["jett_receipt"]["fields"]["tokens"].as_i64().unwrap()
+    };
+    let honest = tokens(json!({"completion_tokens": 20})).await;
+    // the prompt inside total_tokens is not counted twice
+    let total_only = json!({"prompt_tokens": 500, "total_tokens": 520});
+    assert_eq!(tokens(total_only).await, honest);
+    // overflow attempts end up at the reservation (honest + the 30 unused of max_tokens 50)
+    let huge = tokens(json!({"completion_tokens": i64::MAX})).await;
+    assert_eq!(huge, honest + 30);
+    assert!(tokens(json!({"completion_tokens": i64::MIN})).await > 0);
+    let wrap = json!({"total_tokens": i64::MIN, "prompt_tokens": i64::MAX});
+    assert!(tokens(wrap).await > 0);
+}
+
+#[tokio::test]
+async fn slot_is_free_while_the_payment_settles() {
+    let (fu, fac) = start_fac().await;
+    let e = start(Some(&fu), 2000).await;
+    fake_node(&e, "m", reply("hello")).await; // capacity 4
+    fac.settle_delay_ms.store(1000, SeqCst);
+    let first = futures_util::future::join_all(["a", "b", "c", "d"].map(|n| pay(&e, n)));
+    let fifth = async {
+        while fac.settle.load(SeqCst) < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        pay(&e, "e").await
+    };
+    let (first, fifth) = tokio::join!(first, fifth);
+    assert!(first.iter().all(|r| r.status() == 200));
+    assert_eq!(fifth.status(), 200);
+}
+
+#[tokio::test]
+async fn max_completion_tokens_sets_the_price_and_the_limit() {
+    let (fu, _) = start_fac().await;
+    let e = start(Some(&fu), 2000).await;
+    let body = json!({"max_completion_tokens": 50, "messages": []});
+    let r = e.http.post(url(&e)).json(&body).send().await.unwrap();
+    let pr = decode(r.headers()["payment-required"].to_str().unwrap());
+    let amount: u64 = pr["accepts"][0]["amount"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((50..150).contains(&amount), "{amount}");
+}
+
+#[tokio::test]
+async fn receipt_names_the_serving_model_when_the_caller_did_not() {
+    let (fu, _) = start_fac().await;
+    let e = start(Some(&fu), 2000).await;
+    fake_node(&e, "llama-8b", reply("hello")).await;
+    let r = pay_for(&e, "nomodel", &json!({"max_tokens": 50, "messages": []})).await;
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["jett_receipt"]["fields"]["model"], "llama-8b");
 }

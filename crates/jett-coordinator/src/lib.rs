@@ -17,7 +17,7 @@ use axum::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
-use jett_proto::{Hello, Job, JobResult, ToNode};
+use jett_proto::{Hello, Job, JobResult, ToNode, MAX_RESULT_BYTES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,18 +30,29 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
-use x402::Fail;
+use x402::{Fail, PaymentKey, Settlement};
 
 const DEFAULT_MAX_TOKENS: i64 = 1024;
 const MAX_TOKENS_CAP: i64 = 4096;
 const MAX_ATTEMPTS: usize = 3;
-/// Request fields a caller must not use to make a node work more than we priced.
-const STRIPPED_FIELDS: [&str; 5] = [
-    "n",
-    "n_predict",
-    "grammar",
-    "logit_bias",
-    "max_completion_tokens",
+/// The only request fields forwarded to a node. Anything else could make it work more than we
+/// priced (`n`, `grammar`, `response_format`, `logprobs`, `ignore_eos`, ...).
+/// `max_tokens` and `stream` are set by us.
+const FORWARDED_FIELDS: [&str; 14] = [
+    "messages",
+    "model",
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "stop",
+    "seed",
+    "presence_penalty",
+    "frequency_penalty",
+    "repeat_penalty",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
 ];
 pub const TESTNET_USDC: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 pub const TESTNET_FACILITATOR: &str = "https://channels.openzeppelin.com/x402/testnet";
@@ -167,9 +178,9 @@ pub struct Hub {
     nodes: Mutex<HashMap<String, Node>>,
     /// job id -> (node it was sent to, reply channel)
     pending: Mutex<HashMap<String, (String, oneshot::Sender<JobResult>)>>,
-    /// sha256 of PAYMENT-SIGNATURE values that are in flight or settled (replay guard).
+    /// Payments that are in flight or went to settlement (replay guard).
     /// ponytail: grows with paid requests; prune by expiry (maxTimeoutSeconds) if it matters.
-    used_payments: Mutex<HashSet<String>>,
+    used_payments: Mutex<HashSet<PaymentKey>>,
     rr: AtomicUsize,
 }
 pub type S = Arc<Hub>;
@@ -224,7 +235,10 @@ async fn node_ws(ws: WebSocketUpgrade, State(h): State<S>, headers: HeaderMap) -
     if !ok {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    ws.on_upgrade(move |s| handle_node(s, h)).into_response()
+    ws.max_message_size(MAX_RESULT_BYTES)
+        .max_frame_size(MAX_RESULT_BYTES)
+        .on_upgrade(move |s| handle_node(s, h))
+        .into_response()
 }
 
 async fn handle_node(sock: WebSocket, h: S) {
@@ -316,18 +330,22 @@ impl Drop for Dispatch {
 /// Marks a payment as used. If we never attempted settlement the caller may retry with it.
 struct PayGuard {
     h: S,
-    digest: String,
+    keys: Vec<PaymentKey>,
     settled: bool,
 }
 impl Drop for PayGuard {
     fn drop(&mut self) {
         if !self.settled {
-            self.h.used_payments.lock().unwrap().remove(&self.digest);
+            let mut used = self.h.used_payments.lock().unwrap();
+            for k in &self.keys {
+                used.remove(k);
+            }
         }
     }
 }
 
-type Pick = Result<(String, mpsc::UnboundedSender<ToNode>), (StatusCode, &'static str)>;
+/// (node id, the model it registered, its job channel)
+type Pick = Result<(String, String, mpsc::UnboundedSender<ToNode>), (StatusCode, &'static str)>;
 
 /// Least-loaded node serving `model`, round-robin among ties; marks a slot busy.
 fn pick(h: &Hub, model: Option<&str>, tried: &[String]) -> Pick {
@@ -353,7 +371,7 @@ fn pick(h: &Hub, model: Option<&str>, tried: &[String]) -> Pick {
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "all nodes busy"))?;
     let n = nodes.get_mut(&id).unwrap();
     n.inflight += 1;
-    Ok((id, n.tx.clone()))
+    Ok((id, n.model.clone(), n.tx.clone()))
 }
 
 /// Byte heuristic for token counts. ponytail: swap for the model's tokenizer.
@@ -367,7 +385,6 @@ fn est_tokens(bytes: usize) -> i64 {
 
 struct Ctx {
     body_hash: String,
-    model: String,
     payer: String,
     prompt_est: i64,
     reserve: i64,
@@ -381,15 +398,12 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
         return err(StatusCode::BAD_REQUEST, "body must be a JSON object");
     };
     // We set the cost ceiling; callers cannot widen it. Streaming isn't supported yet.
-    for k in STRIPPED_FIELDS {
-        obj.remove(k);
-    }
-    let max = obj
-        .get("max_tokens")
-        .and_then(Value::as_i64)
-        .filter(|n| *n > 0)
+    let max = ["max_tokens", "max_completion_tokens"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_i64).filter(|n| *n > 0))
         .unwrap_or(DEFAULT_MAX_TOKENS)
         .min(MAX_TOKENS_CAP);
+    obj.retain(|k, _| FORWARDED_FIELDS.contains(&k.as_str()));
     obj.insert("max_tokens".into(), json!(max));
     obj.insert("stream".into(), json!(false));
     let model = obj.get("model").and_then(Value::as_str).map(str::to_string);
@@ -397,10 +411,10 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
     let body_str = body.to_string(); // serde_json maps are sorted, so this is deterministic
     let prompt_est = est_tokens(body_str.len());
     let reserve = prompt_est + max;
+    let job_secs = h.cfg.job_timeout.as_secs().max(1);
 
     let mut ctx = Ctx {
         body_hash: hex(&Sha256::digest(body_str.as_bytes())),
-        model: model.clone().unwrap_or_default(),
         payer: "dev-free".into(),
         prompt_est,
         reserve,
@@ -409,7 +423,8 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
     };
 
     if let Some(p) = &h.cfg.pay {
-        let reqs = x402::requirements(p, x402::price(reserve as u64, p.price_per_1k));
+        let budget = job_secs.saturating_mul(MAX_ATTEMPTS as u64);
+        let reqs = x402::requirements(p, x402::price(reserve as u64, p.price_per_1k), budget);
         let Some(sig) = headers
             .get("payment-signature")
             .and_then(|v| v.to_str().ok())
@@ -422,13 +437,22 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
         if !x402::accepts_match(&payload, &reqs) {
             return x402::payment_required(p, &reqs, "payment does not match the requirements");
         }
-        let digest = hex(&Sha256::digest(sig.as_bytes()));
-        if !h.used_payments.lock().unwrap().insert(digest.clone()) {
-            return x402::payment_required(p, &reqs, "payment already used");
+        let Some(keys) = x402::payment_keys(&payload) else {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "PAYMENT-SIGNATURE has no transaction with signed auth entries",
+            );
+        };
+        {
+            let mut used = h.used_payments.lock().unwrap();
+            if keys.iter().any(|k| used.contains(k)) {
+                return x402::payment_required(p, &reqs, "payment already used");
+            }
+            used.extend(keys.iter().cloned());
         }
         ctx.guard = Some(PayGuard {
             h: h.clone(),
-            digest,
+            keys,
             settled: false,
         });
         match x402::verify(&h, p, &payload, &reqs).await {
@@ -442,7 +466,7 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
     let mut tried = vec![];
     let mut timed_out = false;
     for _ in 0..MAX_ATTEMPTS {
-        let (nid, ntx) = match pick(&h, model.as_deref(), &tried) {
+        let (nid, served, ntx) = match pick(&h, model.as_deref(), &tried) {
             Ok(x) => x,
             Err((c, m)) => {
                 return if timed_out {
@@ -472,6 +496,7 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
             .send(ToNode::Job(Job {
                 id: job_id.clone(),
                 body: body.clone(),
+                timeout_secs: Some(job_secs),
             }))
             .is_err()
         {
@@ -493,7 +518,8 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
                     return (StatusCode::BAD_GATEWAY, Json(json!({"error": r.body})))
                         .into_response();
                 }
-                return finish(&h, ctx, r.body, &nid, &job_id).await;
+                drop(d); // the node is done: free its slot before the slow settlement
+                return finish(&h, ctx, r.body, &nid, &served, &job_id).await;
             }
         }
     }
@@ -505,10 +531,25 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
 }
 
 /// Count tokens ourselves, settle the payment, sign the receipt.
-async fn finish(h: &S, mut c: Ctx, mut out: Value, nid: &str, job_id: &str) -> Response {
+async fn finish(
+    h: &S,
+    mut c: Ctx,
+    mut out: Value,
+    nid: &str,
+    model: &str,
+    job_id: &str,
+) -> Response {
     let Some(choices) = out.get("choices").and_then(Value::as_array) else {
         return err(StatusCode::BAD_GATEWAY, "node returned an invalid response");
     };
+    let answered = choices.iter().any(|ch| {
+        let m = &ch["message"];
+        m["content"].as_str().is_some_and(|s| !s.is_empty())
+            || m["tool_calls"].as_array().is_some_and(|t| !t.is_empty())
+    });
+    if !answered {
+        return err(StatusCode::BAD_GATEWAY, "node returned an empty answer");
+    }
     let content: String = choices
         .iter()
         .filter_map(|ch| ch.pointer("/message/content").and_then(Value::as_str))
@@ -516,11 +557,14 @@ async fn finish(h: &S, mut c: Ctx, mut out: Value, nid: &str, job_id: &str) -> R
         .join("\n");
     // Never trust the node's count: bill the larger of what it reported and what we measured.
     let counted = est_tokens(content.len());
-    let reported = ["/usage/completion_tokens", "/usage/total_tokens"]
-        .iter()
-        .find_map(|p| out.pointer(p).and_then(Value::as_i64))
-        .filter(|t| *t >= 0)
-        .unwrap_or(0);
+    let usage = |k: &str| out["usage"][k].as_i64();
+    let reported = usage("completion_tokens")
+        .or_else(|| {
+            let prompt = usage("prompt_tokens").unwrap_or(c.prompt_est);
+            Some(usage("total_tokens")?.saturating_sub(prompt))
+        })
+        .unwrap_or(0)
+        .clamp(0, c.reserve); // untrusted: bound it before doing arithmetic
     if reported * 5 < counted * 4 || reported * 4 > counted * 5 {
         eprintln!(
             "flag node {nid}: reported {reported} completion tokens, measured about {counted}"
@@ -535,17 +579,36 @@ async fn finish(h: &S, mut c: Ctx, mut out: Value, nid: &str, job_id: &str) -> R
             g.settled = true;
         } // keep the payment marked used once we try
         match x402::settle(h, p, payload, reqs).await {
-            Ok(s) => {
+            Settlement::Paid(s) => {
                 tx = s["transaction"].as_str().unwrap_or("").to_string();
                 if let Some(pp) = s["payer"].as_str().filter(|p| !p.is_empty()) {
                     c.payer = pp.to_string();
                 }
                 hdr = Some(x402::b64(&s));
             }
-            Err(Fail::Invalid(why)) => {
+            Settlement::Rejected(why) => {
                 return x402::payment_required(p, reqs, &format!("settlement failed: {why}"))
             }
-            Err(Fail::Unreachable(m)) => return err(StatusCode::BAD_GATEWAY, &m),
+            Settlement::NotAttempted(m) => {
+                if let Some(g) = c.guard.as_mut() {
+                    g.settled = false;
+                }
+                return err(StatusCode::BAD_GATEWAY, &m);
+            }
+            // Not a 402 (a client would pay twice) nor a 5xx (SDKs retry those on their own).
+            // ponytail: no on-chain lookup; poll the tx over Stellar RPC and release the answer.
+            Settlement::Unknown { tx, why } => {
+                eprintln!("settlement outcome unknown, job {job_id}, tx {tx:?}: {why}");
+                return (
+                    StatusCode::FAILED_DEPENDENCY,
+                    Json(json!({
+                        "error": format!("settlement outcome unknown, you may have been charged; check the transaction before paying again: {why}"),
+                        "settlement": "unknown",
+                        "x402_tx": tx,
+                    })),
+                )
+                    .into_response();
+            }
         }
     }
 
@@ -559,13 +622,13 @@ async fn finish(h: &S, mut c: Ctx, mut out: Value, nid: &str, job_id: &str) -> R
     let msg = format!(
         "jett-receipt-v2|{job_id}|{}|{nid}|{}|{tokens}|{}|{resp_hash}|{tx}|{ts}",
         clean(&c.payer),
-        clean(&c.model),
+        clean(model),
         c.body_hash
     );
     let sig = hex(&h.cfg.key.sign(msg.as_bytes()).to_bytes());
     out["jett_receipt"] = json!({
         "msg": msg, "sig": sig, "pubkey": h.pubkey(),
-        "fields": {"job": job_id, "payer": c.payer, "node": nid, "model": c.model, "tokens": tokens,
+        "fields": {"job": job_id, "payer": c.payer, "node": nid, "model": model, "tokens": tokens,
                    "request_sha256": c.body_hash, "response_sha256": resp_hash, "x402_tx": tx, "ts": ts},
     });
     let mut resp = (StatusCode::OK, Json(out)).into_response();
@@ -608,7 +671,7 @@ mod tests {
         add(&h, "a", "m", 4, 2);
         add(&h, "b", "m", 4, 0);
         for _ in 0..3 {
-            let (id, _) = pick(&h, None, &[]).unwrap();
+            let (id, ..) = pick(&h, None, &[]).unwrap();
             assert_eq!(id, "b");
             h.nodes.lock().unwrap().get_mut("b").unwrap().inflight = 0;
         }
@@ -621,7 +684,7 @@ mod tests {
         add(&h, "b", "m", 100, 0);
         let mut seen = HashSet::new();
         for _ in 0..4 {
-            let (id, _) = pick(&h, None, &[]).unwrap();
+            let (id, ..) = pick(&h, None, &[]).unwrap();
             h.nodes.lock().unwrap().get_mut(&id).unwrap().inflight = 0;
             seen.insert(id);
         }

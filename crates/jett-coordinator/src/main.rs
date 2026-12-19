@@ -1,4 +1,5 @@
 use jett_coordinator::{router, Config, Hub};
+use tokio::signal::unix::{signal, SignalKind};
 
 #[tokio::main]
 async fn main() {
@@ -15,11 +16,17 @@ async fn main() {
     println!("receipt pubkey {}", hub.pubkey());
     // Plain HTTP/WS: put a TLS proxy in front for any non-local bind.
     let addr = std::env::var("JETT_ADDR").unwrap_or("127.0.0.1:8787".into());
+    let mut sigterm = signal(SignalKind::terminate()).unwrap();
     println!("jett-coordinator on {addr}");
     axum::serve(
         tokio::net::TcpListener::bind(addr).await.unwrap(),
         router(hub),
     )
+    // Finish requests in flight on SIGTERM: one may be settling a payment.
+    .with_graceful_shutdown(async move {
+        sigterm.recv().await;
+        println!("SIGTERM: finishing requests in flight");
+    })
     .await
     .unwrap();
 }

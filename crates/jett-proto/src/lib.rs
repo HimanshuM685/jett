@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Largest result message a node may send. The coordinator drops a connection that exceeds it.
+pub const MAX_RESULT_BYTES: usize = 4 << 20;
+
 /// Node -> coordinator, first message after connecting.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Hello {
@@ -14,6 +17,9 @@ pub struct Hello {
 pub struct Job {
     pub id: String,
     pub body: Value,
+    /// How long the coordinator waits for the result. Missing from older coordinators.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Coordinator -> node.
@@ -40,6 +46,7 @@ mod tests {
         let m = ToNode::Job(Job {
             id: "a".into(),
             body: serde_json::json!({"x":1}),
+            timeout_secs: Some(5),
         });
         let s = serde_json::to_string(&m).unwrap();
         assert!(

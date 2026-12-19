@@ -15,22 +15,23 @@ OpenAI-compatible chat completion, paid per call.
  "resource": {"url": "https://jett.example.com/v1/chat/completions", "mimeType": "application/json"},
  "accepts": [{"scheme": "exact", "network": "stellar:testnet", "amount": "1051",
    "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
-   "payTo": "G...", "maxTimeoutSeconds": 60, "extra": {"areFeesSponsored": true}}]}
+   "payTo": "G...", "maxTimeoutSeconds": 480, "extra": {"areFeesSponsored": true}}]}
 ```
 
 2. Build and sign the payment for `accepts[0]` and send the **same body** again with `PAYMENT-SIGNATURE` (base64 JSON `PaymentPayload`: `x402Version`, `resource`, `accepted`, `payload.transaction`). The `@x402/fetch` client does both steps ([examples/pay.mjs](../examples/pay.mjs)).
 3. On success: `200`, the completion JSON, header `PAYMENT-RESPONSE` (base64 JSON `{success, transaction, network, payer}`), and `jett_receipt` in the body.
 
-The amount depends on the request: `price = ceil(reserve * JETT_PRICE_PER_1K_TOKENS / 1000)`, where `reserve = estimated prompt tokens + max_tokens`. Changing the body changes the price, so a signed payment is only valid for the body it was priced from. You pay for the reservation, not tokens used.
+The amount depends on the request: `price = ceil(reserve * JETT_PRICE_PER_1K_TOKENS / 1000)`, where `reserve = estimated prompt tokens + max_tokens`. Changing the body changes the price, so a signed payment is only valid for the body it was priced from. You pay for the reservation, not tokens used. `maxTimeoutSeconds` covers three job attempts (`3 * JETT_JOB_TIMEOUT_SECS`) plus 120 seconds to verify and settle.
 
 ### Request normalisation
 
 | Field | Behaviour |
 |---|---|
 | `stream` | Forced to `false`. |
-| `max_tokens` | Defaults to 1024, capped at 4096. |
-| `n`, `n_predict`, `grammar`, `logit_bias`, `max_completion_tokens` | Removed. |
+| `max_tokens` | Falls back to `max_completion_tokens`, then 1024. Capped at 4096. |
+| `messages`, `temperature`, `top_p`, `top_k`, `min_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `tools`, `tool_choice`, `parallel_tool_calls` | Forwarded. |
 | `model` | If set, only nodes started with a matching `JETT_MODEL` serve it. |
+| Anything else (`n`, `grammar`, `response_format`, `logprobs`, ...) | Removed. |
 
 ### Receipt
 
@@ -43,7 +44,7 @@ The amount depends on the request: `price = ceil(reserve * JETT_PRICE_PER_1K_TOK
 }
 ```
 
-`request_sha256` is over the normalised JSON forwarded to the node (keys sorted). `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is prompt estimate plus the larger of the node's reported and the measured completion tokens, capped at the reservation. `payer` and `model` have `|` replaced with `_`. In `JETT_DEV_FREE` mode `payer` is `dev-free` and the tx is empty.
+`request_sha256` is over the normalised JSON forwarded to the node (keys sorted). `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is prompt estimate plus the larger of the node's reported and the measured completion tokens, capped at the reservation. `model` is the name the serving node registered. `payer` and `model` have `|` replaced with `_`. In `JETT_DEV_FREE` mode `payer` is `dev-free` and the tx is empty.
 
 ### Errors
 
@@ -51,14 +52,15 @@ JSON `{"error": "..."}` unless noted.
 
 | Status | Meaning |
 |---|---|
-| 400 | Body is not a JSON object, or `PAYMENT-SIGNATURE` is malformed. |
+| 400 | Body is not a JSON object, or `PAYMENT-SIGNATURE` is malformed or carries no signed auth entry. |
 | 402 | Payment required or rejected (with a fresh `PAYMENT-REQUIRED` header): missing, does not match the requirements, already used, rejected by the facilitator, or settlement failed. The node did no work unless the message says settlement failed. |
 | 413 / 415 | Body too large (over 2 MB): plain text from the HTTP layer. |
-| 502 | Node failed, invalid node response, retries exhausted, or the facilitator is unreachable. Nothing is settled. |
+| 424 | Settlement outcome unknown: you **may have been charged**. Body has `"settlement": "unknown"` and `x402_tx` (the hash, or `null` if not known). The answer is withheld. Check the transaction or your balance before paying again. |
+| 502 | Node failed, invalid or empty node response, retries exhausted, or the facilitator is unreachable or refusing requests. Nothing is settled. |
 | 503 | No node serves the model, or all matching nodes are busy. Nothing is settled. |
 | 504 | No node answered within `JETT_JOB_TIMEOUT_SECS`. Nothing is settled. |
 
-A payment is only settled after a node returned a valid answer. If the job fails, the same signed payment can be retried until it expires. A payment that reached settlement can never be reused.
+A payment is only settled after a node returned a valid answer. If the job fails, the same signed payment can be retried until it expires. A payment the facilitator tried to settle can never be reused, even re-wrapped in another transaction: it is identified by the address and nonce of its signed auth entry.
 
 ## `GET /pubkey`
 
@@ -71,9 +73,9 @@ For people writing their own node; `jett-node` implements it.
 1. Connect with header `Authorization: Bearer <JETT_NODE_TOKEN>`. Wrong or missing token: HTTP 401.
 2. Within 10 seconds send one text frame: `{"model":"my-model","capacity":2}` (`capacity` 1 to 64, non-empty `model`). Otherwise the coordinator drops the socket.
 3. Receive:
-   - `{"t":"job","id":"<uuid>","body":{...}}`: run the OpenAI chat body against your local model.
+   - `{"t":"job","id":"<uuid>","body":{...},"timeout_secs":120}`: run the OpenAI chat body against your local model. The coordinator stops waiting after `timeout_secs`.
    - `{"t":"cancel","id":"<uuid>"}`: stop that job; no reply needed.
-4. Answer each job with `{"id":"<uuid>","ok":true,"body":{...}}` where `body` is an OpenAI chat completion with `choices[*].message.content`. Include `usage` if you have it; the coordinator measures the answer itself. On failure send `ok:false` and a body such as `{"error":"..."}`.
+4. Answer each job with `{"id":"<uuid>","ok":true,"body":{...}}` where `body` is an OpenAI chat completion with `choices[*].message.content`. Include `usage` if you have it; the coordinator measures the answer itself. An answer with no content and no tool calls counts as a failure. Keep the message under 4 MiB or the connection is dropped. On failure send `ok:false` and a body such as `{"error":"..."}`.
 5. Ping, pong and binary frames are ignored. Reconnect after a drop.
 
 Do not exceed `capacity` concurrent jobs; the coordinator will not send more.

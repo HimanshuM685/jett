@@ -9,6 +9,12 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use stellar_xdr::{
+    Limits, OperationBody, ReadXdr, ScAddress, SorobanCredentials, TransactionEnvelope,
+};
+
+/// Slack in the signature lifetime for verifying before the job and settling after it.
+const SETTLE_MARGIN_SECS: u64 = 120;
 
 pub fn b64(v: &Value) -> String {
     STANDARD.encode(v.to_string())
@@ -23,14 +29,16 @@ pub fn price(reserve_tokens: u64, per_1k: u64) -> u64 {
     reserve_tokens.saturating_mul(per_1k).div_ceil(1000).max(1)
 }
 
-pub fn requirements(p: &PayCfg, amount: u64) -> Value {
+/// `job_budget_secs` is the longest the job can take across all attempts. The client derives the
+/// signature's expiry from `maxTimeoutSeconds`, so it must outlive the job and the settlement.
+pub fn requirements(p: &PayCfg, amount: u64, job_budget_secs: u64) -> Value {
     json!({
         "scheme": "exact",
         "network": p.network,
         "amount": amount.to_string(),
         "asset": p.asset,
         "payTo": p.pay_to,
-        "maxTimeoutSeconds": 60,
+        "maxTimeoutSeconds": job_budget_secs.saturating_add(SETTLE_MARGIN_SECS),
         "extra": {"areFeesSponsored": true},
     })
 }
@@ -62,6 +70,40 @@ pub fn accepts_match(payload: &Value, reqs: &Value) -> bool {
         .all(|k| payload["accepted"][k].as_str().is_some() && payload["accepted"][k] == reqs[k])
 }
 
+/// What makes a signed payment unique on-chain: the (address, nonce) of each signed auth entry.
+pub type PaymentKey = (ScAddress, i64);
+
+/// Replay keys of a payment. The header, the JSON and even the transaction envelope can be
+/// rewritten around the same signed auth entry, so none of those identify a payment.
+/// None if it is not a plain transaction carrying signed auth entries.
+pub fn payment_keys(payload: &Value) -> Option<Vec<PaymentKey>> {
+    let raw = STANDARD
+        .decode(payload.pointer("/payload/transaction")?.as_str()?)
+        .ok()?;
+    let limits = Limits {
+        depth: 100,
+        len: raw.len(),
+    };
+    let TransactionEnvelope::Tx(env) = TransactionEnvelope::from_xdr(&raw, limits).ok()? else {
+        return None;
+    };
+    let mut keys = vec![];
+    for op in env.tx.operations.iter() {
+        let OperationBody::InvokeHostFunction(op) = &op.body else {
+            return None;
+        };
+        for a in op.auth.iter() {
+            let c = match &a.credentials {
+                SorobanCredentials::Address(c) | SorobanCredentials::AddressV2(c) => c,
+                SorobanCredentials::AddressWithDelegates(d) => &d.address_credentials,
+                SorobanCredentials::SourceAccount => return None,
+            };
+            keys.push((c.address.clone(), c.nonce));
+        }
+    }
+    (!keys.is_empty()).then_some(keys)
+}
+
 pub enum Fail {
     /// Facilitator said the payment is bad: caller can pay again.
     Invalid(String),
@@ -69,58 +111,88 @@ pub enum Fail {
     Unreachable(String),
 }
 
-async fn call(h: &Hub, p: &PayCfg, op: &str, payload: &Value, reqs: &Value) -> Result<Value, Fail> {
+/// HTTP status and body (`Null` if it is not JSON).
+async fn call(
+    h: &Hub,
+    p: &PayCfg,
+    op: &str,
+    payload: &Value,
+    reqs: &Value,
+) -> reqwest::Result<(StatusCode, Value)> {
     let resp = h
         .http
         .post(format!("{}/{op}", p.facilitator_url.trim_end_matches('/')))
         .bearer_auth(&p.facilitator_key)
         .json(&json!({"x402Version": 2, "paymentPayload": payload, "paymentRequirements": reqs}))
         .send()
-        .await
-        .map_err(|e| Fail::Unreachable(format!("facilitator {op}: {e}")))?;
-    let status = resp.status();
-    if status == StatusCode::UNAUTHORIZED
-        || status == StatusCode::FORBIDDEN
-        || status.is_server_error()
-    {
-        return Err(Fail::Unreachable(format!(
-            "facilitator {op}: HTTP {status}"
-        )));
-    }
-    resp.json::<Value>()
-        .await
-        .map_err(|_| Fail::Invalid("facilitator rejected the payment".into()))
+        .await?;
+    Ok((resp.status(), resp.json().await.unwrap_or(Value::Null)))
 }
 
 /// Ok(payer address) if the facilitator accepts the payment against OUR requirements.
 pub async fn verify(h: &Hub, p: &PayCfg, payload: &Value, reqs: &Value) -> Result<String, Fail> {
-    let r = call(h, p, "verify", payload, reqs).await?;
-    if r["isValid"].as_bool() == Some(true) {
-        Ok(r["payer"].as_str().unwrap_or("").to_string())
-    } else {
-        Err(Fail::Invalid(
+    let (status, r) = call(h, p, "verify", payload, reqs)
+        .await
+        .map_err(|e| Fail::Unreachable(format!("facilitator verify: {e}")))?;
+    match r["isValid"].as_bool() {
+        Some(true) => Ok(r["payer"].as_str().unwrap_or("").to_string()),
+        Some(false) => Err(Fail::Invalid(
             r["invalidReason"]
                 .as_str()
                 .unwrap_or("payment invalid")
                 .to_string(),
-        ))
+        )),
+        // rate limit, bad key, outage...: says nothing about the payment
+        None => Err(Fail::Unreachable(format!(
+            "facilitator verify: HTTP {status}"
+        ))),
     }
 }
 
-/// Ok(settlement response incl. `transaction` hash).
-pub async fn settle(h: &Hub, p: &PayCfg, payload: &Value, reqs: &Value) -> Result<Value, Fail> {
-    let r = call(h, p, "settle", payload, reqs).await?;
-    if r["success"].as_bool() == Some(true)
-        && r["transaction"].as_str().is_some_and(|t| !t.is_empty())
-    {
-        Ok(r)
-    } else {
-        Err(Fail::Invalid(
-            r["errorReason"]
-                .as_str()
-                .unwrap_or("settlement failed")
-                .to_string(),
-        ))
+pub enum Settlement {
+    /// Settlement response incl. `transaction` hash.
+    Paid(Value),
+    /// The facilitator refused the payment and submitted nothing.
+    Rejected(String),
+    /// The facilitator never processed the request, so the payment is still good.
+    NotAttempted(String),
+    /// The transfer may have happened or may still happen. `tx` is the hash if we know it.
+    Unknown { tx: Option<String>, why: String },
+}
+
+pub async fn settle(h: &Hub, p: &PayCfg, payload: &Value, reqs: &Value) -> Settlement {
+    let (status, r) = match call(h, p, "settle", payload, reqs).await {
+        Ok(x) => x,
+        Err(e) if e.is_connect() => {
+            return Settlement::NotAttempted(format!("facilitator settle: {e}"))
+        }
+        Err(e) => {
+            return Settlement::Unknown {
+                tx: None,
+                why: format!("facilitator settle: {e}"),
+            }
+        }
+    };
+    let tx = r["transaction"].as_str().filter(|t| !t.is_empty());
+    let reason = r["errorReason"].as_str();
+    match (r["success"].as_bool(), tx) {
+        (Some(true), Some(_)) => Settlement::Paid(r),
+        // submitted, but the facilitator did not see it confirmed
+        (_, Some(tx)) => Settlement::Unknown {
+            tx: Some(tx.to_string()),
+            why: reason.unwrap_or("not confirmed").to_string(),
+        },
+        // `errorReason` tells an x402 answer from a generic {"success": false} API error
+        (Some(false), None) if status.is_success() || reason.is_some() => {
+            Settlement::Rejected(reason.unwrap_or("settlement failed").to_string())
+        }
+        _ if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT => {
+            Settlement::NotAttempted(format!("facilitator settle: HTTP {status}"))
+        }
+        _ => Settlement::Unknown {
+            tx: None,
+            why: format!("facilitator settle: HTTP {status}"),
+        },
     }
 }
 
