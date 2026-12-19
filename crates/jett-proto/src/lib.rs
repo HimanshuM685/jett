@@ -2,11 +2,26 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Coordinator -> node: run this OpenAI chat request.
+/// Node -> coordinator, first message after connecting.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Hello {
+    pub model: String,
+    /// Max concurrent jobs the node accepts.
+    pub capacity: usize,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Job {
     pub id: String,
     pub body: Value,
+}
+
+/// Coordinator -> node.
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(tag = "t", rename_all = "lowercase")]
+pub enum ToNode {
+    Job(Job),
+    Cancel { id: String },
 }
 
 /// Node -> coordinator: result of a job.
@@ -22,8 +37,10 @@ mod tests {
     use super::*;
     #[test]
     fn roundtrip() {
-        let j = Job { id: "a".into(), body: serde_json::json!({"x":1}) };
-        let s = serde_json::to_string(&j).unwrap();
-        assert_eq!(serde_json::from_str::<Job>(&s).unwrap().id, "a");
+        let m = ToNode::Job(Job { id: "a".into(), body: serde_json::json!({"x":1}) });
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(matches!(serde_json::from_str::<ToNode>(&s).unwrap(), ToNode::Job(j) if j.id == "a"));
+        let c = serde_json::to_string(&ToNode::Cancel { id: "b".into() }).unwrap();
+        assert!(matches!(serde_json::from_str::<ToNode>(&c).unwrap(), ToNode::Cancel { id } if id == "b"));
     }
 }
