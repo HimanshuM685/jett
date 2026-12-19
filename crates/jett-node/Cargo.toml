@@ -1,0 +1,12 @@
+[package]
+name = "jett-node"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+jett-proto = { path = "../jett-proto" }
+tokio.workspace = true
+serde_json.workspace = true
+futures-util.workspace = true
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
