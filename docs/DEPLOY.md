@@ -61,24 +61,22 @@ git clone <your jett repo url> jett && cd jett
 
 ## 6. Configure secrets
 
+You need a Stellar account that receives the payments and a facilitator API key.
+
+1. Create the receiving account (testnet) on any machine with the Stellar CLI: `stellar keys generate jett-treasury --network testnet --fund`, then `stellar keys address jett-treasury`. Keep its secret key out of this server: the coordinator only needs the public `G...` address.
+2. Open the account to USDC once: `stellar tx new change-trust --source-account jett-treasury --line USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5 --network testnet`.
+3. Generate a facilitator API key at https://channels.openzeppelin.com/testnet/gen (it cannot be shown again).
+
 ```bash
 cp .env.example .env && chmod 600 .env
 echo "node token:   $(openssl rand -hex 32)"
 echo "signing key:  $(openssl rand -hex 32)"
-echo "api key:      $(openssl rand -hex 24)"
 nano .env
 ```
 
-Fill in:
+Fill in `JETT_DOMAIN`, `JETT_NODE_TOKEN`, `JETT_SIGNING_KEY`, `JETT_PAY_TO` (the `G...` address) and `JETT_FACILITATOR_KEY`. Optionally set `JETT_PRICE_PER_1K_TOKENS` (USDC base units, 7 decimals: `1000` is 0.0001 USDC per 1000 reserved tokens).
 
-```
-JETT_DOMAIN=jett.example.com
-JETT_NODE_TOKEN=<node token>
-JETT_SIGNING_KEY=<signing key>
-JETT_KEYS=<api key>:1000000
-```
-
-Save the signing key somewhere safe. If you lose it, past receipts can no longer be verified against a new key. `JETT_KEYS` is the whole credit ledger for now: balances reset to these values whenever the coordinator restarts.
+Save the signing key somewhere safe. If you lose it, past receipts can no longer be verified against a new key. The coordinator refuses to start without it. Never set `JETT_DEV_FREE=1` on a public host: it turns payment off.
 
 ## 7. Start
 
@@ -94,12 +92,13 @@ The first build compiles Rust and takes a few minutes (longer on small ARM shape
 
 ```bash
 curl -s https://jett.example.com/pubkey          # 64 hex chars
-curl -s -o /dev/null -w '%{http_code}\n' https://jett.example.com/v1/chat/completions \
-  -H 'content-type: application/json' -d '{}'    # 401: API is up and wants a key
-curl -s https://jett.example.com/v1/chat/completions \
-  -H "Authorization: Bearer <api key>" -H 'content-type: application/json' \
-  -d '{"messages":[{"role":"user","content":"hi"}]}'    # 503 "no node available" until a node joins
+curl -s -D - -o /dev/null https://jett.example.com/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hi"}]}' | grep -i -E '^HTTP|^payment-required'
+# HTTP/2 402 and a payment-required header: the paywall works.
 ```
+
+Decode the header with `... | sed 's/^[^:]*: //' | tr -d '\r' | base64 -d`; it names your `payTo`, the USDC contract and the amount. A paid request needs a client with a funded wallet: see [examples/README.md](../examples/README.md). Until a node joins, a paid request fails with 503 before any money moves.
 
 ## 9. Add a node
 
@@ -142,10 +141,10 @@ See [API.md](API.md#verifying-a-receipt). The key to check against is whatever `
 | Task | Command |
 |---|---|
 | Logs | `docker compose logs -f coordinator` |
-| Restart | `docker compose restart coordinator` (resets credits to `JETT_KEYS`) |
+| Restart | `docker compose restart coordinator` (node list and replay guard reset; payments already settled are on-chain) |
 | Upgrade | `git pull && docker compose up -d --build` |
 | Stop | `docker compose down` (keeps Caddy's certificates in the `caddy_data` volume) |
-| Add credit or a key | edit `JETT_KEYS` in `.env`, then `docker compose up -d` (recreates the coordinator and resets balances) |
+| Change price or payout account | edit `JETT_PRICE_PER_1K_TOKENS` / `JETT_PAY_TO` in `.env`, then `docker compose up -d` |
 | Rotate node token | change `JETT_NODE_TOKEN` in `.env`, `docker compose up -d`, then update every node |
 | Rotate signing key | change `JETT_SIGNING_KEY`; receipts issued under the old key verify only against the old public key, so record it first |
 
@@ -159,16 +158,17 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 |---|---|
 | Caddy cannot get a certificate | DNS not pointing at the VM yet, or port 80/443 blocked. Re-check step 2 (both layers) and step 3. `docker compose logs caddy`. |
 | `curl` to the domain times out | Oracle security list or on-host iptables is missing the rule. |
-| Coordinator exits at start with `set JETT_NODE_TOKEN` | `.env` is missing the value. |
+| Coordinator exits at start with `error: set JETT_...` | `.env` is missing that value. Required: `JETT_NODE_TOKEN`, `JETT_SIGNING_KEY`, `JETT_PAY_TO`, `JETT_FACILITATOR_KEY`. |
 | Node logs `disconnected: HTTP error: 401` | Token mismatch between node and coordinator. |
 | Node logs `disconnected` repeatedly over `wss://` | Domain or certificate not ready, or `JETT_COORDINATOR` is missing the `/node` path. |
 | 503 `no node available for this model` | No node connected, or none started with a matching `JETT_MODEL`. |
 | 503 `all nodes busy` | Every matching node is at `JETT_CAPACITY`. Add nodes or raise capacity. |
-| 402 `insufficient credits` | Balance is below `prompt estimate + max_tokens`. Lower `max_tokens` or add credit. |
+| 402 on every request | Normal for an unpaid call. If a paying client still gets 402, read the `error` field (`payment does not match the requirements`, `payment already used`, or the facilitator's reason). |
+| 502 `facilitator ...: HTTP 401` | `JETT_FACILITATOR_KEY` is wrong or missing. |
 | 502 from the API | Node's local server failed or returned no `usage`. Check that `JETT_LOCAL` works with `curl`. |
 | Build is killed or very slow on A1 | Out of memory during `cargo build`. Add swap (`sudo fallocate -l 4G /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile`) or build with `docker build --platform linux/arm64` on a bigger machine and push the image to a registry. |
 | `exec format error` | Image architecture does not match the VM. Build on the VM itself, or pass the right `--platform`. |
 
 ## Not production-ready yet
 
-Credits and node state live in memory, there is one shared node token, and nothing is paid out on-chain. Treat this deployment as a testnet-grade service until the roadmap items in the [README](../README.md#roadmap) land.
+Node state lives in memory, there is one shared node token, and contributor payouts are not on-chain yet (callers pay the coordinator account). Treat this deployment as a testnet-grade service until the roadmap items in the [README](../README.md#roadmap) land.

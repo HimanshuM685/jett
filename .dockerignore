@@ -2,3 +2,5 @@ target
 .git
 .env
 docs
+models
+examples/node_modules

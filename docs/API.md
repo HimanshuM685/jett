@@ -1,76 +1,79 @@
 # API reference
 
-Base URL: your coordinator, e.g. `https://jett.example.com`.
+Base URL: your coordinator, e.g. `https://jett.example.com`. Payments follow x402 **v2** with the `exact` scheme on Stellar ([spec](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_stellar.md)).
 
 ## `POST /v1/chat/completions`
 
-OpenAI-compatible chat completion.
+OpenAI-compatible chat completion, paid per call.
 
-Headers: `Authorization: Bearer <api key>`, `Content-Type: application/json`.
+### Flow
 
-Body: any OpenAI chat body. Jett changes these fields before forwarding:
+1. Send the request with no payment. Response `402` with header `PAYMENT-REQUIRED` (base64 JSON):
+
+```json
+{"x402Version": 2, "error": "PAYMENT-SIGNATURE header is required",
+ "resource": {"url": "https://jett.example.com/v1/chat/completions", "mimeType": "application/json"},
+ "accepts": [{"scheme": "exact", "network": "stellar:testnet", "amount": "1051",
+   "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+   "payTo": "G...", "maxTimeoutSeconds": 60, "extra": {"areFeesSponsored": true}}]}
+```
+
+2. Build and sign the payment for `accepts[0]` and send the **same body** again with `PAYMENT-SIGNATURE` (base64 JSON `PaymentPayload`: `x402Version`, `resource`, `accepted`, `payload.transaction`). The `@x402/fetch` client does both steps ([examples/pay.mjs](../examples/pay.mjs)).
+3. On success: `200`, the completion JSON, header `PAYMENT-RESPONSE` (base64 JSON `{success, transaction, network, payer}`), and `jett_receipt` in the body.
+
+The amount depends on the request: `price = ceil(reserve * JETT_PRICE_PER_1K_TOKENS / 1000)`, where `reserve = estimated prompt tokens + max_tokens`. Changing the body changes the price, so a signed payment is only valid for the body it was priced from. You pay for the reservation, not tokens used.
+
+### Request normalisation
 
 | Field | Behaviour |
 |---|---|
-| `stream` | Forced to `false`. Streaming is not supported yet. |
+| `stream` | Forced to `false`. |
 | `max_tokens` | Defaults to 1024, capped at 4096. |
-| `max_completion_tokens` | Removed. Use `max_tokens`. |
-| `model` | If set, only nodes started with a matching `JETT_MODEL` are used. |
+| `n`, `n_predict`, `grammar`, `logit_bias`, `max_completion_tokens` | Removed. |
+| `model` | If set, only nodes started with a matching `JETT_MODEL` serve it. |
 
-Success (200): the node's completion JSON plus:
+### Receipt
 
 ```json
-"jett_receipt": {"msg": "jett-receipt-v1|job|node|tokens|ts", "sig": "...", "pubkey": "..."}
+"jett_receipt": {
+  "msg": "jett-receipt-v2|<job>|<payer>|<node>|<model>|<tokens>|<sha256 request>|<sha256 response content>|<x402 tx>|<unix ts>",
+  "sig": "<128 hex, ed25519 over msg>", "pubkey": "<64 hex>",
+  "fields": {"job": "...", "payer": "...", "node": "...", "model": "...", "tokens": 46,
+             "request_sha256": "...", "response_sha256": "...", "x402_tx": "...", "ts": 1797716103}
+}
 ```
 
-Charge = `usage.total_tokens`, never more than the reserved amount (`prompt estimate + max_tokens`).
+`request_sha256` is over the normalised JSON forwarded to the node (keys sorted). `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is prompt estimate plus the larger of the node's reported and the measured completion tokens, capped at the reservation. `payer` and `model` have `|` replaced with `_`. In `JETT_DEV_FREE` mode `payer` is `dev-free` and the tx is empty.
 
-Errors (JSON `{"error": "..."}`):
+### Errors
+
+JSON `{"error": "..."}` unless noted.
 
 | Status | Meaning |
 |---|---|
-| 400 | Body is not a JSON object. |
-| 401 | Missing, empty or unknown API key. |
-| 402 | Balance is below the amount that must be reserved. Lower `max_tokens` or top up. |
-| 502 | Node failed, returned invalid `usage`, or all retry attempts failed. No charge. |
-| 503 | No node serves this model, or all matching nodes are busy. |
-| 504 | No result within 120 seconds. No charge. |
+| 400 | Body is not a JSON object, or `PAYMENT-SIGNATURE` is malformed. |
+| 402 | Payment required or rejected (with a fresh `PAYMENT-REQUIRED` header): missing, does not match the requirements, already used, rejected by the facilitator, or settlement failed. The node did no work unless the message says settlement failed. |
+| 413 / 415 | Body too large (over 2 MB): plain text from the HTTP layer. |
+| 502 | Node failed, invalid node response, retries exhausted, or the facilitator is unreachable. Nothing is settled. |
+| 503 | No node serves the model, or all matching nodes are busy. Nothing is settled. |
+| 504 | No node answered within `JETT_JOB_TIMEOUT_SECS`. Nothing is settled. |
 
-Example:
-
-```bash
-curl -s https://jett.example.com/v1/chat/completions \
-  -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
-  -d '{"model":"my-model","max_tokens":200,"messages":[{"role":"user","content":"hi"}]}'
-```
+A payment is only settled after a node returned a valid answer. If the job fails, the same signed payment can be retried until it expires. A payment that reached settlement can never be reused.
 
 ## `GET /pubkey`
 
-Returns the receipt-signing public key as 64 hex characters (plain text).
-
-## Verifying a receipt
-
-Take `jett_receipt.msg`, `sig` and the key from `GET /pubkey` (do not trust the `pubkey` inside the response on its own).
-
-```python
-# pip install pynacl
-import nacl.signing, requests
-pub = requests.get("https://jett.example.com/pubkey").text.strip()
-r = resp["jett_receipt"]
-nacl.signing.VerifyKey(bytes.fromhex(pub)).verify(r["msg"].encode(), bytes.fromhex(r["sig"]))  # raises if invalid
-job, node, tokens, ts = r["msg"].split("|")[1:]
-```
+Receipt-signing public key, 64 hex characters (plain text). Verify with [examples/verify_receipt.mjs](../examples/verify_receipt.mjs).
 
 ## `WS /node`: node protocol
 
-For people writing their own node. `jett-node` implements this.
+For people writing their own node; `jett-node` implements it.
 
 1. Connect with header `Authorization: Bearer <JETT_NODE_TOKEN>`. Wrong or missing token: HTTP 401.
-2. Within 10 seconds send one text frame: `{"model":"my-model","capacity":2}` (`capacity` 1 to 64). Otherwise the coordinator closes the socket.
-3. Receive text frames from the coordinator:
+2. Within 10 seconds send one text frame: `{"model":"my-model","capacity":2}` (`capacity` 1 to 64, non-empty `model`). Otherwise the coordinator drops the socket.
+3. Receive:
    - `{"t":"job","id":"<uuid>","body":{...}}`: run the OpenAI chat body against your local model.
    - `{"t":"cancel","id":"<uuid>"}`: stop that job; no reply needed.
-4. Answer each job with `{"id":"<uuid>","ok":true,"body":{...}}`. The body must be a JSON object containing `usage.total_tokens` (non-negative integer). On failure send `ok:false` and a body such as `{"error":"..."}`.
-5. Ping, pong and binary frames are ignored. Reconnect after a drop; the coordinator treats each connection as a new node.
+4. Answer each job with `{"id":"<uuid>","ok":true,"body":{...}}` where `body` is an OpenAI chat completion with `choices[*].message.content`. Include `usage` if you have it; the coordinator measures the answer itself. On failure send `ok:false` and a body such as `{"error":"..."}`.
+5. Ping, pong and binary frames are ignored. Reconnect after a drop.
 
 Do not exceed `capacity` concurrent jobs; the coordinator will not send more.

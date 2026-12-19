@@ -2,69 +2,62 @@
 
 ## Components
 
-| Crate | Role |
+| Crate / dir | Role |
 |---|---|
-| `jett-coordinator` | HTTP API for clients, WebSocket endpoint for nodes, routing, credit ledger, receipt signing. Holds no weights. |
+| `jett-coordinator` | HTTP API for callers, WebSocket endpoint for nodes, x402 paywall, routing, billing, receipt signing. Holds no model weights. `lib.rs` has the logic (so tests can drive it), `x402.rs` the payment protocol, `main.rs` only wires config. |
 | `jett-node` | Contributor client. Connects outbound, receives jobs, calls a local OpenAI-compatible server, returns results. |
 | `jett-proto` | Wire types: `Hello`, `Job`, `ToNode` (`Job` or `Cancel`), `JobResult`. JSON over WebSocket text frames. |
+| `examples/` | `pay.mjs` (paying client), `verify_receipt.mjs` (receipt check). |
 
 ## Request flow
 
-1. Client calls `POST /v1/chat/completions` with `Authorization: Bearer <api key>`.
-2. The coordinator validates the key and normalises the body: `stream=false`, `max_tokens` defaulted to 1024 and capped at 4096, `max_completion_tokens` removed.
-3. **Reserve.** It computes `reserve = prompt_estimate + max_tokens` and subtracts it from the key's credit. If the balance is too low the request fails with 402 and nothing is dispatched.
-4. **Route.** It picks a node that serves the requested `model` (any node if none is given), has a free slot (`inflight < capacity`), and has the fewest jobs in flight. Ties rotate round-robin.
-5. **Dispatch.** The job goes to the node over its WebSocket. The coordinator records which node holds it.
-6. The node posts the body to its local server and returns a `JobResult`.
-7. **Settle.** The coordinator reads `usage.total_tokens` from the result. A missing or negative value fails the request (502, no charge). The charge is `min(tokens, reserve)`; the rest of the reservation is returned.
-8. It signs a receipt and returns the completion with `jett_receipt` attached.
+1. Caller posts a chat request. The coordinator normalises it (`stream=false`, `max_tokens` default 1024 and cap 4096, removes fields that let a caller widen the work: `n`, `n_predict`, `grammar`, `logit_bias`, `max_completion_tokens`).
+2. **Price.** `reserve = bytes(normalised body)/3 + 1 + max_tokens`; `amount = ceil(reserve * price_per_1k / 1000)` in asset base units. No `PAYMENT-SIGNATURE`: respond 402 with the requirements.
+3. **Check the payment, before any work.** Decode the header, require `accepted` to equal our requirements (scheme, network, amount, asset, payTo), reject a payment already seen, then ask the facilitator's `/verify` using our requirements (so an underpaying transaction fails there). Any failure is a 402 and no node is touched.
+4. **Route.** Pick a node serving the requested `model` with a free slot (`inflight < capacity`), fewest jobs in flight, round-robin on ties.
+5. **Dispatch.** Send the job over the node's WebSocket. Up to 3 attempts across different nodes: a node that disconnects mid-job, or does not answer within the timeout, is skipped and the next one tried. Nothing is settled yet, so retrying is safe.
+6. **Measure.** On a valid answer the coordinator concatenates `choices[*].message.content` and estimates its tokens itself. `billed = prompt estimate + max(node-reported completion tokens, measured)`, capped at the reservation. A node whose report differs from the measurement by more than 20% is logged.
+7. **Settle.** Call the facilitator's `/settle`. Success returns the Stellar transaction hash. Only then is the answer released.
+8. **Receipt.** Sign `jett-receipt-v2|job|payer|node|model|tokens|sha256(request)|sha256(response)|x402_tx|ts` with ed25519 and return it with the answer and the `PAYMENT-RESPONSE` header.
 
 ## Failure handling
 
-- **Node disconnects mid-job:** its pending jobs are dropped and the request retries on another node, up to 3 attempts.
-- **Caller disconnects or the 120s timeout hits:** the coordinator frees the node slot, sends a `Cancel`, and refunds the reservation. The node aborts the local request.
-- **Node reports failure (`ok: false`):** 502, full refund.
+- **Job fails, times out or all nodes fail:** the payment is never settled. The signed payment can be sent again (until it expires).
+- **Caller disconnects or the job times out:** the node slot is freed and a `Cancel` is sent; the node aborts its local request.
+- **Settlement fails after a good answer:** the answer is withheld (402); the payment stays marked used because the transaction may still land.
+- **Replay:** the SHA-256 of each `PAYMENT-SIGNATURE` is kept while in flight and after settlement attempts. The same signed payment cannot buy a second answer.
+- **Result from the wrong node** is ignored: a result counts only from the node the job was sent to.
 - **Hung local server:** the node's HTTP client times out at 110s and reports failure.
-- **Result from the wrong node:** ignored. A result only counts if it comes from the node the job was sent to.
 
-Reservation and dispatch are drop guards, so every exit path (including cancelled futures) releases credit and slots.
+Credit-style guards (`Dispatch`, `PayGuard`) are drop guards, so every exit path, including cancelled requests, releases slots and the payment mark.
 
-## Receipts
+## Payments
 
-Each successful response carries:
-
-```json
-"jett_receipt": {
-  "msg": "jett-receipt-v1|<job id>|<node id>|<tokens>|<unix ts>",
-  "sig": "<128 hex chars, ed25519 over the msg bytes>",
-  "pubkey": "<64 hex chars>"
-}
-```
-
-The coordinator's public key is also served at `GET /pubkey`. Receipts are the unit that will later be batched into a Merkle root for on-chain settlement. Today the coordinator attests that a node served `tokens` tokens; the node does not co-sign.
+x402 v2, `exact` scheme on Stellar (SEP-41 token transfer authorised by a signed Soroban auth entry). The facilitator (OpenZeppelin "Built on Stellar" on testnet) sponsors fees, re-simulates and submits the transaction. The coordinator never holds a client key and never builds transactions; it only relays `PaymentPayload` to the facilitator over HTTP. `JETT_PAY_TO` receives the USDC.
 
 ## Trust model (current)
 
 | Party | Can do |
 |---|---|
-| Coordinator operator | Read all prompts and answers, mint credits, forge receipts. |
-| Node operator | Read the prompts routed to it, return wrong answers. Cannot raise its token count above the request's reserve or touch credits. |
-| Client | Spend only the credit on its key. |
-
-Protections today: nodes need the shared `JETT_NODE_TOKEN`; billing is bounded by a coordinator-side ceiling; results are accepted only from the assigned node.
+| Coordinator operator | Read all prompts and answers, withhold answers, forge receipts (holds the signing key), keep all payments. |
+| Node operator | Read prompts routed to it, return wrong answers. Cannot raise what it earns above the reservation, and a lie in its token count is overridden by measurement. |
+| Caller | Spend only what it signs. Cannot widen the work a node does, replay a payment, or get an answer without a valid payment. |
+| Facilitator | Sees payments before the network does and can refuse to settle. |
 
 ## Known gaps
 
-- Shared node token, no per-node identity, no stake. A leaked token lets anyone join as a node.
-- State is in memory; there is no ledger persistence.
-- No verification of answer quality. Spot-checking is the next step.
-- Prompt token estimate is a byte heuristic (`bytes / 3 + 1`), not a tokenizer.
-- No streaming.
-- Plain HTTP/WS; TLS is expected from a reverse proxy.
+- Contributors are not paid on-chain; payments land in one coordinator account.
+- Shared node token: no per-node identity, no stake. A leaked token lets anyone register nodes.
+- Token counts are a byte heuristic.
+- No check that a node runs the model it names.
+- In-memory state; no streaming.
+- Plain HTTP/WS; TLS comes from a reverse proxy.
+- Cancelled work is free to the caller: a caller can drop the connection just before a node finishes.
 
 ## Planned
 
-- **Spot-check:** duplicate about 5% of requests to a second node with a fixed seed and temperature 0; mismatches lower trust and later slash stake.
-- **Stellar settlement:** a Soroban contract holds USDC top-ups and contributor stake. Credits are metered off-chain. Per epoch the coordinator posts a Merkle root of receipts and the contract pays contributors pro rata.
-- **Trust tiers:** attested hardware nodes (TEE) for private traffic; unattested nodes only for public, spot-checked traffic. Consumer-device TEEs mostly cannot cover GPU inference yet, so privacy claims will be limited to what a platform actually proves.
-- **Sharding:** layer-split serving for models too large for one device, restricted to low-latency groups of nodes, since pipeline parallelism over the internet costs a network hop per token.
+- **Soroban `jett-settle` contract:** per-epoch payouts to nodes, claimable by the node, with a Merkle root of receipts so inclusion can be checked on-chain. Nodes register a Stellar payout address.
+- **Per-node keys:** nodes sign a challenge with their payout key.
+- **Model honesty:** canary prompts at temperature 0 compared with known hashes; a spot check, not proof.
+- **Tokenizer-based counting, streaming, persistence of unsettled earnings.**
+- **Sharding** for models too large for one device, and hardware attestation tiers, later.

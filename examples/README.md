@@ -1,0 +1,41 @@
+# Paying client
+
+`pay.mjs` pays for one chat completion on Stellar testnet and prints the answer and the transaction link. Needs Node 22+.
+
+The Stellar CLI has no x402 command, so the payment is built by `@x402/stellar`. The CLI is only used to create and fund the wallet.
+
+## 1. Create and fund a wallet (testnet)
+
+```bash
+stellar keys generate agent-1 --network testnet --fund      # friendbot gives it XLM
+stellar keys address agent-1
+```
+
+Add the USDC trustline, then buy some USDC with XLM (testnet USDC issuer `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`):
+
+```bash
+USDC=USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5
+stellar tx new change-trust --source-account agent-1 --line $USDC --network testnet
+stellar tx new path-payment-strict-receive --source-account agent-1 --network testnet \
+  --send-asset native --dest-asset $USDC --destination agent-1 \
+  --dest-amount 50000000 --send-max 2000000000        # 5 USDC for up to 200 XLM (7 decimals)
+stellar token balance --id $USDC --account agent-1 --network testnet --decimal
+```
+
+The receiving account (`JETT_PAY_TO`) needs the same trustline, otherwise payments to it fail. If testnet liquidity is thin and the swap fails, try a smaller `--dest-amount` or ask in the Stellar Discord for testnet USDC.
+
+## 2. Run it
+
+```bash
+cd examples && npm install && cd ..
+STELLAR_SECRET="$(stellar keys secret agent-1)" JETT_URL=http://127.0.0.1:8787 node examples/pay.mjs "hello"
+```
+
+Or `./scripts/demo.sh` from the repo root, which starts everything first. The secret is read from the environment only; do not write it to a file or commit it.
+
+## 3. Check the payment
+
+```bash
+stellar tx fetch events --hash <tx> --network testnet     # the USDC transfer: payer, coordinator, amount
+node examples/verify_receipt.mjs response.json http://127.0.0.1:8787
+```

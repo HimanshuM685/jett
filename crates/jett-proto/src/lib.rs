@@ -37,10 +37,17 @@ mod tests {
     use super::*;
     #[test]
     fn roundtrip() {
-        let m = ToNode::Job(Job { id: "a".into(), body: serde_json::json!({"x":1}) });
+        let m = ToNode::Job(Job {
+            id: "a".into(),
+            body: serde_json::json!({"x":1}),
+        });
         let s = serde_json::to_string(&m).unwrap();
-        assert!(matches!(serde_json::from_str::<ToNode>(&s).unwrap(), ToNode::Job(j) if j.id == "a"));
+        assert!(
+            matches!(serde_json::from_str::<ToNode>(&s).unwrap(), ToNode::Job(j) if j.id == "a")
+        );
         let c = serde_json::to_string(&ToNode::Cancel { id: "b".into() }).unwrap();
-        assert!(matches!(serde_json::from_str::<ToNode>(&c).unwrap(), ToNode::Cancel { id } if id == "b"));
+        assert!(
+            matches!(serde_json::from_str::<ToNode>(&c).unwrap(), ToNode::Cancel { id } if id == "b")
+        );
     }
 }

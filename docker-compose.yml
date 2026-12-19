@@ -2,9 +2,11 @@ services:
   coordinator:
     build: { context: ., target: coordinator }
     restart: unless-stopped
+    init: true                  # forwards SIGTERM so `docker stop` is instant
     env_file: .env
     environment:
       JETT_ADDR: 0.0.0.0:8787
+      JETT_PUBLIC_URL: https://${JETT_DOMAIN}
     expose: ["8787"]            # reachable by caddy only, never published to the host
 
   caddy:
@@ -31,9 +33,12 @@ services:
     profiles: ["node"]
     build: { context: ., target: node }
     restart: unless-stopped
+    init: true
     depends_on: [llama, coordinator]
-    env_file: .env
-    environment:
+    environment:                # only what a node needs: it never sees signing or facilitator keys
+      JETT_NODE_TOKEN: ${JETT_NODE_TOKEN}
+      JETT_MODEL: ${JETT_MODEL:-default}
+      JETT_CAPACITY: ${JETT_CAPACITY:-1}
       JETT_COORDINATOR: ws://coordinator:8787/node
       JETT_LOCAL: http://llama:8080/v1/chat/completions
 

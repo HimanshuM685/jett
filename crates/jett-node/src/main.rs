@@ -4,11 +4,28 @@
 use futures_util::{SinkExt, StreamExt};
 use jett_proto::{Hello, Job, JobResult, ToNode};
 use serde_json::{json, Value};
-use std::{collections::HashMap, error::Error, sync::{Arc, Mutex}, time::Duration};
-use tokio::{sync::{mpsc, Semaphore}, task::AbortHandle};
-use tokio_tungstenite::{connect_async, tungstenite::{client::IntoClientRequest, http::HeaderValue, Message}};
+use std::{
+    collections::HashMap,
+    error::Error,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, Semaphore},
+    task::AbortHandle,
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
+};
 
-struct Cfg { coord: String, local: String, token: String, model: String, capacity: usize }
+struct Cfg {
+    coord: String,
+    local: String,
+    token: String,
+    model: String,
+    capacity: usize,
+}
 
 #[tokio::main]
 async fn main() {
@@ -18,28 +35,48 @@ async fn main() {
         local: env("JETT_LOCAL", "http://127.0.0.1:8080/v1/chat/completions"),
         token: std::env::var("JETT_NODE_TOKEN").expect("set JETT_NODE_TOKEN"),
         model: env("JETT_MODEL", "default"),
-        capacity: env("JETT_CAPACITY", "1").parse().expect("JETT_CAPACITY must be a number"),
+        capacity: env("JETT_CAPACITY", "1")
+            .parse()
+            .expect("JETT_CAPACITY must be a number"),
     };
+    if cfg.model.is_empty() || !(1..=64).contains(&cfg.capacity) {
+        eprintln!("error: JETT_MODEL must be non-empty and JETT_CAPACITY between 1 and 64");
+        std::process::exit(2);
+    }
     // Bounded: a hung local server fails the job instead of stalling the node forever.
-    let http = reqwest::Client::builder().timeout(Duration::from_secs(110)).build().unwrap();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(110))
+        .build()
+        .unwrap();
     loop {
-        if let Err(e) = run(&cfg, &http).await { eprintln!("disconnected: {e}"); }
+        if let Err(e) = run(&cfg, &http).await {
+            eprintln!("disconnected: {e}");
+        }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
 
 async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
     let mut req = cfg.coord.as_str().into_client_request()?;
-    req.headers_mut().insert("authorization", HeaderValue::from_str(&format!("Bearer {}", cfg.token))?);
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {}", cfg.token))?,
+    );
     let (ws, _) = connect_async(req).await?;
     println!("connected to {}", cfg.coord);
     let (mut sink, mut stream) = ws.split();
-    sink.send(Message::text(serde_json::to_string(&Hello { model: cfg.model.clone(), capacity: cfg.capacity })?)).await?;
+    sink.send(Message::text(serde_json::to_string(&Hello {
+        model: cfg.model.clone(),
+        capacity: cfg.capacity,
+    })?))
+    .await?;
 
     let (out, mut outrx) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
         while let Some(s) = outrx.recv().await {
-            if sink.send(Message::text(s)).await.is_err() { break; }
+            if sink.send(Message::text(s)).await.is_err() {
+                break;
+            }
         }
     });
     let sem = Arc::new(Semaphore::new(cfg.capacity));
@@ -54,14 +91,15 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
                         Ok(ToNode::Job(job)) => {
                             let (http, local, sem, out, tasks2) = (http.clone(), cfg.local.clone(), sem.clone(), out.clone(), tasks.clone());
                             let id = job.id.clone();
+                            // Hold the lock across spawn+insert so the task can't remove its entry before it exists.
+                            let mut t = tasks.lock().unwrap();
                             let h = tokio::spawn(async move {
                                 let _permit = sem.acquire_owned().await;
                                 let res = forward(&http, &local, job).await;
                                 tasks2.lock().unwrap().remove(&res.id);
                                 let _ = out.send(serde_json::to_string(&res).unwrap());
                             });
-                            if h.is_finished() { continue; }
-                            tasks.lock().unwrap().insert(id, h.abort_handle());
+                            t.insert(id, h.abort_handle());
                         }
                         Ok(ToNode::Cancel { id }) => {
                             if let Some(a) = tasks.lock().unwrap().remove(&id) { a.abort(); }
@@ -73,21 +111,30 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
                         },
                     }
                 }
-                Message::Close(_) => break,
+                Message::Close(_) => {
+                    eprintln!("coordinator closed the connection (bad JETT_MODEL/JETT_CAPACITY, or token rejected)");
+                    break;
+                }
                 _ => {} // ping/pong/binary: ignore (tungstenite answers pings itself)
             }
         }
         Ok::<(), Box<dyn Error>>(())
     }.await;
 
-    for a in tasks.lock().unwrap().values() { a.abort(); }
+    for a in tasks.lock().unwrap().values() {
+        a.abort();
+    }
     writer.abort();
     result
 }
 
 async fn forward(http: &reqwest::Client, local: &str, job: Job) -> JobResult {
     let id = job.id;
-    let fail = |id: String, e: String| JobResult { id, ok: false, body: json!({"error": e}) };
+    let fail = |id: String, e: String| JobResult {
+        id,
+        ok: false,
+        body: json!({"error": e}),
+    };
     match http.post(local).json(&job.body).send().await {
         Ok(r) => {
             let ok = r.status().is_success();
