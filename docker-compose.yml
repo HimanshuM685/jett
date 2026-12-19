@@ -1,0 +1,42 @@
+services:
+  coordinator:
+    build: { context: ., target: coordinator }
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      JETT_ADDR: 0.0.0.0:8787
+    expose: ["8787"]            # reachable by caddy only, never published to the host
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [coordinator]
+    ports: ["80:80", "443:443"]
+    environment:
+      JETT_DOMAIN: ${JETT_DOMAIN:?set JETT_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  # Optional: a node on the same machine. Put a GGUF at ./models/model.gguf first.
+  llama:
+    profiles: ["node"]
+    image: ghcr.io/ggml-org/llama.cpp:server
+    restart: unless-stopped
+    command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8080", "-c", "4096"]
+    volumes: ["./models:/models:ro"]
+
+  node:
+    profiles: ["node"]
+    build: { context: ., target: node }
+    restart: unless-stopped
+    depends_on: [llama, coordinator]
+    env_file: .env
+    environment:
+      JETT_COORDINATOR: ws://coordinator:8787/node
+      JETT_LOCAL: http://llama:8080/v1/chat/completions
+
+volumes:
+  caddy_data:
+  caddy_config:

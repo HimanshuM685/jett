@@ -1,0 +1,4 @@
+# Caddy gets and renews the TLS certificate automatically and proxies WebSockets (/node) as-is.
+{$JETT_DOMAIN} {
+	reverse_proxy coordinator:8787
+}

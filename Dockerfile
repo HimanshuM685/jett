@@ -1,0 +1,23 @@
+# Build:  docker build --target coordinator -t jett-coordinator .
+#         docker build --target node        -t jett-node .
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+RUN cargo build --release --locked
+
+FROM debian:bookworm-slim AS base
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home jett
+USER jett
+
+FROM base AS coordinator
+COPY --from=build /src/target/release/jett-coordinator /usr/local/bin/
+ENV JETT_ADDR=0.0.0.0:8787
+EXPOSE 8787
+CMD ["jett-coordinator"]
+
+FROM base AS node
+COPY --from=build /src/target/release/jett-node /usr/local/bin/
+CMD ["jett-node"]
