@@ -8,8 +8,9 @@ pub const MAX_RESULT_BYTES: usize = 4 << 20;
 /// Node -> coordinator, first message after connecting.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Hello {
-    pub model: String,
-    /// Max concurrent jobs the node accepts.
+    /// Ids of every model this node can serve.
+    pub models: Vec<String>,
+    /// Max concurrent jobs the node accepts, over all its models.
     pub capacity: usize,
     /// Stellar address (G... or C...) that this node's earnings go to.
     #[serde(default)]

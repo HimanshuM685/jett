@@ -3,9 +3,10 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, SigningKey, Verifier};
 use futures_util::{SinkExt, StreamExt};
-use jett_coordinator::{router, Config, Hub, PayCfg, S};
+use jett_coordinator::{catalog::Catalog, router, Config, Hub, PayCfg, S};
 use jett_proto::{Hello, JobResult, ToNode};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
@@ -30,7 +31,19 @@ const ADMIN: &str = "admin-token";
 const PAY_TO: &str = "GACID6GQXHUST7R2YPDXSRTSVUZERFOB7LRJX4TXW3NECZZKIT3GHSQE";
 
 /// Where fake nodes ask to be paid.
-const PAYOUT: &str = jett_coordinator::TESTNET_USDC;
+const PAYOUT: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+/// One token per byte, so token counts in tests are easy to predict.
+const TOKENIZER: &[u8] = include_bytes!("fixtures/byte.tokenizer.json");
+
+fn model(id: &str, price: u64) -> Value {
+    let sha = jett_coordinator::hex(&Sha256::digest(TOKENIZER));
+    json!({"id": id, "tokenizer": {"sha256": sha}, "context": 4096,
+           "max_output_tokens": 2048, "price_per_1k_tokens": price})
+}
+
+fn parse_catalog(models: Value) -> Result<Catalog, String> {
+    Catalog::parse(&models.to_string(), |_| Ok(TOKENIZER.to_vec()))
+}
 
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[9; 32])
@@ -95,21 +108,24 @@ struct Env {
     http: reqwest::Client,
 }
 
-async fn start(fac_url: Option<&str>, timeout_ms: u64) -> Env {
-    let pay = fac_url.map(|u| PayCfg {
-        pay_to: PAY_TO.into(),
-        network: "stellar:testnet".into(),
-        asset: jett_coordinator::TESTNET_USDC.into(),
-        price_per_1k: 1000,
-        facilitator_url: u.into(),
-        facilitator_key: "test-key".into(),
-        public_url: "http://localhost".into(),
-    });
+async fn start(fac_url: &str, timeout_ms: u64) -> Env {
+    let catalog = parse_catalog(json!([model("m", 1000), model("m2", 3000)])).unwrap();
+    start_with(catalog, fac_url, timeout_ms).await
+}
+
+async fn start_with(catalog: Catalog, fac_url: &str, timeout_ms: u64) -> Env {
     let cfg = Config {
         node_token: TOKEN.into(),
         key: key(),
-        dev_free: pay.is_none(),
-        pay,
+        pay: PayCfg {
+            pay_to: PAY_TO.into(),
+            network: "stellar:testnet".into(),
+            asset: PAYOUT.into(),
+            facilitator_url: fac_url.into(),
+            facilitator_key: "test-key".into(),
+            public_url: "http://localhost".into(),
+        },
+        catalog: Arc::new(catalog),
         job_timeout: Duration::from_millis(timeout_ms),
         node_share: 80,
         admin_token: Some(ADMIN.into()),
@@ -160,7 +176,7 @@ async fn fake_node(e: &Env, model: &str, mode: Mode) -> Counters {
     let (mut tx, mut rx) = ws.split();
     tx.send(Message::text(
         serde_json::to_string(&Hello {
-            model: model.into(),
+            models: model.split(',').map(String::from).collect(),
             capacity: 4,
             payout: PAYOUT.into(),
         })
@@ -314,7 +330,7 @@ async fn pay(e: &Env, nonce: &str) -> reqwest::Response {
 #[tokio::test]
 async fn unpaid_request_gets_402_with_requirements() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     let node = fake_node(&e, "m", reply("hello")).await;
     let pr = payment_required(&e).await;
     assert_eq!(pr["x402Version"], 2);
@@ -322,7 +338,7 @@ async fn unpaid_request_gets_402_with_requirements() {
     assert_eq!(a["scheme"], "exact");
     assert_eq!(a["network"], "stellar:testnet");
     assert_eq!(a["payTo"], PAY_TO);
-    assert_eq!(a["asset"], jett_coordinator::TESTNET_USDC);
+    assert_eq!(a["asset"], PAYOUT);
     assert!(
         a["amount"].as_str().unwrap().parse::<u64>().unwrap() >= 50,
         "price covers max_tokens"
@@ -335,7 +351,7 @@ async fn unpaid_request_gets_402_with_requirements() {
 async fn invalid_payment_never_reaches_a_node() {
     let (fu, fac) = start_fac().await;
     fac.invalid.store(true, SeqCst);
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     let node = fake_node(&e, "m", reply("hello")).await;
     let r = pay(&e, "n1").await;
     assert_eq!(r.status(), 402);
@@ -347,7 +363,7 @@ async fn invalid_payment_never_reaches_a_node() {
 #[tokio::test]
 async fn underpaid_request_never_reaches_a_node() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     let node = fake_node(&e, "m", reply("hello")).await;
     let pr = payment_required(&e).await;
     let r = e
@@ -370,7 +386,7 @@ async fn underpaid_request_never_reaches_a_node() {
 #[tokio::test]
 async fn paid_request_returns_answer_tx_and_verifiable_receipt() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     fake_node(&e, "m", reply("hello")).await;
     let r = pay(&e, "n3").await;
     assert_eq!(r.status(), 200);
@@ -413,7 +429,7 @@ async fn paid_request_returns_answer_tx_and_verifiable_receipt() {
 #[tokio::test]
 async fn payment_cannot_be_replayed() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     fake_node(&e, "m", reply("hello")).await;
     let pr = payment_required(&e).await;
     let sig = signature(&pr, "replay", None);
@@ -432,7 +448,7 @@ async fn payment_cannot_be_replayed() {
 #[tokio::test]
 async fn failed_job_is_never_settled_and_payment_can_be_retried() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     fake_node(&e, "m", Mode::Fail).await;
     let pr = payment_required(&e).await;
     let sig = signature(&pr, "failjob", None);
@@ -462,7 +478,7 @@ async fn failed_job_is_never_settled_and_payment_can_be_retried() {
 #[tokio::test]
 async fn zero_token_report_is_billed_by_measured_content() {
     let (fu, _fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     let long = "x".repeat(300);
     fake_node(
         &e,
@@ -491,15 +507,15 @@ async fn zero_token_report_is_billed_by_measured_content() {
     let body: Value = r.json().await.unwrap();
     let tokens = body["jett_receipt"]["fields"]["tokens"].as_i64().unwrap();
     assert!(
-        tokens >= 101,
-        "billed {tokens}, measured completion alone is 101"
+        (300..400).contains(&tokens),
+        "billed {tokens}, measured completion alone is 300"
     );
 }
 
 #[tokio::test]
 async fn billing_is_capped_by_the_reservation() {
     let (fu, _fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     fake_node(
         &e,
         "m",
@@ -513,14 +529,14 @@ async fn billing_is_capped_by_the_reservation() {
     let tokens = body["jett_receipt"]["fields"]["tokens"].as_i64().unwrap();
     assert!(
         tokens <= 50 + 100,
-        "capped at prompt estimate + max_tokens, got {tokens}"
+        "capped at prompt + max_tokens, got {tokens}"
     );
 }
 
 #[tokio::test]
 async fn request_is_retried_on_another_node_when_one_drops() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 3000).await;
+    let e = start(&fu, 3000).await;
     let bad = fake_node(&e, "m", Mode::Drop).await;
     let good = fake_node(&e, "m", reply("second")).await;
     // Round-robin guarantees the dropping node is picked within two requests; both must still succeed.
@@ -544,7 +560,7 @@ async fn request_is_retried_on_another_node_when_one_drops() {
 #[tokio::test]
 async fn three_failures_give_502_without_settling() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 3000).await;
+    let e = start(&fu, 3000).await;
     for _ in 0..3 {
         fake_node(&e, "m", Mode::Drop).await;
     }
@@ -556,7 +572,7 @@ async fn three_failures_give_502_without_settling() {
 #[tokio::test]
 async fn node_error_is_retried_on_another_node() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 3000).await;
+    let e = start(&fu, 3000).await;
     let bad = fake_node(&e, "m", Mode::Fail).await;
     let good = fake_node(&e, "m", reply("second")).await;
     // Four requests: round-robin picks the failing node first in at least one.
@@ -571,7 +587,7 @@ async fn node_error_is_retried_on_another_node() {
 #[tokio::test]
 async fn node_error_is_returned_when_every_node_fails() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 3000).await;
+    let e = start(&fu, 3000).await;
     let mut nodes = vec![];
     for _ in 0..3 {
         nodes.push(fake_node(&e, "m", Mode::Fail).await);
@@ -588,7 +604,7 @@ async fn node_error_is_returned_when_every_node_fails() {
 #[tokio::test]
 async fn timeout_cancels_the_job_on_the_node() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 300).await;
+    let e = start(&fu, 300).await;
     let node = fake_node(&e, "m", Mode::Hang).await;
     let r = pay(&e, "slow").await;
     assert_eq!(r.status(), 504);
@@ -603,36 +619,9 @@ async fn timeout_cancels_the_job_on_the_node() {
 }
 
 #[tokio::test]
-async fn dev_free_skips_payment_and_non_dev_does_not() {
-    let e = start(None, 2000).await;
-    fake_node(&e, "m", reply("free")).await;
-    let r = e
-        .http
-        .post(url(&e))
-        .json(&chat_body())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200);
-    let body: Value = r.json().await.unwrap();
-    assert_eq!(body["jett_receipt"]["fields"]["payer"], "dev-free");
-    let (fu, _) = start_fac().await;
-    let e2 = start(Some(&fu), 2000).await;
-    assert_eq!(
-        e2.http
-            .post(url(&e2))
-            .json(&chat_body())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        402
-    );
-}
-
-#[tokio::test]
 async fn caller_cannot_widen_the_work_a_node_does() {
-    let e = start(None, 2000).await;
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
     // a node that echoes the request it was given
     let mut req = format!("ws://{}/node", e.addr)
         .into_client_request()
@@ -645,9 +634,9 @@ async fn caller_cannot_widen_the_work_a_node_does() {
     let (mut tx, mut rx) = ws.split();
     tx.send(Message::text(
         serde_json::to_string(&Hello {
-            model: "m".into(),
+            models: vec!["m".into()],
             capacity: 1,
-            payout: String::new(),
+            payout: PAYOUT.into(),
         })
         .unwrap(),
     ))
@@ -671,19 +660,10 @@ async fn caller_cannot_widen_the_work_a_node_does() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let evil = json!({"model": "m", "stream": true, "max_tokens": 99999, "n": 8, "n_predict": 99999, "grammar": "x", "logit_bias": {"1": 5}, "response_format": {"type": "json_object"}, "json_schema": {}, "logprobs": true, "top_logprobs": 200, "n_probs": 9, "ignore_eos": true, "min_tokens": 9, "max_completion_tokens": 9, "temperature": 0.5, "messages": []});
-    let body: Value = e
-        .http
-        .post(url(&e))
-        .json(&evil)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let body: Value = pay_for(&e, "evil", &evil).await.json().await.unwrap();
     let seen = &body["seen"];
     assert_eq!(seen["stream"], false);
-    assert_eq!(seen["max_tokens"], 4096);
+    assert_eq!(seen["max_tokens"], 2048, "the model's own limit");
     let keys: Vec<_> = seen.as_object().unwrap().keys().collect();
     assert_eq!(
         keys,
@@ -693,7 +673,8 @@ async fn caller_cannot_widen_the_work_a_node_does() {
 
 #[tokio::test]
 async fn bad_json_and_bad_node_token_are_rejected() {
-    let e = start(None, 2000).await;
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
     let r = e.http.post(url(&e)).body("not json").send().await.unwrap();
     assert_eq!(r.status(), 400);
     assert!(r.json::<Value>().await.unwrap()["error"].is_string());
@@ -721,7 +702,7 @@ async fn pay_for(e: &Env, nonce: &str, body: &Value) -> reqwest::Response {
 #[tokio::test]
 async fn rewrapped_payment_is_still_a_replay() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     let node = fake_node(&e, "m", reply("hello")).await;
     assert_eq!(pay(&e, "wrap").await.status(), 200);
     let pr = payment_required(&e).await;
@@ -750,7 +731,7 @@ async fn rewrapped_payment_is_still_a_replay() {
 #[tokio::test]
 async fn payment_without_a_parsable_transaction_is_rejected() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     let pr = payment_required(&e).await;
     let mut p = decode(&signature(&pr, "x", None));
     p["payload"]["transaction"] = json!("AAAA");
@@ -769,7 +750,7 @@ async fn payment_without_a_parsable_transaction_is_rejected() {
 #[tokio::test]
 async fn signature_lifetime_covers_every_attempt_plus_settlement() {
     let (fu, _) = start_fac().await;
-    let e = start(Some(&fu), 100_000).await;
+    let e = start(&fu, 100_000).await;
     let pr = payment_required(&e).await;
     assert!(pr["accepts"][0]["maxTimeoutSeconds"].as_u64().unwrap() > 3 * 100);
 }
@@ -789,7 +770,7 @@ async fn settle_failures_are_told_apart() {
     ];
     for (fac_status, fac_body, want, tx, reusable) in cases {
         let (fu, fac) = start_fac().await;
-        let e = start(Some(&fu), 2000).await;
+        let e = start(&fu, 2000).await;
         fake_node(&e, "m", reply("hello")).await;
         *fac.settle_as.lock().unwrap() = Some((fac_status, fac_body.clone()));
         let r = pay(&e, "s").await;
@@ -809,7 +790,7 @@ async fn settle_failures_are_told_apart() {
 #[tokio::test]
 async fn rate_limited_verify_is_not_blamed_on_the_payment() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     *fac.verify_as.lock().unwrap() = Some((429, json!({"error": "rate limited"})));
     assert_eq!(pay(&e, "rl").await.status(), 502);
 }
@@ -823,12 +804,12 @@ async fn empty_answers_are_never_settled_but_tool_calls_are() {
         json!({"choices": [{"message": {"content": null, "reasoning_content": "hm"}}]}),
     ];
     for body in empty {
-        let e = start(Some(&fu), 2000).await;
+        let e = start(&fu, 2000).await;
         fake_node(&e, "m", Mode::Raw(body)).await;
         assert_eq!(pay(&e, "e").await.status(), 502);
     }
     assert_eq!(fac.settle.load(SeqCst), 0);
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     let call = json!({"choices": [{"message": {"content": null, "tool_calls": [{"id": "1"}]}}]});
     fake_node(&e, "m", Mode::Raw(call)).await;
     assert_eq!(pay(&e, "t").await.status(), 200);
@@ -837,11 +818,11 @@ async fn empty_answers_are_never_settled_but_tool_calls_are() {
 #[tokio::test]
 async fn node_usage_cannot_corrupt_the_receipt() {
     let tokens = |usage: Value| async move {
-        let e = start(None, 2000).await;
+        let (fu, _) = start_fac().await;
+        let e = start(&fu, 2000).await;
         let body = json!({"choices": [{"message": {"content": "hi"}}], "usage": usage});
         fake_node(&e, "m", Mode::Raw(body)).await;
-        let r = e.http.post(url(&e)).json(&chat_body()).send().await;
-        let v: Value = r.unwrap().json().await.unwrap();
+        let v: Value = pay(&e, "usage").await.json().await.unwrap();
         v["jett_receipt"]["fields"]["tokens"].as_i64().unwrap()
     };
     let honest = tokens(json!({"completion_tokens": 20})).await;
@@ -859,7 +840,7 @@ async fn node_usage_cannot_corrupt_the_receipt() {
 #[tokio::test]
 async fn slot_is_free_while_the_payment_settles() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
+    let e = start(&fu, 2000).await;
     fake_node(&e, "m", reply("hello")).await; // capacity 4
     fac.settle_delay_ms.store(1000, SeqCst);
     let first = futures_util::future::join_all(["a", "b", "c", "d"].map(|n| pay(&e, n)));
@@ -877,8 +858,8 @@ async fn slot_is_free_while_the_payment_settles() {
 #[tokio::test]
 async fn max_completion_tokens_sets_the_price_and_the_limit() {
     let (fu, _) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
-    let body = json!({"max_completion_tokens": 50, "messages": []});
+    let e = start(&fu, 2000).await;
+    let body = json!({"model": "m", "max_completion_tokens": 50, "messages": []});
     let r = e.http.post(url(&e)).json(&body).send().await.unwrap();
     let pr = decode(r.headers()["payment-required"].to_str().unwrap());
     let amount: u64 = pr["accepts"][0]["amount"]
@@ -887,16 +868,6 @@ async fn max_completion_tokens_sets_the_price_and_the_limit() {
         .parse()
         .unwrap();
     assert!((50..150).contains(&amount), "{amount}");
-}
-
-#[tokio::test]
-async fn receipt_names_the_serving_model_when_the_caller_did_not() {
-    let (fu, _) = start_fac().await;
-    let e = start(Some(&fu), 2000).await;
-    fake_node(&e, "llama-8b", reply("hello")).await;
-    let r = pay_for(&e, "nomodel", &json!({"max_tokens": 50, "messages": []})).await;
-    let body: Value = r.json().await.unwrap();
-    assert_eq!(body["jett_receipt"]["fields"]["model"], "llama-8b");
 }
 
 // ---- node earnings ----
@@ -913,7 +884,7 @@ async fn admin(e: &Env, path: &str, body: Value) -> reqwest::Response {
 #[tokio::test]
 async fn paid_calls_credit_the_node_share_and_settle_once() {
     let (fu, _) = start_fac().await;
-    let e = start(Some(&fu), 3000).await;
+    let e = start(&fu, 3000).await;
     fake_node(&e, "m", reply("hello")).await;
     assert_eq!(admin(&e, "epoch", json!({})).await.status(), 204);
 
@@ -955,7 +926,7 @@ async fn paid_calls_credit_the_node_share_and_settle_once() {
 #[tokio::test]
 async fn failed_or_unknown_settlement_credits_nothing() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 3000).await;
+    let e = start(&fu, 3000).await;
     fake_node(&e, "m", reply("hello")).await;
     for (i, (status, body)) in [
         (
@@ -981,7 +952,7 @@ async fn failed_or_unknown_settlement_credits_nothing() {
 #[tokio::test]
 async fn node_is_credited_even_if_the_caller_hangs_up_during_settlement() {
     let (fu, fac) = start_fac().await;
-    let e = start(Some(&fu), 3000).await;
+    let e = start(&fu, 3000).await;
     fake_node(&e, "m", reply("hello")).await;
     fac.settle_delay_ms.store(300, SeqCst);
     let call = async {
@@ -1004,7 +975,8 @@ async fn node_is_credited_even_if_the_caller_hangs_up_during_settlement() {
 
 #[tokio::test]
 async fn admin_routes_need_the_token() {
-    let e = start(None, 1000).await;
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 1000).await;
     for path in ["epoch", "epoch/1/posted"] {
         let r = e
             .http
@@ -1021,7 +993,7 @@ async fn admin_routes_need_the_token() {
 #[tokio::test]
 async fn node_without_a_valid_payout_address_is_rejected() {
     let (fu, _) = start_fac().await;
-    let e = start(Some(&fu), 1000).await;
+    let e = start(&fu, 1000).await;
     // the last one fails its checksum
     let typo = format!("{}A", &PAY_TO[..55]);
     for payout in ["", "nope", &typo] {
@@ -1033,7 +1005,7 @@ async fn node_without_a_valid_payout_address_is_rejected() {
             HeaderValue::from_str(&format!("Bearer {TOKEN}")).unwrap(),
         );
         let (mut ws, _) = connect_async(req).await.unwrap();
-        let hello = json!({"model": "m", "capacity": 1, "payout": payout});
+        let hello = json!({"models": ["m"], "capacity": 1, "payout": payout});
         ws.send(Message::text(hello.to_string())).await.unwrap();
         // the coordinator hangs up instead of registering the node
         let end = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
@@ -1041,4 +1013,140 @@ async fn node_without_a_valid_payout_address_is_rejected() {
         assert!(!matches!(end, Some(Ok(Message::Text(_)))));
         assert_eq!(e.hub.node_count(), 0);
     }
+}
+
+// ---- several models ----
+#[tokio::test]
+async fn requests_go_to_a_node_serving_the_model_at_its_own_price() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    let one = fake_node(&e, "m", reply("from one")).await;
+    // also lists a model the coordinator does not sell, which is ignored
+    let two = fake_node(&e, "m2,unlisted", reply("from two")).await;
+    let body = |m: &str| json!({"model": m, "max_tokens": 1000, "messages": []});
+    for (i, m) in ["m", "m2", "m", "m2"].into_iter().enumerate() {
+        let r: Value = pay_for(&e, &format!("route{i}"), &body(m))
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r["jett_receipt"]["fields"]["model"], m);
+    }
+    assert_eq!((one.jobs.load(SeqCst), two.jobs.load(SeqCst)), (2, 2));
+
+    let mut amounts = vec![];
+    for m in ["m", "m2"] {
+        let r = e.http.post(url(&e)).json(&body(m)).send().await.unwrap();
+        let pr = decode(r.headers()["payment-required"].to_str().unwrap());
+        let amount = pr["accepts"][0]["amount"].as_str().unwrap().to_string();
+        amounts.push(amount.parse::<u64>().unwrap());
+    }
+    // prompt "[]" is 2 tokens
+    assert_eq!(amounts, [1002, 3006]);
+
+    let list = format!("http://{}/v1/models", e.addr);
+    let list: Value = e.http.get(list).send().await.unwrap().json().await.unwrap();
+    let got: Vec<_> = list["data"].as_array().unwrap().iter().collect();
+    assert_eq!(got.len(), 2);
+    assert_eq!((&got[1]["id"], &got[1]["nodes"]), (&json!("m2"), &json!(1)));
+    assert_eq!(got[1]["pricing"]["per_1k_tokens"], "3000");
+}
+
+#[tokio::test]
+async fn bad_model_or_oversized_prompt_is_refused_before_payment() {
+    let (fu, fac) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    let long = json!([{"role": "user", "content": "x".repeat(4000)}]);
+    for (body, want) in [
+        (json!({"messages": []}), 400),
+        (json!({"model": "nope", "messages": []}), 404),
+        (json!({"model": "m"}), 400),
+        (
+            json!({"model": "m", "max_tokens": 100, "messages": long}),
+            400,
+        ),
+        (
+            json!({"model": "m", "max_tokens": 10, "messages": long}),
+            402,
+        ),
+    ] {
+        let r = e.http.post(url(&e)).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), want);
+    }
+    assert_eq!(fac.verify.load(SeqCst), 0);
+}
+
+#[test]
+fn bad_catalogs_are_refused() {
+    assert!(parse_catalog(json!([model("ok", 1)])).is_ok());
+    let mut wrong_hash = model("a", 1);
+    wrong_hash["tokenizer"]["sha256"] = json!("00");
+    let mut too_long = model("a", 1);
+    too_long["max_output_tokens"] = json!(4096);
+    for bad in [
+        json!([]),
+        json!([model("a", 1), model("a", 1)]),
+        json!([model("../a", 1)]),
+        json!([model("a|b", 1)]),
+        json!([model("a", 0)]),
+        json!([wrong_hash]),
+        json!([too_long]),
+    ] {
+        assert!(parse_catalog(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+/// Every model in models.json answers through a real jett-node and llama-server.
+/// Only the facilitator is a stand-in. Start the models first (scripts/llama.sh), then:
+///   cargo build && JETT_LOCAL=http://127.0.0.1:8080 cargo test real_models -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "needs llama-server running with the models from models.json"]
+async fn real_models() {
+    let local = std::env::var("JETT_LOCAL").expect("set JETT_LOCAL");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let load = || Catalog::load(&root.join("models.json"), &root.join("models")).unwrap();
+    let catalog = load();
+    let (fu, _) = start_fac().await;
+    let e = start_with(load(), &fu, 120_000).await;
+    let target = std::env::current_exe().unwrap();
+    let bin = target.ancestors().nth(2).unwrap().join("jett-node");
+    let mut node = std::process::Command::new(bin)
+        .env("JETT_COORDINATOR", format!("ws://{}/node", e.addr))
+        .env("JETT_LOCAL", &local)
+        .env("JETT_NODE_TOKEN", TOKEN)
+        .env("JETT_PAYOUT_ADDRESS", PAYOUT)
+        .env_remove("JETT_MODELS")
+        .spawn()
+        .expect("run `cargo build` first");
+    let check = async {
+        while e.hub.node_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for m in catalog.iter() {
+            let body = json!({"model": m.id, "max_tokens": 120, "temperature": 0, "messages":
+                [{"role": "user", "content": "In one sentence, why does a blockchain need consensus? \u{1F680}"}]});
+            let r = pay_for(&e, &m.id, &body).await;
+            assert_eq!(r.status(), 200, "{}", m.id);
+            let v: Value = r.json().await.unwrap();
+            let text = v["choices"][0]["message"]["content"].as_str().unwrap();
+            let reported = v["usage"]["completion_tokens"].as_u64().unwrap();
+            let ours = m.count_tokens(text).unwrap();
+            println!(
+                "{}: ours {ours}, llama-server {reported}, finish {}\n  {text}",
+                m.id, v["choices"][0]["finish_reason"]
+            );
+            assert!(!text.trim().is_empty());
+            assert!(
+                ours.abs_diff(reported) <= 2,
+                "{}: {ours} vs {reported}",
+                m.id
+            );
+            assert_eq!(v["jett_receipt"]["fields"]["model"], m.id.as_str());
+        }
+    };
+    let done = tokio::time::timeout(Duration::from_secs(400), check);
+    let res = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(done)).await;
+    node.kill().unwrap();
+    node.wait().unwrap();
+    res.unwrap().expect("timed out");
 }

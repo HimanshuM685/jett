@@ -1,5 +1,5 @@
 //! Contributor node: dials out to the coordinator (works behind NAT), forwards jobs to a local
-//! OpenAI-compatible server (llama.cpp `llama-server`).
+//! OpenAI-compatible server (llama.cpp `llama-server`), which may serve several models.
 //! ponytail: non-streaming, no model download/attestation yet.
 use futures_util::{SinkExt, StreamExt};
 use jett_proto::{Hello, Job, JobResult, ToNode, MAX_RESULT_BYTES};
@@ -23,31 +23,18 @@ struct Cfg {
     coord: String,
     local: String,
     token: String,
-    model: String,
+    /// Serve only these; every model the local server lists if empty.
+    only: Vec<String>,
     capacity: usize,
     payout: String,
 }
 
 #[tokio::main]
 async fn main() {
-    let env = |k: &str, d: &str| std::env::var(k).unwrap_or(d.into());
-    let cfg = Cfg {
-        coord: env("JETT_COORDINATOR", "ws://127.0.0.1:8787/node"),
-        local: env("JETT_LOCAL", "http://127.0.0.1:8080/v1/chat/completions"),
-        token: std::env::var("JETT_NODE_TOKEN").expect("set JETT_NODE_TOKEN"),
-        model: env("JETT_MODEL", "default"),
-        capacity: env("JETT_CAPACITY", "1")
-            .parse()
-            .expect("JETT_CAPACITY must be a number"),
-        payout: env("JETT_PAYOUT_ADDRESS", ""),
-    };
-    if cfg.model.is_empty() || !(1..=64).contains(&cfg.capacity) {
-        eprintln!("error: JETT_MODEL must be non-empty and JETT_CAPACITY between 1 and 64");
+    let cfg = config().unwrap_or_else(|e| {
+        eprintln!("error: {e}");
         std::process::exit(2);
-    }
-    if cfg.payout.is_empty() {
-        eprintln!("warning: JETT_PAYOUT_ADDRESS is not set; only a JETT_DEV_FREE coordinator accepts this node");
-    }
+    });
     let http = reqwest::Client::new(); // each job sets its own timeout, see `forward`
     loop {
         if let Err(e) = run(&cfg, &http).await {
@@ -57,17 +44,67 @@ async fn main() {
     }
 }
 
+fn config() -> Result<Cfg, String> {
+    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let need = |k: &str, what: &str| get(k).ok_or(format!("set {k} ({what})"));
+    let capacity = get("JETT_CAPACITY").unwrap_or("1".into()).parse().ok();
+    Ok(Cfg {
+        coord: need("JETT_COORDINATOR", "for example wss://host/node")?,
+        local: need(
+            "JETT_LOCAL",
+            "base URL of the model server, for example http://127.0.0.1:8080",
+        )?
+        .trim_end_matches('/')
+        .into(),
+        token: need("JETT_NODE_TOKEN", "from the coordinator's operator")?,
+        payout: need(
+            "JETT_PAYOUT_ADDRESS",
+            "Stellar G... or C... address for your earnings",
+        )?,
+        only: get("JETT_MODELS")
+            .map(|v| v.split(',').map(|m| m.trim().to_string()).collect())
+            .unwrap_or_default(),
+        capacity: capacity
+            .filter(|c| (1..=64).contains(c))
+            .ok_or("JETT_CAPACITY must be between 1 and 64")?,
+    })
+}
+
+/// The models to offer: what the local server lists, narrowed by JETT_MODELS.
+async fn local_models(cfg: &Cfg, http: &reqwest::Client) -> Result<Vec<String>, Box<dyn Error>> {
+    let url = format!("{}/v1/models", cfg.local);
+    let get = http.get(&url).timeout(Duration::from_secs(10)).send();
+    let list: Value = get.await?.error_for_status()?.json().await?;
+    let mut ids: Vec<String> = list["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect();
+    if let Some(m) = cfg.only.iter().find(|m| !ids.contains(m)) {
+        return Err(format!("JETT_MODELS names {m}, but {url} does not list it").into());
+    }
+    if !cfg.only.is_empty() {
+        ids = cfg.only.clone();
+    }
+    if ids.is_empty() {
+        return Err(format!("{url} lists no models").into());
+    }
+    Ok(ids)
+}
+
 async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
+    let models = local_models(cfg, http).await?;
     let mut req = cfg.coord.as_str().into_client_request()?;
     req.headers_mut().insert(
         "authorization",
         HeaderValue::from_str(&format!("Bearer {}", cfg.token))?,
     );
     let (ws, _) = connect_async(req).await?;
-    println!("connected to {}", cfg.coord);
+    println!("connected to {}, offering {}", cfg.coord, models.join(", "));
     let (mut sink, mut stream) = ws.split();
     sink.send(Message::text(serde_json::to_string(&Hello {
-        model: cfg.model.clone(),
+        models,
         capacity: cfg.capacity,
         payout: cfg.payout.clone(),
     })?))
@@ -114,7 +151,7 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
                     }
                 }
                 Message::Close(_) => {
-                    eprintln!("coordinator closed the connection (bad JETT_MODEL, JETT_CAPACITY or JETT_PAYOUT_ADDRESS?)");
+                    eprintln!("coordinator closed the connection (bad JETT_PAYOUT_ADDRESS, or no model it sells?)");
                     break;
                 }
                 _ => {} // ping/pong/binary: ignore (tungstenite answers pings itself)
@@ -156,7 +193,7 @@ async fn forward(http: &reqwest::Client, local: &str, job: Job) -> JobResult {
     // coordinator normally cancels first; this is the backstop.
     let timeout = Duration::from_secs(job.timeout_secs.unwrap_or(110));
     match http
-        .post(local)
+        .post(format!("{local}/v1/chat/completions"))
         .timeout(timeout)
         .json(&job.body)
         .send()

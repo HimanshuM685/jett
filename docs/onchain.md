@@ -20,7 +20,7 @@ Each row is one paid chat completion. Open the hash and look for a USDC `transfe
 
 ## How to record a row
 
-1. Run `./scripts/demo.sh` with a funded client wallet. It prints `tx:` and a link.
+1. Run `./scripts/demo.sh "your question"` with a funded client wallet. It makes one paid call per model and prints `tx:` and a link for each.
 2. Check it: `stellar tx fetch events --hash <tx> --network testnet` shows the `transfer` (payer, recipient, amount).
 3. Add the row above with the date. Do not add rows you did not produce from a real run.
 
@@ -49,7 +49,7 @@ Put the printed `C...` id in `.env` as `JETT_SETTLE_CONTRACT`.
 
 ### Pay and claim
 
-`./scripts/demo.sh` with `JETT_SETTLE_CONTRACT` set makes a paid call, posts an epoch and checks the receipt against the on-chain root. To post an epoch from a running coordinator: `./scripts/settle.sh`.
+`./scripts/demo.sh` with `JETT_SETTLE_CONTRACT` set makes a paid call per model, posts an epoch and checks the receipt against the on-chain root. To post an epoch from a running coordinator: `./scripts/settle.sh`.
 
 The node then claims with its own wallet. A `G...` account needs the USDC trustline first (see [examples/README.md](../examples/README.md)):
 

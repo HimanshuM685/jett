@@ -18,7 +18,9 @@ RUN mkdir /data && chown jett /data
 USER jett
 VOLUME /data
 COPY --from=build /src/target/release/jett-coordinator /usr/local/bin/
-ENV JETT_ADDR=0.0.0.0:8787 JETT_STATE_FILE=/data/jett-state.json
+# Mount models.json and the tokenizers at /jett (docker-compose.yml does).
+ENV JETT_ADDR=0.0.0.0:8787 JETT_STATE_FILE=/data/jett-state.json \
+    JETT_CATALOG=/jett/models.json JETT_MODELS_DIR=/jett/models
 EXPOSE 8787
 CMD ["jett-coordinator"]
 

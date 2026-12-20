@@ -28,10 +28,13 @@ The receiving account (`JETT_PAY_TO`) needs the same trustline, otherwise paymen
 
 ```bash
 cd examples && npm install && cd ..
-STELLAR_SECRET="$(stellar keys secret agent-1)" JETT_URL=http://127.0.0.1:8787 node examples/pay.mjs "hello"
+export JETT_URL=http://127.0.0.1:8787 JETT_NETWORK=stellar:testnet
+curl -s $JETT_URL/v1/models                # what is on sale
+STELLAR_SECRET="$(stellar keys secret agent-1)" JETT_RESPONSE_FILE=response.json \
+  node examples/pay.mjs qwen2.5-1.5b-instruct "hello" 64     # model, prompt, max_tokens
 ```
 
-Or `./scripts/demo.sh` from the repo root, which starts everything first. The secret is read from the environment only; do not write it to a file or commit it.
+Or `./scripts/demo.sh "hello"` from the repo root, which starts everything first. The secret is read from the environment only; do not write it to a file or commit it.
 
 ## 3. Check the payment
 

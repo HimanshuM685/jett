@@ -8,7 +8,10 @@ services:
     environment:
       JETT_ADDR: 0.0.0.0:8787
       JETT_PUBLIC_URL: https://${JETT_DOMAIN}
-    volumes: ["jett_state:/data"] # unpaid node earnings
+    volumes:
+      - jett_state:/data        # unpaid node earnings
+      - ./models.json:/jett/models.json:ro
+      - ./models:/jett/models:ro # only the tokenizers are read: scripts/fetch-models.sh tokenizers
     expose: ["8787"]            # reachable by caddy only, never published to the host
 
   caddy:
@@ -23,13 +26,21 @@ services:
       - caddy_data:/data
       - caddy_config:/config
 
-  # Optional: a node on the same machine. Put a GGUF at ./models/model.gguf first.
+  # Optional: a node on the same machine, serving every model in models.json.
+  # Run scripts/fetch-models.sh first.
   llama:
     profiles: ["node"]
     image: ghcr.io/ggml-org/llama.cpp:server
     restart: unless-stopped
-    command: ["-m", "/models/model.gguf", "--host", "0.0.0.0", "--port", "8080", "-c", "4096"]
-    volumes: ["./models:/models:ro"]
+    entrypoint: ["bash", "/jett/scripts/llama.sh"]
+    environment:
+      PATH: /app:/usr/local/bin:/usr/bin:/bin
+      LLAMA_HOST: 0.0.0.0
+      JETT_CAPACITY: ${JETT_CAPACITY:-1}
+    volumes:
+      - ./scripts/llama.sh:/jett/scripts/llama.sh:ro
+      - ./models.json:/jett/models.json:ro
+      - ./models:/jett/models:ro
 
   node:
     profiles: ["node"]
@@ -39,11 +50,11 @@ services:
     depends_on: [llama, coordinator]
     environment:                # only what a node needs: it never sees signing or facilitator keys
       JETT_NODE_TOKEN: ${JETT_NODE_TOKEN}
-      JETT_MODEL: ${JETT_MODEL:-default}
+      JETT_MODELS: ${JETT_MODELS:-}
       JETT_CAPACITY: ${JETT_CAPACITY:-1}
       JETT_PAYOUT_ADDRESS: ${JETT_PAYOUT_ADDRESS:-}
       JETT_COORDINATOR: ws://coordinator:8787/node
-      JETT_LOCAL: http://llama:8080/v1/chat/completions
+      JETT_LOCAL: http://llama:8080
 
 volumes:
   jett_state:

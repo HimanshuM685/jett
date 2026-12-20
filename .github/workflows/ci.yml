@@ -18,16 +18,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
-  demo:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: JETT_DEV_FREE=1 ./scripts/demo.sh
-
   contract:
     runs-on: ubuntu-latest
     defaults:

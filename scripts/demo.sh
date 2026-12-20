@@ -1,73 +1,66 @@
 #!/usr/bin/env bash
-# One-command demo: mock model + node + coordinator + a client that pays on Stellar testnet.
+# Run all of Jett on this machine and buy one answer from every model in models.json.
+# Real models, real payments on the Stellar network in .env.
 #
-#   ./scripts/demo.sh                 paid run (needs .env, see .env.example, and a funded testnet identity)
-#   JETT_DEV_FREE=1 ./scripts/demo.sh free run: no wallet, no payment (local development only)
+#   ./scripts/demo.sh "your question"     (needs .env, see .env.example, and a funded wallet)
 #
 # Only starts and stops the processes it launches itself.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-[ -f .env ] && { set -a; . ./.env; set +a; }
-export JETT_NODE_TOKEN="${JETT_NODE_TOKEN:-$(openssl rand -hex 32)}"
-export JETT_ADMIN_TOKEN="${JETT_ADMIN_TOKEN:-$(openssl rand -hex 32)}"
-export JETT_ADDR="${JETT_ADDR:-127.0.0.1:8787}"
-export JETT_URL="http://${JETT_ADDR}"
-export JETT_MODEL="${JETT_MODEL:-mock}"
+PROMPT="${1:?usage: ./scripts/demo.sh \"your question\"}"
+[ -f .env ] || { echo "no .env: copy .env.example and fill it in" >&2; exit 1; }
+set -a; . ./.env; set +a
+for v in JETT_NODE_TOKEN JETT_SIGNING_KEY JETT_PAY_TO JETT_PAYOUT_ADDRESS JETT_NETWORK JETT_ASSET \
+         JETT_FACILITATOR_URL JETT_FACILITATOR_KEY; do
+  [ -n "${!v:-}" ] || { echo "set $v in .env (see .env.example)" >&2; exit 1; }
+done
+export JETT_ADDR="${JETT_ADDR:-127.0.0.1:8787}" LLAMA_PORT="${LLAMA_PORT:-8080}"
+export JETT_URL="http://${JETT_ADDR}" JETT_LOCAL="http://127.0.0.1:${LLAMA_PORT}"
 export JETT_PUBLIC_URL="${JETT_PUBLIC_URL:-$JETT_URL}"
-LOGS="$(mktemp -d)"
-
-if [ "${JETT_DEV_FREE:-0}" = "1" ]; then
-  export JETT_SIGNING_KEY="${JETT_SIGNING_KEY:-$(openssl rand -hex 32)}"
-else
-  : "${JETT_SIGNING_KEY:?set JETT_SIGNING_KEY in .env (openssl rand -hex 32); keep it, it signs every receipt}"
-  : "${JETT_PAY_TO:?set JETT_PAY_TO in .env (Stellar G... address that receives payments)}"
-  : "${JETT_FACILITATOR_KEY:?set JETT_FACILITATOR_KEY in .env (https://channels.openzeppelin.com/testnet/gen)}"
-  if [ -z "${JETT_PAYOUT_ADDRESS:-}" ]; then
-    echo "JETT_PAYOUT_ADDRESS not set: the demo node's earnings go to JETT_PAY_TO"
-    export JETT_PAYOUT_ADDRESS="$JETT_PAY_TO"
-  fi
-  if [ -z "${STELLAR_SECRET:-}" ]; then
-    STELLAR_SECRET="$(stellar keys secret "${STELLAR_IDENTITY:-agent-1}")" \
-      || { echo "No STELLAR_SECRET and no stellar identity '${STELLAR_IDENTITY:-agent-1}'. See examples/README.md" >&2; exit 1; }
-  fi
-  export -n STELLAR_SECRET   # only pay.mjs gets it, not cargo, npm or the servers
+if [ -z "${STELLAR_SECRET:-}" ]; then
+  STELLAR_SECRET="$(stellar keys secret "${STELLAR_IDENTITY:-agent-1}")" \
+    || { echo "No STELLAR_SECRET and no stellar identity '${STELLAR_IDENTITY:-agent-1}'. See examples/README.md" >&2; exit 1; }
 fi
+export -n STELLAR_SECRET   # only pay.mjs gets it, not cargo, npm or the servers
+# one-off token for the settle step, unless .env has one
+export JETT_ADMIN_TOKEN="${JETT_ADMIN_TOKEN:-$(openssl rand -hex 32)}"
+LOGS="$(mktemp -d)"
 
 PIDS=()
 cleanup() { for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done; }
 trap cleanup EXIT
+# name, pid, log, command: wait until the command succeeds while the process lives
+ready() {
+  local name="$1" pid="$2" log="$3"; shift 3
+  for _ in $(seq 150); do
+    kill -0 "$pid" 2>/dev/null || break
+    "$@" >/dev/null 2>&1 && return
+    sleep 0.2
+  done
+  echo "$name did not start:" >&2; tail -20 "$log" >&2; exit 1
+}
 
 command -v cargo >/dev/null || { echo "cargo not found (install Rust)" >&2; exit 1; }
+./scripts/fetch-models.sh
 cargo build --release --quiet
-[ -d examples/node_modules ] || (cd examples && npm install --silent)
+(cd examples && npm ci --silent)
 
-python3 scripts/mock_llm.py >"$LOGS/mock.log" 2>&1 & MOCK=$!; PIDS+=("$MOCK")
-mock_up() {
-  curl -sf -o /dev/null -H 'content-type: application/json' -d '{"messages":[]}' \
-    http://127.0.0.1:8080/v1/chat/completions
-}
-# A dead mock means port 8080 is taken: whatever answers there is not ours.
-for _ in $(seq 50); do ! kill -0 "$MOCK" 2>/dev/null || mock_up && break; sleep 0.2; done
-kill -0 "$MOCK" 2>/dev/null && mock_up \
-  || { echo "mock model did not start on 127.0.0.1:8080 (is the port in use?):" >&2; cat "$LOGS/mock.log" >&2; exit 1; }
+./scripts/llama.sh >"$LOGS/llama.log" 2>&1 & PIDS+=($!)
+ready "llama-server (is port $LLAMA_PORT in use?)" $! "$LOGS/llama.log" curl -sf "$JETT_LOCAL/v1/models"
 ./target/release/jett-coordinator >"$LOGS/coordinator.log" 2>&1 & PIDS+=($!)
-for _ in $(seq 50); do curl -sf "$JETT_URL/pubkey" >/dev/null && break; sleep 0.2; done
-curl -sf "$JETT_URL/pubkey" >/dev/null || { echo "coordinator did not start:" >&2; cat "$LOGS/coordinator.log" >&2; exit 1; }
+ready coordinator $! "$LOGS/coordinator.log" curl -sf "$JETT_URL/pubkey"
 JETT_COORDINATOR="ws://${JETT_ADDR}/node" ./target/release/jett-node >"$LOGS/node.log" 2>&1 & PIDS+=($!)
-for _ in $(seq 50); do grep -q joined "$LOGS/coordinator.log" && break; sleep 0.2; done
-grep -q joined "$LOGS/coordinator.log" || { echo "node did not join" >&2; cat "$LOGS/node.log" >&2; exit 1; }
+ready node $! "$LOGS/node.log" grep -q joined "$LOGS/coordinator.log"
 
 echo "coordinator up, receipt pubkey: $(curl -s "$JETT_URL/pubkey")"
-if [ "${JETT_DEV_FREE:-0}" = "1" ]; then
-  curl -s "$JETT_URL/v1/chat/completions" -H 'content-type: application/json' \
-    -d '{"messages":[{"role":"user","content":"hello jett"}]}' | tee "$LOGS/response.json"; echo
-  node examples/verify_receipt.mjs "$LOGS/response.json" "$JETT_URL"
-else
-  STELLAR_SECRET="$STELLAR_SECRET" JETT_RESPONSE_FILE="$LOGS/response.json" \
-    node examples/pay.mjs "${1:-Say hello in five words.}"
-  # With a deployed jett-settle contract, also pay the node and prove the receipt is included.
-  [ -z "${JETT_SETTLE_CONTRACT:-}" ] || ./scripts/settle.sh
-  node examples/verify_receipt.mjs "$LOGS/response.json" "$JETT_URL"
-fi
+MODELS="$(curl -sf "$JETT_URL/v1/models" | python3 -c 'import json,sys; print(*[m["id"] for m in json.load(sys.stdin)["data"]])')"
+for m in $MODELS; do
+  echo; echo "== $m"
+  STELLAR_SECRET="$STELLAR_SECRET" JETT_RESPONSE_FILE="$LOGS/$m.json" node examples/pay.mjs "$m" "$PROMPT"
+done
+echo
+# With a deployed jett-settle contract, also pay the node, so the receipts can be proven on-chain.
+[ -z "${JETT_SETTLE_CONTRACT:-}" ] || ./scripts/settle.sh
+for m in $MODELS; do node examples/verify_receipt.mjs "$LOGS/$m.json" "$JETT_URL"; done
 echo "logs: $LOGS"

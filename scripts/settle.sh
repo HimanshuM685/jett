@@ -15,13 +15,18 @@ fi
 URL="${JETT_URL:-http://${JETT_ADDR:-127.0.0.1:8787}}"
 : "${JETT_ADMIN_TOKEN:?set JETT_ADMIN_TOKEN to the value the coordinator runs with}"
 : "${JETT_SETTLE_CONTRACT:?set JETT_SETTLE_CONTRACT (C... id, see docs/onchain.md)}"
+case "${JETT_NETWORK:?set JETT_NETWORK}" in
+  stellar:pubnet) NETWORK=mainnet ;;
+  stellar:*) NETWORK="${JETT_NETWORK#stellar:}" ;;
+  *) echo "JETT_NETWORK must look like stellar:testnet" >&2; exit 1 ;;
+esac
 
 admin() { # path, body (the token goes through stdin, not the process list)
   printf 'header = "authorization: Bearer %s"\n' "$JETT_ADMIN_TOKEN" \
     | curl -sS --fail-with-body -K - -H 'content-type: application/json' -d "$2" "$URL/admin/$1"
 }
 contract() { # extra CLI flags, then -- function args
-  stellar contract invoke --quiet --network testnet --id "$JETT_SETTLE_CONTRACT" \
+  stellar contract invoke --quiet --network "$NETWORK" --id "$JETT_SETTLE_CONTRACT" \
     --source-account "${JETT_ADMIN_IDENTITY:-jett-admin}" "$@"
 }
 view() { contract --send=no -- "$@" | tr -d '"[:space:]'; }
@@ -40,7 +45,7 @@ else
   epoch=$((epoch + 1))
   echo "posting epoch $epoch: $(field receipts <<<"$batch") receipts, payouts $payouts"
   # Not --quiet: the CLI prints the transaction hash and link.
-  stellar contract invoke --network testnet --id "$JETT_SETTLE_CONTRACT" --send=yes \
+  stellar contract invoke --network "$NETWORK" --id "$JETT_SETTLE_CONTRACT" --send=yes \
     --source-account "${JETT_ADMIN_IDENTITY:-jett-admin}" \
     -- post_epoch --epoch "$epoch" --payouts "$payouts" --root "$root"
 fi

@@ -1,7 +1,8 @@
 //! Jett coordinator: relay and router that holds no model weights.
 //! Callers pay per request over x402 (Stellar); nodes connect outbound over WebSocket.
-//! ponytail: routing state in memory, one shared node token, completion tokens are a byte-heuristic estimate, earnings in one JSON file.
-//! Upgrade path: per-node keys, real tokenizer.
+//! ponytail: routing state in memory, one shared node token, earnings in one JSON file.
+//! Upgrade path: per-node keys.
+pub mod catalog;
 pub mod ledger;
 pub mod x402;
 
@@ -16,6 +17,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use catalog::{Catalog, Model};
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use jett_proto::{Hello, Job, JobResult, ToNode, MAX_RESULT_BYTES};
@@ -36,8 +38,8 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 use x402::{Fail, PaymentKey, Settlement};
 
-const DEFAULT_MAX_TOKENS: i64 = 1024;
-const MAX_TOKENS_CAP: i64 = 4096;
+/// Answer limit when the caller sets none (or the model's own limit, if lower).
+const DEFAULT_MAX_TOKENS: u64 = 1024;
 const MAX_ATTEMPTS: usize = 3;
 /// The only request fields forwarded to a node. Anything else could make it work more than we
 /// priced (`n`, `grammar`, `response_format`, `logprobs`, `ignore_eos`, ...).
@@ -58,9 +60,6 @@ const FORWARDED_FIELDS: [&str; 14] = [
     "tool_choice",
     "parallel_tool_calls",
 ];
-pub const TESTNET_USDC: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
-pub const TESTNET_FACILITATOR: &str = "https://channels.openzeppelin.com/x402/testnet";
-
 #[derive(Clone)]
 pub struct PayCfg {
     /// Stellar account that receives payments (G...).
@@ -69,8 +68,6 @@ pub struct PayCfg {
     pub network: String,
     /// SEP-41 token contract (C...).
     pub asset: String,
-    /// Asset base units charged per 1000 reserved tokens.
-    pub price_per_1k: u64,
     pub facilitator_url: String,
     pub facilitator_key: String,
     /// Public base URL, only used for the `resource.url` field of the 402.
@@ -81,9 +78,8 @@ pub struct PayCfg {
 pub struct Config {
     pub node_token: String,
     pub key: SigningKey,
-    /// Skip payment entirely. Local development only.
-    pub dev_free: bool,
-    pub pay: Option<PayCfg>,
+    pub pay: PayCfg,
+    pub catalog: Arc<Catalog>,
     pub job_timeout: Duration,
     /// Percent of each paid call credited to the node that served it.
     pub node_share: u64,
@@ -100,42 +96,25 @@ impl Config {
 
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
         let get = |k: &str| get(k).filter(|v| !v.is_empty());
-        let dev_free = get("JETT_DEV_FREE").as_deref() == Some("1");
-        let node_token =
-            get("JETT_NODE_TOKEN").ok_or("set JETT_NODE_TOKEN (secret nodes use to register)")?;
-        let key = match get("JETT_SIGNING_KEY") {
-            Some(s) => SigningKey::from_bytes(&unhex32(&s).ok_or("JETT_SIGNING_KEY must be 64 hex chars")?),
-            None if dev_free => {
-                eprintln!("warning: random signing key; receipts won't verify after a restart");
-                SigningKey::from_bytes(&rand::random())
-            }
-            None => return Err("set JETT_SIGNING_KEY (64 hex chars, `openssl rand -hex 32`) or JETT_DEV_FREE=1 for local dev".into()),
+        let need = |k: &str, what: &str| get(k).ok_or(format!("set {k} ({what})"));
+        let node_token = need("JETT_NODE_TOKEN", "secret nodes use to register")?;
+        let key = need("JETT_SIGNING_KEY", "64 hex chars, `openssl rand -hex 32`")?;
+        let key =
+            SigningKey::from_bytes(&unhex32(&key).ok_or("JETT_SIGNING_KEY must be 64 hex chars")?);
+        let pay = PayCfg {
+            pay_to: need("JETT_PAY_TO", "Stellar G... address that receives payments")?,
+            network: need("JETT_NETWORK", "for example stellar:testnet")?,
+            asset: need("JETT_ASSET", "C... contract of the token callers pay in")?,
+            facilitator_url: need("JETT_FACILITATOR_URL", "x402 facilitator")?,
+            facilitator_key: need("JETT_FACILITATOR_KEY", "API key for the facilitator")?,
+            public_url: need("JETT_PUBLIC_URL", "base URL callers use")?,
         };
-        let pay = if dev_free {
-            None
-        } else {
-            let pay_to = get("JETT_PAY_TO")
-                .ok_or("set JETT_PAY_TO (Stellar G... address that receives payments)")?;
-            if !matches!(pay_to.parse(), Ok(ScAddress::Account(_))) {
-                return Err("JETT_PAY_TO is not a Stellar G... address".into());
-            }
-            Some(PayCfg {
-                pay_to,
-                network: get("JETT_NETWORK").unwrap_or("stellar:testnet".into()),
-                asset: get("JETT_ASSET").unwrap_or(TESTNET_USDC.into()),
-                price_per_1k: match get("JETT_PRICE_PER_1K_TOKENS") {
-                    Some(v) => v.parse().map_err(|_| {
-                        "JETT_PRICE_PER_1K_TOKENS must be a whole number of asset base units"
-                    })?,
-                    None => 1000,
-                },
-                facilitator_url: get("JETT_FACILITATOR_URL").unwrap_or(TESTNET_FACILITATOR.into()),
-                facilitator_key: get("JETT_FACILITATOR_KEY").ok_or(
-                    "set JETT_FACILITATOR_KEY (https://channels.openzeppelin.com/testnet/gen)",
-                )?,
-                public_url: get("JETT_PUBLIC_URL").unwrap_or("http://127.0.0.1:8787".into()),
-            })
-        };
+        if !matches!(pay.pay_to.parse(), Ok(ScAddress::Account(_))) {
+            return Err("JETT_PAY_TO is not a Stellar G... address".into());
+        }
+        if !matches!(pay.asset.parse(), Ok(ScAddress::Contract(_))) {
+            return Err("JETT_ASSET is not a Stellar C... address".into());
+        }
         let job_timeout = Duration::from_secs(match get("JETT_JOB_TIMEOUT_SECS") {
             Some(v) => v
                 .parse()
@@ -150,19 +129,20 @@ impl Config {
                 .ok_or("JETT_NODE_SHARE must be a whole percentage from 0 to 100")?,
             None => 80,
         };
+        let path = |k: &str, default: &str| PathBuf::from(get(k).unwrap_or(default.into()));
+        let catalog = Catalog::load(
+            &path("JETT_CATALOG", "models.json"),
+            &path("JETT_MODELS_DIR", "models"),
+        )?;
         Ok(Config {
             node_token,
             key,
-            dev_free,
             pay,
+            catalog: Arc::new(catalog),
             job_timeout,
             node_share,
             admin_token: get("JETT_ADMIN_TOKEN"),
-            state_file: (!dev_free).then(|| {
-                get("JETT_STATE_FILE")
-                    .unwrap_or("jett-state.json".into())
-                    .into()
-            }),
+            state_file: Some(path("JETT_STATE_FILE", "jett-state.json")),
         })
     }
 }
@@ -191,11 +171,17 @@ pub fn unhex32(s: &str) -> Option<[u8; 32]> {
 }
 
 struct Node {
-    model: String,
+    models: Vec<String>,
     payout: String,
     capacity: usize,
     inflight: usize,
     tx: mpsc::UnboundedSender<ToNode>,
+}
+
+impl Node {
+    fn serves(&self, model: &str) -> bool {
+        self.models.iter().any(|m| m == model)
+    }
 }
 
 pub struct Hub {
@@ -240,6 +226,7 @@ pub fn router(h: S) -> Router {
         .route("/node", get(node_ws))
         .route("/pubkey", get(pubkey))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/models", get(models))
         .route("/receipts/{job}/proof", get(receipt_proof))
         .route("/admin/epoch", post(freeze_epoch))
         .route("/admin/epoch/{epoch}/posted", post(epoch_posted))
@@ -257,6 +244,27 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
 
 async fn pubkey(State(h): State<S>) -> String {
     h.pubkey()
+}
+
+/// What can be bought, at what price, and whether a node is serving it right now.
+async fn models(State(h): State<S>) -> Response {
+    let nodes = h.nodes.lock().unwrap();
+    let serving = |id: &str| nodes.values().filter(|n| n.serves(id)).count();
+    let data: Vec<Value> = h
+        .cfg
+        .catalog
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id, "object": "model", "owned_by": "jett",
+                "context_length": m.context, "max_output_tokens": m.max_output_tokens,
+                "pricing": {"per_1k_tokens": m.price_per_1k.to_string(),
+                            "asset": h.cfg.pay.asset, "network": h.cfg.pay.network},
+                "nodes": serving(&m.id),
+            })
+        })
+        .collect();
+    Json(json!({"object": "list", "data": data})).into_response()
 }
 
 /// Proof that a receipt is under the Merkle root posted on-chain for its epoch.
@@ -339,33 +347,39 @@ async fn handle_node(sock: WebSocket, h: S) {
     })
     .await;
     let hello = match hello {
-        Ok(Some(x)) if !x.model.is_empty() && (1..=64).contains(&x.capacity) => x,
+        Ok(Some(x)) if (1..=64).contains(&x.capacity) => x,
         _ => {
             eprintln!("rejected node: missing or invalid Hello");
             return;
         }
     };
-    let free_without_payout = h.cfg.dev_free && hello.payout.is_empty();
-    if !free_without_payout && !valid_payout(&hello.payout) {
+    if !valid_payout(&hello.payout) {
         eprintln!(
             "rejected node: JETT_PAYOUT_ADDRESS {:?} is not a Stellar G... or C... address",
             hello.payout
         );
         return;
     }
+    let mut models = hello.models;
+    models.retain(|m| h.cfg.catalog.get(m).is_some());
+    if models.is_empty() {
+        eprintln!("rejected node: it serves no model from the catalog");
+        return;
+    }
     let nid = uuid::Uuid::new_v4().to_string();
     let (jtx, mut jrx) = mpsc::unbounded_channel::<ToNode>();
+    let serving = models.join(", ");
     h.nodes.lock().unwrap().insert(
         nid.clone(),
         Node {
-            model: hello.model,
+            models,
             payout: hello.payout,
             capacity: hello.capacity,
             inflight: 0,
             tx: jtx,
         },
     );
-    println!("node {nid} joined");
+    println!("node {nid} joined, serving {serving}");
     let send = tokio::spawn(async move {
         while let Some(m) = jrx.recv().await {
             if tx
@@ -439,21 +453,20 @@ impl Drop for PayGuard {
     }
 }
 
-/// The node a job went to, as it registered.
+/// The node a job went to.
 struct Served {
     node: String,
-    model: String,
     payout: String,
 }
 
 type Pick = Result<(Served, mpsc::UnboundedSender<ToNode>), (StatusCode, &'static str)>;
 
 /// Least-loaded node serving `model`, round-robin among ties; marks a slot busy.
-fn pick(h: &Hub, model: Option<&str>, tried: &[String]) -> Pick {
+fn pick(h: &Hub, model: &str, tried: &[String]) -> Pick {
     let mut nodes = h.nodes.lock().unwrap();
     let mut c: Vec<String> = nodes
         .iter()
-        .filter(|(id, n)| !tried.contains(id) && model.is_none_or(|m| n.model == m))
+        .filter(|(id, n)| !tried.contains(id) && n.serves(model))
         .map(|(id, _)| id.clone())
         .collect();
     if c.is_empty() {
@@ -474,106 +487,125 @@ fn pick(h: &Hub, model: Option<&str>, tried: &[String]) -> Pick {
     n.inflight += 1;
     let served = Served {
         node: id,
-        model: n.model.clone(),
         payout: n.payout.clone(),
     };
     Ok((served, n.tx.clone()))
 }
 
-/// Byte heuristic for token counts. ponytail: swap for the model's tokenizer.
-fn est_tokens(bytes: usize) -> i64 {
-    if bytes == 0 {
-        0
-    } else {
-        (bytes / 3 + 1) as i64
-    }
-}
-
 struct Ctx {
     body_hash: String,
+    model: String,
     payer: String,
-    prompt_est: i64,
-    reserve: i64,
-    /// (payment payload, our requirements) when paying
-    pay: Option<(Value, Value)>,
-    guard: Option<PayGuard>,
+    prompt_tokens: u64,
+    reserve: u64,
+    /// What the caller signed, what we asked for, and the amount in it.
+    payment: Value,
+    reqs: Value,
+    amount: u64,
+    guard: PayGuard,
 }
 
 async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
     let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(&raw) else {
         return err(StatusCode::BAD_REQUEST, "body must be a JSON object");
     };
+    let Some(id) = obj.get("model").and_then(Value::as_str) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "model is required, see GET /v1/models",
+        );
+    };
+    let catalog = h.cfg.catalog.clone();
+    let Some(model) = catalog.get(id) else {
+        return err(StatusCode::NOT_FOUND, "unknown model, see GET /v1/models");
+    };
+    if !obj.get("messages").is_some_and(Value::is_array) {
+        return err(StatusCode::BAD_REQUEST, "messages must be an array");
+    }
     // We set the cost ceiling; callers cannot widen it. Streaming isn't supported yet.
     let max = ["max_tokens", "max_completion_tokens"]
         .iter()
-        .find_map(|k| obj.get(*k).and_then(Value::as_i64).filter(|n| *n > 0))
+        .find_map(|k| obj.get(*k).and_then(Value::as_u64).filter(|n| *n > 0))
         .unwrap_or(DEFAULT_MAX_TOKENS)
-        .min(MAX_TOKENS_CAP);
+        .min(model.max_output_tokens);
     obj.retain(|k, _| FORWARDED_FIELDS.contains(&k.as_str()));
     obj.insert("max_tokens".into(), json!(max));
     obj.insert("stream".into(), json!(false));
-    let model = obj.get("model").and_then(Value::as_str).map(str::to_string);
+    let prompt_tokens = match prompt_tokens(model, &obj) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("{e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "cannot count tokens");
+        }
+    };
+    let reserve = prompt_tokens + max;
+    if reserve > model.context {
+        let m = format!(
+            "prompt ({prompt_tokens} tokens) plus max_tokens ({max}) exceeds the model's context of {}",
+            model.context
+        );
+        return err(StatusCode::BAD_REQUEST, &m);
+    }
     let body = Value::Object(obj);
-    let body_str = body.to_string(); // serde_json maps are sorted, so this is deterministic
-    let prompt_est = est_tokens(body_str.len());
-    let reserve = prompt_est + max;
+    let body_hash = hex(&Sha256::digest(body.to_string())); // serde_json maps are sorted, so this is deterministic
     let job_secs = h.cfg.job_timeout.as_secs().max(1);
 
-    let mut ctx = Ctx {
-        body_hash: hex(&Sha256::digest(body_str.as_bytes())),
-        payer: "dev-free".into(),
-        prompt_est,
-        reserve,
-        pay: None,
-        guard: None,
+    let p = &h.cfg.pay;
+    let budget = job_secs.saturating_mul(MAX_ATTEMPTS as u64);
+    let amount = x402::price(reserve, model.price_per_1k);
+    let reqs = x402::requirements(p, amount, budget);
+    let Some(sig) = headers
+        .get("payment-signature")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return x402::payment_required(p, &reqs, "PAYMENT-SIGNATURE header is required");
     };
-
-    if let Some(p) = &h.cfg.pay {
-        let budget = job_secs.saturating_mul(MAX_ATTEMPTS as u64);
-        let reqs = x402::requirements(p, x402::price(reserve as u64, p.price_per_1k), budget);
-        let Some(sig) = headers
-            .get("payment-signature")
-            .and_then(|v| v.to_str().ok())
-        else {
-            return x402::payment_required(p, &reqs, "PAYMENT-SIGNATURE header is required");
-        };
-        let Some(payload) = x402::unb64(sig) else {
-            return err(StatusCode::BAD_REQUEST, "malformed PAYMENT-SIGNATURE");
-        };
-        if !x402::accepts_match(&payload, &reqs) {
-            return x402::payment_required(p, &reqs, "payment does not match the requirements");
-        }
-        let Some(keys) = x402::payment_keys(&payload) else {
-            return err(
-                StatusCode::BAD_REQUEST,
-                "PAYMENT-SIGNATURE has no transaction with signed auth entries",
-            );
-        };
-        {
-            let mut used = h.used_payments.lock().unwrap();
-            if keys.iter().any(|k| used.contains(k)) {
-                return x402::payment_required(p, &reqs, "payment already used");
-            }
-            used.extend(keys.iter().cloned());
-        }
-        ctx.guard = Some(PayGuard {
-            h: h.clone(),
-            keys,
-            settled: false,
-        });
-        match x402::verify(&h, p, &payload, &reqs).await {
-            Ok(payer) => ctx.payer = payer,
-            Err(Fail::Invalid(why)) => return x402::payment_required(p, &reqs, &why),
-            Err(Fail::Unreachable(m)) => return err(StatusCode::BAD_GATEWAY, &m),
-        }
-        ctx.pay = Some((payload, reqs));
+    let Some(payment) = x402::unb64(sig) else {
+        return err(StatusCode::BAD_REQUEST, "malformed PAYMENT-SIGNATURE");
+    };
+    if !x402::accepts_match(&payment, &reqs) {
+        return x402::payment_required(p, &reqs, "payment does not match the requirements");
     }
+    let Some(keys) = x402::payment_keys(&payment) else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "PAYMENT-SIGNATURE has no transaction with signed auth entries",
+        );
+    };
+    {
+        let mut used = h.used_payments.lock().unwrap();
+        if keys.iter().any(|k| used.contains(k)) {
+            return x402::payment_required(p, &reqs, "payment already used");
+        }
+        used.extend(keys.iter().cloned());
+    }
+    let guard = PayGuard {
+        h: h.clone(),
+        keys,
+        settled: false,
+    };
+    let payer = match x402::verify(&h, p, &payment, &reqs).await {
+        Ok(payer) => payer,
+        Err(Fail::Invalid(why)) => return x402::payment_required(p, &reqs, &why),
+        Err(Fail::Unreachable(m)) => return err(StatusCode::BAD_GATEWAY, &m),
+    };
+    let ctx = Ctx {
+        body_hash,
+        model: model.id.clone(),
+        payer,
+        prompt_tokens,
+        reserve,
+        payment,
+        reqs,
+        amount,
+        guard,
+    };
 
     let mut tried = vec![];
     let mut timed_out = false;
     let mut node_error = None;
     for _ in 0..MAX_ATTEMPTS {
-        let (served, ntx) = match pick(&h, model.as_deref(), &tried) {
+        let (served, ntx) = match pick(&h, &ctx.model, &tried) {
             Ok(x) => x,
             Err((c, m)) => {
                 return if tried.is_empty() {
@@ -644,13 +676,16 @@ fn all_failed(timed_out: bool, node_error: Option<Value>) -> Response {
     (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response()
 }
 
+/// The prompt as the caller wrote it, in the model's own tokens. What the model server adds (chat
+/// template, default system prompt; about 20 to 25 tokens for the current models) is not charged.
+fn prompt_tokens(model: &Model, body: &serde_json::Map<String, Value>) -> Result<u64, String> {
+    let part = |k: &str| body.get(k).map(Value::to_string).unwrap_or_default();
+    Ok(model.count_tokens(&part("messages"))? + model.count_tokens(&part("tools"))?)
+}
+
 /// Count tokens ourselves, settle the payment, sign the receipt.
 async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String) -> Response {
-    let Served {
-        node: nid,
-        model,
-        payout,
-    } = served;
+    let Served { node: nid, payout } = served;
     let Some(choices) = out.get("choices").and_then(Value::as_array) else {
         return err(StatusCode::BAD_GATEWAY, "node returned an invalid response");
     };
@@ -668,50 +703,40 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
         .collect::<Vec<_>>()
         .join("\n");
     // Never trust the node's count: bill the larger of what it reported and what we measured.
-    let counted = est_tokens(content.len());
-    let usage = |k: &str| out["usage"][k].as_i64();
+    let counted = h.cfg.catalog.get(&c.model).unwrap().count_tokens(&content);
+    let counted = counted.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        0
+    });
+    let usage = |k: &str| out["usage"][k].as_u64();
     let reported = usage("completion_tokens")
         .or_else(|| {
-            let prompt = usage("prompt_tokens").unwrap_or(c.prompt_est);
+            let prompt = usage("prompt_tokens").unwrap_or(c.prompt_tokens);
             Some(usage("total_tokens")?.saturating_sub(prompt))
         })
         .unwrap_or(0)
-        .clamp(0, c.reserve); // untrusted: bound it before doing arithmetic
+        .min(c.reserve); // untrusted: bound it before doing arithmetic
     if reported * 5 < counted * 4 || reported * 4 > counted * 5 {
-        eprintln!(
-            "flag node {nid}: reported {reported} completion tokens, measured about {counted}"
-        );
+        eprintln!("flag node {nid}: reported {reported} completion tokens, measured {counted}");
     }
-    let tokens = (c.prompt_est + reported.max(counted)).min(c.reserve);
+    let tokens = (c.prompt_tokens + reported.max(counted)).min(c.reserve);
 
-    let mut tx = String::new();
-    let mut hdr = None;
-    if let (Some(p), Some((payload, reqs))) = (&h.cfg.pay, &c.pay) {
-        if let Some(g) = c.guard.as_mut() {
-            g.settled = true;
-        } // keep the payment marked used once we try
-        match x402::settle(&h, p, payload, reqs).await {
-            Settlement::Paid(s) => {
-                tx = s["transaction"].as_str().unwrap_or("").to_string();
-                if let Some(pp) = s["payer"].as_str().filter(|p| !p.is_empty()) {
-                    c.payer = pp.to_string();
-                }
-                hdr = Some(x402::b64(&s));
-            }
-            Settlement::Rejected(why) => {
-                return x402::payment_required(p, reqs, &format!("settlement failed: {why}"))
-            }
-            Settlement::NotAttempted(m) => {
-                if let Some(g) = c.guard.as_mut() {
-                    g.settled = false;
-                }
-                return err(StatusCode::BAD_GATEWAY, &m);
-            }
-            // Not a 402 (a client would pay twice) nor a 5xx (SDKs retry those on their own).
-            // ponytail: no on-chain lookup; poll the tx over Stellar RPC and release the answer.
-            Settlement::Unknown { tx, why } => {
-                eprintln!("settlement outcome unknown, job {job_id}, tx {tx:?}: {why}");
-                return (
+    let p = &h.cfg.pay;
+    c.guard.settled = true; // keep the payment marked used once we try
+    let paid = match x402::settle(&h, p, &c.payment, &c.reqs).await {
+        Settlement::Paid(s) => s,
+        Settlement::Rejected(why) => {
+            return x402::payment_required(p, &c.reqs, &format!("settlement failed: {why}"))
+        }
+        Settlement::NotAttempted(m) => {
+            c.guard.settled = false;
+            return err(StatusCode::BAD_GATEWAY, &m);
+        }
+        // Not a 402 (a client would pay twice) nor a 5xx (SDKs retry those on their own).
+        // ponytail: no on-chain lookup; poll the tx over Stellar RPC and release the answer.
+        Settlement::Unknown { tx, why } => {
+            eprintln!("settlement outcome unknown, job {job_id}, tx {tx:?}: {why}");
+            return (
                     StatusCode::FAILED_DEPENDENCY,
                     Json(json!({
                         "error": format!("settlement outcome unknown, you may have been charged; check the transaction before paying again: {why}"),
@@ -720,8 +745,11 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
                     })),
                 )
                     .into_response();
-            }
         }
+    };
+    let tx = paid["transaction"].as_str().unwrap_or("");
+    if let Some(payer) = paid["payer"].as_str().filter(|p| !p.is_empty()) {
+        c.payer = payer.to_string();
     }
 
     let resp_hash = hex(&Sha256::digest(content.as_bytes()));
@@ -734,34 +762,27 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
     let msg = format!(
         "jett-receipt-v3|{job_id}|{}|{payout}|{}|{tokens}|{}|{resp_hash}|{tx}|{ts}",
         clean(&c.payer),
-        clean(&model),
+        c.model,
         c.body_hash
     );
-    if let Some((_, reqs)) = &c.pay {
-        let paid: u64 = reqs["amount"].as_str().unwrap().parse().unwrap();
-        let share = (paid as u128 * h.cfg.node_share as u128 / 100) as u64;
-        let saved = h
-            .ledger
-            .lock()
-            .unwrap()
-            .credit(&payout, share, &job_id, &msg);
-        if let Err(e) = saved {
-            eprintln!(
-                "EARNINGS NOT SAVED, lost on restart: job {job_id}, {share} to {payout}: {e}"
-            );
-        }
+    let share = (c.amount as u128 * h.cfg.node_share as u128 / 100) as u64;
+    let saved = h
+        .ledger
+        .lock()
+        .unwrap()
+        .credit(&payout, share, &job_id, &msg);
+    if let Err(e) = saved {
+        eprintln!("EARNINGS NOT SAVED, lost on restart: job {job_id}, {share} to {payout}: {e}");
     }
     let sig = hex(&h.cfg.key.sign(msg.as_bytes()).to_bytes());
     out["jett_receipt"] = json!({
         "msg": msg, "sig": sig, "pubkey": h.pubkey(),
-        "fields": {"job": job_id, "payer": c.payer, "node": nid, "node_payout": payout, "model": model, "tokens": tokens,
+        "fields": {"job": job_id, "payer": c.payer, "node": nid, "node_payout": payout, "model": c.model, "tokens": tokens,
                    "request_sha256": c.body_hash, "response_sha256": resp_hash, "x402_tx": tx, "ts": ts},
     });
     let mut resp = (StatusCode::OK, Json(out)).into_response();
-    if let Some(v) = hdr {
-        resp.headers_mut()
-            .insert("payment-response", HeaderValue::from_str(&v).unwrap());
-    }
+    let v = HeaderValue::from_str(&x402::b64(&paid)).unwrap();
+    resp.headers_mut().insert("payment-response", v);
     resp
 }
 
@@ -773,8 +794,15 @@ mod tests {
         Hub::new(Config {
             node_token: "t".into(),
             key: SigningKey::from_bytes(&[7; 32]),
-            dev_free: true,
-            pay: None,
+            pay: PayCfg {
+                pay_to: String::new(),
+                network: String::new(),
+                asset: String::new(),
+                facilitator_url: String::new(),
+                facilitator_key: String::new(),
+                public_url: String::new(),
+            },
+            catalog: Default::default(),
             job_timeout: Duration::from_secs(1),
             node_share: 80,
             admin_token: None,
@@ -787,7 +815,7 @@ mod tests {
         h.nodes.lock().unwrap().insert(
             id.into(),
             Node {
-                model: model.into(),
+                models: model.split(',').map(String::from).collect(),
                 payout: String::new(),
                 capacity,
                 inflight,
@@ -802,7 +830,7 @@ mod tests {
         add(&h, "a", "m", 4, 2);
         add(&h, "b", "m", 4, 0);
         for _ in 0..3 {
-            let (s, _) = pick(&h, None, &[]).unwrap();
+            let (s, _) = pick(&h, "m", &[]).unwrap();
             assert_eq!(s.node, "b");
             h.nodes.lock().unwrap().get_mut("b").unwrap().inflight = 0;
         }
@@ -815,7 +843,7 @@ mod tests {
         add(&h, "b", "m", 100, 0);
         let mut seen = HashSet::new();
         for _ in 0..4 {
-            let id = pick(&h, None, &[]).unwrap().0.node;
+            let id = pick(&h, "m", &[]).unwrap().0.node;
             h.nodes.lock().unwrap().get_mut(&id).unwrap().inflight = 0;
             seen.insert(id);
         }
@@ -827,46 +855,58 @@ mod tests {
         let h = hub();
         add(&h, "full", "m", 1, 1);
         add(&h, "other", "x", 1, 0);
-        add(&h, "ok", "m", 1, 0);
-        assert_eq!(pick(&h, Some("m"), &[]).unwrap().0.node, "ok");
+        add(&h, "ok", "x,m", 1, 0); // serves two models
+        assert_eq!(pick(&h, "m", &[]).unwrap().0.node, "ok");
         // "ok" is now busy and the rest don't qualify
-        assert_eq!(pick(&h, Some("m"), &[]).err().unwrap().1, "all nodes busy");
+        assert_eq!(pick(&h, "m", &[]).err().unwrap().1, "all nodes busy");
         assert_eq!(
-            pick(&h, Some("m"), &["ok".into(), "full".into()])
+            pick(&h, "m", &["ok".into(), "full".into()])
                 .err()
                 .unwrap()
                 .1,
             "no node available for this model"
         );
         assert_eq!(
-            pick(&h, Some("nope"), &[]).err().unwrap().0,
+            pick(&h, "nope", &[]).err().unwrap().0,
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
     #[test]
-    fn config_requires_signing_key_unless_dev() {
-        let base = |extra: &[(&str, &str)]| {
-            let mut m: HashMap<String, String> =
-                HashMap::from([("JETT_NODE_TOKEN".into(), "t".into())]);
-            m.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-            move |k: &str| m.get(k).cloned()
-        };
-        assert!(Config::from_lookup(base(&[("JETT_DEV_FREE", "1")])).is_ok());
-        let e = Config::from_lookup(base(&[])).err().unwrap();
-        assert!(e.contains("JETT_SIGNING_KEY"), "{e}");
-        // empty value counts as unset
-        assert!(Config::from_lookup(base(&[("JETT_SIGNING_KEY", "")])).is_err());
+    fn config_names_each_missing_setting() {
+        let g = "GACID6GQXHUST7R2YPDXSRTSVUZERFOB7LRJX4TXW3NECZZKIT3GHSQE";
         let key = "11".repeat(32);
-        let e = Config::from_lookup(base(&[("JETT_SIGNING_KEY", &key)]))
-            .err()
-            .unwrap();
-        assert!(e.contains("JETT_PAY_TO"), "{e}");
+        let all = [
+            ("JETT_NODE_TOKEN", "t"),
+            ("JETT_SIGNING_KEY", &key),
+            ("JETT_PAY_TO", g),
+            ("JETT_NETWORK", "stellar:testnet"),
+            ("JETT_ASSET", CONTRACT),
+            ("JETT_FACILITATOR_URL", "http://f"),
+            ("JETT_FACILITATOR_KEY", "k"),
+            ("JETT_PUBLIC_URL", "http://j"),
+            ("JETT_CATALOG", "/no/such/catalog.json"),
+        ];
+        let load = |skip: &str, empty: &str| {
+            let get = |k: &str| {
+                let (_, v) = all.iter().find(|(n, _)| *n == k && k != skip)?;
+                Some(if k == empty { "" } else { v }.to_string())
+            };
+            Config::from_lookup(get).err().unwrap()
+        };
+        for (k, _) in &all[..8] {
+            assert!(load(k, "").contains(&format!("set {k}")), "{k}");
+            assert!(load("", k).contains(&format!("set {k}")), "{k} empty");
+        }
+        // everything set: the next thing it needs is the catalog
+        assert!(load("", "").contains("/no/such/catalog.json"));
     }
+
+    const CONTRACT: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 
     #[test]
     fn payout_address_needs_a_valid_checksum() {
-        assert!(valid_payout(TESTNET_USDC));
+        assert!(valid_payout(CONTRACT));
         assert!(valid_payout(
             "GACID6GQXHUST7R2YPDXSRTSVUZERFOB7LRJX4TXW3NECZZKIT3GHSQE"
         ));

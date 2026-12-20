@@ -7,11 +7,6 @@ async fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     });
-    if cfg.dev_free {
-        eprintln!(
-            "WARNING: JETT_DEV_FREE=1, payment is disabled. Never use this on a public host."
-        );
-    }
     let hub = Hub::new(cfg).unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

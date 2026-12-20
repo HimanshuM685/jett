@@ -1,15 +1,17 @@
-// Verifies a Jett receipt: its signature against GET /pubkey, then its inclusion in the epoch
-// whose Merkle root the jett-settle contract stores on Stellar testnet.
-//   node examples/verify_receipt.mjs response.json [http://127.0.0.1:8787]
-// response.json is a saved chat completion. Set JETT_SETTLE_CONTRACT to check the on-chain root.
+// Verifies a Jett receipt: its signature against GET /pubkey, that the answer is the
+// one that was signed, then its inclusion in the epoch
+// whose Merkle root the jett-settle contract stores on Stellar.
+//   node examples/verify_receipt.mjs response.json <coordinator url>
+// response.json is a saved chat completion. To check the on-chain root, set
+// JETT_SETTLE_CONTRACT, JETT_NETWORK and STELLAR_RPC_URL.
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-const [file, url = "http://127.0.0.1:8787"] = process.argv.slice(2);
-if (!file) { console.error("usage: verify_receipt.mjs response.json [coordinator-url]"); process.exit(2); }
+const [file, url] = process.argv.slice(2);
+if (!file || !url) { console.error("usage: verify_receipt.mjs response.json <coordinator url>"); process.exit(2); }
 const base = url.replace(/\/$/, "");
 
-const { jett_receipt: r } = JSON.parse(readFileSync(file, "utf8"));
+const { jett_receipt: r, choices } = JSON.parse(readFileSync(file, "utf8"));
 if (!r) { console.error("no jett_receipt in file"); process.exit(1); }
 
 // Trust the key the coordinator publishes, not the one inside the response.
@@ -23,6 +25,11 @@ console.log(ok ? "signature OK" : "signature INVALID");
 console.log({ version, job, payer, nodePayout, model, tokens, reqHash, respHash, tx, ts: new Date(ts * 1000).toISOString() });
 if (r.pubkey !== pubHex) console.log("warning: receipt pubkey differs from /pubkey");
 if (!ok) process.exit(1);
+
+const answer = choices.map((c) => c.message?.content).filter((c) => typeof c === "string").join("\n");
+const same = createHash("sha256").update(answer).digest("hex") === respHash;
+console.log(same ? "answer matches the receipt" : "answer DOES NOT match the receipt");
+if (!same) process.exit(1);
 
 if (tx) {
   const res = await fetch(`${base}/receipts/${encodeURIComponent(job)}/proof`);
@@ -46,10 +53,12 @@ if (tx) {
 
 async function onChainRoot(contractId, epoch) {
   const { contract, Networks } = await import("@stellar/stellar-sdk");
+  const passphrase = { "stellar:testnet": Networks.TESTNET, "stellar:pubnet": Networks.PUBLIC }[process.env.JETT_NETWORK];
+  if (!passphrase || !process.env.STELLAR_RPC_URL) throw new Error("set JETT_NETWORK and STELLAR_RPC_URL");
   const client = await contract.Client.from({
     contractId,
-    networkPassphrase: Networks.TESTNET,
-    rpcUrl: process.env.STELLAR_RPC_URL ?? "https://soroban-testnet.stellar.org",
+    networkPassphrase: passphrase,
+    rpcUrl: process.env.STELLAR_RPC_URL,
   });
   const { result } = await client.root({ epoch: BigInt(epoch) });
   return result ? Buffer.from(result).toString("hex") : null;

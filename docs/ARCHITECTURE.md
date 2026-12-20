@@ -4,21 +4,23 @@
 
 | Crate / dir | Role |
 |---|---|
-| `jett-coordinator` | HTTP API for callers, WebSocket endpoint for nodes, x402 paywall, routing, billing, receipt signing. Holds no model weights. `lib.rs` has the logic (so tests can drive it), `x402.rs` the payment protocol, `ledger.rs` unpaid node earnings and receipt Merkle trees, `main.rs` only wires config. |
-| `jett-node` | Contributor client. Connects outbound, receives jobs, calls a local OpenAI-compatible server, returns results. |
+| `jett-coordinator` | HTTP API for callers, WebSocket endpoint for nodes, x402 paywall, routing, billing, receipt signing. Holds no model weights. `lib.rs` has the logic (so tests can drive it), `x402.rs` the payment protocol, `catalog.rs` the models with their prices and tokenizers, `ledger.rs` unpaid node earnings and receipt Merkle trees, `main.rs` only wires config. |
+| `jett-node` | Contributor client. Reads the models from a local OpenAI-compatible server, connects outbound, receives jobs, calls that server, returns results. |
 | `jett-proto` | Wire types: `Hello`, `Job`, `ToNode` (`Job` or `Cancel`), `JobResult`. JSON over WebSocket text frames. |
 | `contracts/jett-settle` | Soroban contract that holds node balances: `post_epoch` (admin), `claim` (node). Its own Cargo workspace. |
 | `scripts/settle.sh` | Posts a batch of earnings to the contract through the Stellar CLI. |
+| `models.json` | The catalog: for each model its download, hashes, context, output limit and price. The coordinator refuses to start if a tokenizer is missing or its hash differs. |
+| `scripts/` | `fetch-models.sh` (verified downloads), `llama.sh` (one `llama-server` for all models), `demo.sh` (everything on one machine). |
 | `examples/` | `pay.mjs` (paying client), `verify_receipt.mjs` (receipt check). |
 
 ## Request flow
 
-1. Caller posts a chat request. The coordinator normalises it (`stream=false`, `max_tokens` default 1024 and cap 4096, forwards only an allowlist of fields so a caller cannot widen the work).
-2. **Price.** `reserve = bytes(normalised body)/3 + 1 + max_tokens`; `amount = ceil(reserve * price_per_1k / 1000)` in asset base units. No `PAYMENT-SIGNATURE`: respond 402 with the requirements.
+1. Caller posts a chat request for a model in the catalog (404 otherwise). The coordinator normalises it (`stream=false`, `max_tokens` default 1024 and capped at the model's limit, forwards only an allowlist of fields so a caller cannot widen the work).
+2. **Price.** `reserve = prompt tokens + max_tokens`, counted with the model's tokenizer; more than the model's context is a 400. `amount = ceil(reserve * price_per_1k / 1000)` in asset base units, at that model's price. No `PAYMENT-SIGNATURE`: respond 402 with the requirements.
 3. **Check the payment, before any work.** Decode the header, require `accepted` to equal our requirements (scheme, network, amount, asset, payTo), reject a payment already seen, then ask the facilitator's `/verify` using our requirements (so an underpaying transaction fails there). Any failure is a 402 and no node is touched.
 4. **Route.** Pick a node serving the requested `model` with a free slot (`inflight < capacity`), fewest jobs in flight, round-robin on ties.
 5. **Dispatch.** Send the job over the node's WebSocket. Up to 3 attempts across different nodes: a node that returns an error, disconnects mid-job, or does not answer within the timeout, is skipped and the next one tried. Nothing is settled yet, so retrying is safe.
-6. **Measure.** An answer with no content and no tool calls is a 502. Otherwise the node's slot is freed and the coordinator concatenates `choices[*].message.content` and estimates its tokens itself. `billed = prompt estimate + max(node-reported completion tokens, measured)`, capped at the reservation. A node whose report differs from the measurement by more than 20% is logged.
+6. **Measure.** An answer with no content and no tool calls is a 502. Otherwise the node's slot is freed and the coordinator concatenates `choices[*].message.content` and counts its tokens with the model's tokenizer. `billed = prompt tokens + max(node-reported completion tokens, measured)`, capped at the reservation. A node whose report differs from the measurement by more than 20% is logged.
 7. **Settle.** Call the facilitator's `/settle`. Success returns the Stellar transaction hash. Only then is the answer released.
 8. **Receipt.** Sign `jett-receipt-v3|job|payer|node_payout|model|tokens|sha256(request)|sha256(response)|x402_tx|ts` with ed25519 and return it with the answer and the `PAYMENT-RESPONSE` header. The node's payout address is credited `JETT_NODE_SHARE` percent of the amount paid. That amount is fixed before the job runs, so a node cannot raise its earnings by misreporting tokens.
 
@@ -62,7 +64,7 @@ x402 v2, `exact` scheme on Stellar (SEP-41 token transfer authorised by a signed
 - Payments land in one coordinator account; nodes rely on the operator to post epochs. Nothing is deployed yet.
 - One epoch holds every unpaid address, so a very large batch could exceed Stellar's per-transaction limits.
 - Shared node token: no per-node identity, no stake. A leaked token lets anyone register nodes.
-- Token counts are a byte heuristic.
+- Prompt tokens are counted over the request JSON, not the chat template the node renders, so they differ slightly from the model server's number.
 - No check that a node runs the model it names.
 - Routing state and the replay guard are in memory; no streaming.
 - Plain HTTP/WS; TLS comes from a reverse proxy.
@@ -72,5 +74,5 @@ x402 v2, `exact` scheme on Stellar (SEP-41 token transfer authorised by a signed
 
 - **Per-node keys:** nodes sign a challenge with their payout key.
 - **Model honesty:** canary prompts at temperature 0 compared with known hashes; a spot check, not proof.
-- **Tokenizer-based counting, streaming.**
+- **Streaming.**
 - **Sharding** for models too large for one device, and hardware attestation tiers, later.
