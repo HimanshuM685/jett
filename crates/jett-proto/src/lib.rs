@@ -11,10 +11,8 @@ pub struct Hello {
     /// Ids of every model this node can serve.
     pub models: Vec<String>,
     /// Max concurrent jobs the node accepts, over all its models.
+    /// Earnings go to the account that owns the node token, not to anything named here.
     pub capacity: usize,
-    /// Stellar address (G... or C...) that this node's earnings go to.
-    #[serde(default)]
-    pub payout: String,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

@@ -1,6 +1,10 @@
-# Paying client
+# Paying clients
 
-`pay.mjs` pays for one chat completion on Stellar testnet and prints the answer and the transaction link. Needs Node 22+.
+- `pay.mjs` pays for one chat completion with x402 (no account) and prints the answer and the transaction link.
+- `topup.mjs` buys credit for the account that owns an API key.
+- `verify_receipt.mjs` checks a saved answer's receipt.
+
+Needs Node 22+.
 
 The Stellar CLI has no x402 command, so the payment is built by `@x402/stellar`. The CLI is only used to create and fund the wallet.
 
@@ -22,7 +26,7 @@ stellar tx new path-payment-strict-receive --source-account agent-1 --network te
 stellar token balance --id $USDC --account agent-1 --network testnet --decimal
 ```
 
-The receiving account (`JETT_PAY_TO`) needs the same trustline, otherwise payments to it fail. If testnet liquidity is thin and the swap fails, try a smaller `--dest-amount` or ask in the Stellar Discord for testnet USDC.
+The treasury (`JETT_PAY_TO`) needs the same trustline, otherwise payments to it fail. If testnet liquidity is thin and the swap fails, try a smaller `--dest-amount` or ask in the Stellar Discord for testnet USDC.
 
 ## 2. Run it
 
@@ -34,7 +38,15 @@ STELLAR_SECRET="$(stellar keys secret agent-1)" JETT_RESPONSE_FILE=response.json
   node examples/pay.mjs qwen2.5-1.5b-instruct "hello" 64     # model, prompt, max_tokens
 ```
 
-Or `./scripts/demo.sh "hello"` from the repo root, which starts everything first. The secret is read from the environment only; do not write it to a file or commit it.
+Top up and call with an API key (create one on the dashboard):
+
+```bash
+JETT_API_KEY=jett_sk_... STELLAR_SECRET="$(stellar keys secret agent-1)" node examples/topup.mjs 1000000   # 0.1 USDC
+curl -s $JETT_URL/v1/chat/completions -H "authorization: Bearer $JETT_API_KEY" -H 'content-type: application/json' \
+  -d '{"model":"qwen2.5-1.5b-instruct","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}'
+```
+
+Or `./scripts/demo.sh "hello"` from the repo root, which starts everything first and does all of this. The secret is read from the environment only; do not write it to a file or commit it.
 
 ## 3. Check the payment
 

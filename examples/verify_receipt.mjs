@@ -1,9 +1,7 @@
-// Verifies a Jett receipt: its signature against GET /pubkey, that the answer is the
-// one that was signed, then its inclusion in the epoch
-// whose Merkle root the jett-settle contract stores on Stellar.
+// Verifies a Jett receipt: its signature against GET /pubkey, and that the answer is the one
+// that was signed.
 //   node examples/verify_receipt.mjs response.json <coordinator url>
-// response.json is a saved chat completion. To check the on-chain root, set
-// JETT_SETTLE_CONTRACT, JETT_NETWORK and STELLAR_RPC_URL.
+// response.json is a saved chat completion.
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { readFileSync } from "node:fs";
 
@@ -31,35 +29,5 @@ const same = createHash("sha256").update(answer).digest("hex") === respHash;
 console.log(same ? "answer matches the receipt" : "answer DOES NOT match the receipt");
 if (!same) process.exit(1);
 
-if (tx) {
-  const res = await fetch(`${base}/receipts/${encodeURIComponent(job)}/proof`);
-  const p = await res.json();
-  if (!res.ok) {
-    console.log(`inclusion: ${p.error}`);
-  } else {
-    // Same hashing as crates/jett-coordinator/src/ledger.rs: tagged, children sorted.
-    const sha = (...parts) => createHash("sha256").update(Buffer.concat(parts)).digest();
-    const root = p.proof
-      .map((h) => Buffer.from(h, "hex"))
-      .reduce((a, b) => sha(Buffer.from([1]), ...[a, b].sort(Buffer.compare)), sha(Buffer.from([0]), Buffer.from(r.msg)))
-      .toString("hex");
-    const contractId = process.env.JETT_SETTLE_CONTRACT;
-    const want = contractId ? await onChainRoot(contractId, p.epoch) : p.root;
-    const where = contractId ? `on-chain, contract ${contractId}` : "coordinator's claim only, set JETT_SETTLE_CONTRACT to check on-chain";
-    console.log(`inclusion ${root === want ? "OK" : "INVALID"}: epoch ${p.epoch} (${where})`);
-    if (root !== want) process.exit(1);
-  }
-}
-
-async function onChainRoot(contractId, epoch) {
-  const { contract, Networks } = await import("@stellar/stellar-sdk");
-  const passphrase = { "stellar:testnet": Networks.TESTNET, "stellar:pubnet": Networks.PUBLIC }[process.env.JETT_NETWORK];
-  if (!passphrase || !process.env.STELLAR_RPC_URL) throw new Error("set JETT_NETWORK and STELLAR_RPC_URL");
-  const client = await contract.Client.from({
-    contractId,
-    networkPassphrase: passphrase,
-    rpcUrl: process.env.STELLAR_RPC_URL,
-  });
-  const { result } = await client.root({ epoch: BigInt(epoch) });
-  return result ? Buffer.from(result).toString("hex") : null;
-}
+if (tx) console.log(`paid in Stellar transaction ${tx}`);
+else console.log("paid from prepaid credit (no per-call transaction)");

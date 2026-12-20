@@ -1,0 +1,124 @@
+// Pays contributors what they are owed, as plain Stellar payments from the treasury account.
+//
+//   cd web && node --env-file=../.env scripts/payout.mjs [--dry-run]
+//
+// Needs DATABASE_URL, STELLAR_SECRET (the treasury, JETT_PAY_TO), JETT_NETWORK, JETT_PAYOUT_ASSET,
+// STELLAR_HORIZON_URL and JETT_PAYOUT_MIN. The secret is read from the environment only.
+//
+// Never pays twice: each transaction has a time limit and its hash is saved as `pending` before it
+// is sent. A later run marks a pending hash `sent` if it is on the network, or `failed` once its
+// time limit has passed without it landing (it can no longer land). Only one run at a time.
+import pg from "pg";
+import {
+  Asset, BASE_FEE, Horizon, Keypair, Networks, NotFoundError, Operation, StrKey, TransactionBuilder,
+} from "@stellar/stellar-sdk";
+
+const TX_SECONDS = 300;
+const MAX_PAYMENTS = 100; // Stellar's limit of operations per transaction
+const LOCK = 7_340_221; // pg advisory lock id for payout runs
+
+const env = (k) => process.env[k] || fail(`set ${k}`);
+function fail(msg) {
+  console.error(`error: ${msg}`);
+  process.exit(1);
+}
+
+const dry = process.argv.includes("--dry-run");
+const passphrase = { "stellar:testnet": Networks.TESTNET, "stellar:pubnet": Networks.PUBLIC }[env("JETT_NETWORK")]
+  ?? fail("JETT_NETWORK must be stellar:testnet or stellar:pubnet");
+const [code, issuer] = env("JETT_PAYOUT_ASSET").split(":");
+const asset = new Asset(code, issuer);
+if (asset.contractId(passphrase) !== env("JETT_ASSET")) fail("JETT_PAYOUT_ASSET is not the token in JETT_ASSET");
+const min = BigInt(env("JETT_PAYOUT_MIN"));
+const treasury = Keypair.fromSecret(env("STELLAR_SECRET"));
+const horizonUrl = env("STELLAR_HORIZON_URL");
+const horizon = new Horizon.Server(horizonUrl, { allowHttp: horizonUrl.startsWith("http://") });
+const explorer = passphrase === Networks.PUBLIC ? "public" : "testnet";
+
+/** Base units as the 7-decimal string Stellar operations take. */
+const amount = (n) => `${n / 10_000_000n}.${(n % 10_000_000n).toString().padStart(7, "0")}`;
+const holds = (acct) =>
+  acct.balances.find((b) => b.asset_code === code && b.asset_issuer === issuer);
+
+const db = new pg.Client({ connectionString: env("DATABASE_URL") });
+await db.connect();
+try {
+  const { rows: [lock] } = await db.query("SELECT pg_try_advisory_lock($1) AS ok", [LOCK]);
+  if (!lock.ok) fail("another payout run is in progress");
+  await resolvePending();
+  await payOwed();
+} finally {
+  await db.end();
+}
+
+async function lookup(hash) {
+  try {
+    return await horizon.transactions().transaction(hash).call();
+  } catch (e) {
+    if (e instanceof NotFoundError) return null;
+    throw e;
+  }
+}
+
+async function resolvePending() {
+  const { rows } = await db.query(
+    "SELECT tx_hash, min(created_at) AS created_at FROM payouts WHERE status = 'pending' GROUP BY tx_hash",
+  );
+  for (const { tx_hash, created_at } of rows) {
+    const tx = await lookup(tx_hash);
+    const expired = Date.now() > new Date(created_at).getTime() + (TX_SECONDS + 60) * 1000;
+    const status = tx ? (tx.successful ? "sent" : "failed") : expired ? "failed" : null;
+    if (!status) fail(`payout ${tx_hash} may still land; run again in a few minutes`);
+    await db.query("UPDATE payouts SET status = $2 WHERE tx_hash = $1 AND status = 'pending'", [tx_hash, status]);
+    console.log(`earlier payout ${tx_hash}: ${status}`);
+  }
+}
+
+async function payOwed() {
+  const { rows } = await db.query(
+    "SELECT user_id, payout_address, owed FROM contributor_totals WHERE owed >= $1 AND payout_address IS NOT NULL ORDER BY owed DESC LIMIT $2",
+    [min.toString(), MAX_PAYMENTS],
+  );
+  const pay = [];
+  for (const r of rows) {
+    // one payment to an account without the trustline would fail the whole transaction
+    const ok = StrKey.isValidEd25519PublicKey(r.payout_address)
+      && await horizon.loadAccount(r.payout_address).then(holds, () => false);
+    if (ok) pay.push({ ...r, owed: BigInt(r.owed) });
+    else console.log(`skipped ${r.payout_address}: no ${code} trustline or no such account`);
+  }
+  if (!pay.length) return console.log("nothing to pay");
+  const total = pay.reduce((s, p) => s + p.owed, 0n);
+  const source = await horizon.loadAccount(treasury.publicKey());
+  const [whole, frac = ""] = (holds(source)?.balance ?? "0").split(".");
+  const have = BigInt(whole) * 10_000_000n + BigInt(frac.padEnd(7, "0"));
+  if (have < total) fail(`treasury holds ${amount(have)} ${code}, needs ${amount(total)}`);
+
+  const b = new TransactionBuilder(source, { fee: BASE_FEE, networkPassphrase: passphrase }).setTimeout(TX_SECONDS);
+  for (const p of pay) b.addOperation(Operation.payment({ destination: p.payout_address, asset, amount: amount(p.owed) }));
+  const tx = b.build();
+  tx.sign(treasury);
+  const hash = Buffer.from(tx.hash()).toString("hex");
+  for (const p of pay) console.log(`${p.payout_address}  ${amount(p.owed)} ${code}`);
+  if (dry) return console.log(`dry run: would send ${amount(total)} ${code} in ${pay.length} payments`);
+
+  await db.query("BEGIN");
+  for (const p of pay) {
+    await db.query("INSERT INTO payouts (user_id, address, amount, tx_hash) VALUES ($1, $2, $3, $4)", [
+      p.user_id, p.payout_address, p.owed.toString(), hash,
+    ]);
+  }
+  await db.query("COMMIT");
+
+  try {
+    await horizon.submitTransaction(tx);
+  } catch (e) {
+    const codes = e?.response?.data?.extras?.result_codes;
+    if (!codes) fail(`sent ${hash}, outcome unknown (${e.message}); run again to check it`);
+    await db.query("UPDATE payouts SET status = 'failed' WHERE tx_hash = $1 AND status = 'pending'", [hash]);
+    fail(`payout ${hash} was rejected: ${JSON.stringify(codes)}`);
+  }
+  await db.query("UPDATE payouts SET status = 'sent' WHERE tx_hash = $1 AND status = 'pending'", [hash]);
+  console.log(`paid ${amount(total)} ${code} to ${pay.length} accounts`);
+  console.log(`tx:   ${hash}\nlink: https://stellar.expert/explorer/${explorer}/tx/${hash}`);
+}

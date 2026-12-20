@@ -1,16 +1,16 @@
 //! Jett coordinator: relay and router that holds no model weights.
-//! Callers pay per request over x402 (Stellar); nodes connect outbound over WebSocket.
-//! ponytail: routing state in memory, one shared node token, earnings in one JSON file.
-//! Upgrade path: per-node keys.
+//! Callers pay from prepaid credit (API key) or per request over x402 (Stellar); nodes connect
+//! outbound over WebSocket with their owner's node token. Accounts and earnings are in Postgres.
+//! ponytail: routing state and the replay guard are in memory.
 pub mod catalog;
-pub mod ledger;
+pub mod db;
 pub mod x402;
 
 use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket},
-        Path, State, WebSocketUpgrade,
+        State, WebSocketUpgrade,
     },
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -21,9 +21,9 @@ use catalog::{Catalog, Model};
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use jett_proto::{Hello, Job, JobResult, ToNode, MAX_RESULT_BYTES};
-use ledger::{Inclusion, Ledger};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sqlx::PgPool;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -36,7 +36,7 @@ use std::{
 use stellar_xdr::ScAddress;
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
-use x402::{Fail, PaymentKey, Settlement};
+use x402::{Fail, PaymentKey, Resource, Settlement, CHAT, TOPUP};
 
 /// Answer limit when the caller sets none (or the model's own limit, if lower).
 const DEFAULT_MAX_TOKENS: u64 = 1024;
@@ -76,17 +76,15 @@ pub struct PayCfg {
 
 #[derive(Clone)]
 pub struct Config {
-    pub node_token: String,
+    pub database_url: String,
     pub key: SigningKey,
     pub pay: PayCfg,
     pub catalog: Arc<Catalog>,
     pub job_timeout: Duration,
     /// Percent of each paid call credited to the node that served it.
     pub node_share: u64,
-    /// Enables the settlement routes used by `scripts/settle.sh`.
-    pub admin_token: Option<String>,
-    /// Where unpaid node earnings are kept.
-    pub state_file: Option<PathBuf>,
+    /// Lets the web app act for a signed-in user (`x-jett-internal` + `x-jett-user` headers).
+    pub internal_token: Option<String>,
 }
 
 impl Config {
@@ -97,7 +95,7 @@ impl Config {
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, String> {
         let get = |k: &str| get(k).filter(|v| !v.is_empty());
         let need = |k: &str, what: &str| get(k).ok_or(format!("set {k} ({what})"));
-        let node_token = need("JETT_NODE_TOKEN", "secret nodes use to register")?;
+        let database_url = need("DATABASE_URL", "Postgres connection string")?;
         let key = need("JETT_SIGNING_KEY", "64 hex chars, `openssl rand -hex 32`")?;
         let key =
             SigningKey::from_bytes(&unhex32(&key).ok_or("JETT_SIGNING_KEY must be 64 hex chars")?);
@@ -135,24 +133,20 @@ impl Config {
             &path("JETT_MODELS_DIR", "models"),
         )?;
         Ok(Config {
-            node_token,
+            database_url,
             key,
             pay,
             catalog: Arc::new(catalog),
             job_timeout,
             node_share,
-            admin_token: get("JETT_ADMIN_TOKEN"),
-            state_file: Some(path("JETT_STATE_FILE", "jett-state.json")),
+            internal_token: get("JETT_INTERNAL_TOKEN"),
         })
     }
 }
 
-/// A G... or C... address with a correct checksum. Not a check that it exists.
+/// A G... address with a correct checksum (payouts are classic payments). Not a check that it exists.
 fn valid_payout(s: &str) -> bool {
-    matches!(
-        s.parse(),
-        Ok(ScAddress::Account(_) | ScAddress::Contract(_))
-    )
+    matches!(s.parse(), Ok(ScAddress::Account(_)))
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -172,6 +166,8 @@ pub fn unhex32(s: &str) -> Option<[u8; 32]> {
 
 struct Node {
     models: Vec<String>,
+    /// Account that gets this node's earnings, and its payout address.
+    owner: String,
     payout: String,
     capacity: usize,
     inflight: usize,
@@ -194,14 +190,14 @@ pub struct Hub {
     /// ponytail: grows with paid requests; prune by expiry (maxTimeoutSeconds) if it matters.
     used_payments: Mutex<HashSet<PaymentKey>>,
     rr: AtomicUsize,
-    ledger: Mutex<Ledger>,
+    db: PgPool,
 }
 pub type S = Arc<Hub>;
 
 impl Hub {
     pub fn new(cfg: Config) -> Result<S, String> {
         Ok(Arc::new(Hub {
-            ledger: Mutex::new(Ledger::open(cfg.state_file.clone())?),
+            db: db::connect_lazy(&cfg.database_url)?,
             cfg,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
@@ -212,6 +208,10 @@ impl Hub {
             used_payments: Default::default(),
             rr: Default::default(),
         }))
+    }
+    /// Bring the database schema up to date. The pool connects on first use.
+    pub async fn migrate(&self) -> Result<(), String> {
+        db::migrate(&self.db).await
     }
     pub fn pubkey(&self) -> String {
         hex(self.cfg.key.verifying_key().as_bytes())
@@ -227,9 +227,8 @@ pub fn router(h: S) -> Router {
         .route("/pubkey", get(pubkey))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/models", get(models))
-        .route("/receipts/{job}/proof", get(receipt_proof))
-        .route("/admin/epoch", post(freeze_epoch))
-        .route("/admin/epoch/{epoch}/posted", post(epoch_posted))
+        .route("/v1/credits", get(credits))
+        .route("/v1/credits/topup", post(topup))
         .with_state(h)
 }
 
@@ -267,75 +266,141 @@ async fn models(State(h): State<S>) -> Response {
     Json(json!({"object": "list", "data": data})).into_response()
 }
 
-/// Proof that a receipt is under the Merkle root posted on-chain for its epoch.
-async fn receipt_proof(State(h): State<S>, Path(job): Path<String>) -> Response {
-    match h.ledger.lock().unwrap().inclusion(&job) {
-        Inclusion::Posted { epoch, root, proof } => {
-            Json(json!({"epoch": epoch, "root": root, "proof": proof})).into_response()
-        }
-        Inclusion::NotPosted => err(StatusCode::NOT_FOUND, "not posted on-chain yet"),
-        Inclusion::UnknownJob => err(StatusCode::NOT_FOUND, "no paid receipt for this job"),
+/// The account a request acts for: an API key, or the web app on behalf of a signed-in user.
+/// None if the request carries neither (the x402 per-call path).
+async fn account(h: &Hub, headers: &HeaderMap) -> Option<Result<String, Response>> {
+    if let Some(got) = headers.get("x-jett-internal") {
+        let ok = h
+            .cfg
+            .internal_token
+            .as_ref()
+            .is_some_and(|want| got.as_bytes().ct_eq(want.as_bytes()).into());
+        let user = headers.get("x-jett-user").and_then(|v| v.to_str().ok());
+        return Some(match (ok, user) {
+            (true, Some(u)) if !u.is_empty() => Ok(u.to_string()),
+            _ => Err(err(StatusCode::UNAUTHORIZED, "bad internal credentials")),
+        });
     }
+    let key = bearer(headers)?;
+    Some(match db::api_key_user(&h.db, key).await {
+        Ok(Some(u)) => Ok(u),
+        Ok(None) => Err(err(StatusCode::UNAUTHORIZED, "unknown or revoked API key")),
+        Err(e) => Err(db_down(e)),
+    })
 }
 
-/// None if the caller is the admin. The routes do not exist unless a token is configured.
-fn refuse_admin(h: &Hub, headers: &HeaderMap) -> Option<Response> {
-    let Some(want) = &h.cfg.admin_token else {
-        return Some(StatusCode::NOT_FOUND.into_response());
+fn db_down(e: sqlx::Error) -> Response {
+    eprintln!("database: {e}");
+    err(StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+}
+
+async fn credits(State(h): State<S>, headers: HeaderMap) -> Response {
+    let user = match account(&h, &headers).await {
+        Some(Ok(u)) => u,
+        Some(Err(r)) => return r,
+        None => return err(StatusCode::UNAUTHORIZED, "API key required"),
     };
-    let ok = bearer(headers).is_some_and(|t| t.as_bytes().ct_eq(want.as_bytes()).into());
-    (!ok).then(|| StatusCode::UNAUTHORIZED.into_response())
-}
-
-/// The batch to post on-chain. Returns the same one until it is marked posted; 204 if empty.
-async fn freeze_epoch(State(h): State<S>, headers: HeaderMap) -> Response {
-    if let Some(r) = refuse_admin(&h, &headers) {
-        return r;
-    }
-    match h.ledger.lock().unwrap().freeze() {
-        Ok(None) => StatusCode::NO_CONTENT.into_response(),
-        // amounts are strings: the Stellar CLI expects i128 that way
-        Ok(Some(b)) => Json(json!({
-            "root": b.root(),
-            "receipts": b.receipt_count(),
-            "payouts": b.payouts.iter().map(|(a, n)| json!([a, n.to_string()])).collect::<Vec<_>>(),
-        }))
+    match db::balance(&h.db, &user).await {
+        Ok(b) => Json(json!({"balance": b.to_string(), "asset": h.cfg.pay.asset,
+                             "network": h.cfg.pay.network}))
         .into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        Err(e) => db_down(e),
     }
 }
 
-async fn epoch_posted(
-    State(h): State<S>,
-    Path(epoch): Path<u64>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if let Some(r) = refuse_admin(&h, &headers) {
-        return r;
-    }
-    let root = body["root"].as_str().unwrap_or("");
-    match h.ledger.lock().unwrap().mark_posted(epoch, root) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => err(StatusCode::CONFLICT, "root is not the batch being posted"),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    }
+/// Buy credit over x402: `{"amount": "<asset base units>"}`. Settled at once, credited once.
+async fn topup(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
+    let user = match account(&h, &headers).await {
+        Some(Ok(u)) => u,
+        Some(Err(r)) => return r,
+        None => return err(StatusCode::UNAUTHORIZED, "API key required"),
+    };
+    let body: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let a = &body["amount"];
+    let Some(amount) = a
+        .as_u64()
+        .or_else(|| a.as_str()?.parse().ok())
+        .filter(|n| *n > 0)
+    else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "amount must be a positive whole number of asset base units",
+        );
+    };
+    let p = &h.cfg.pay;
+    let reqs = x402::requirements(p, amount, 0);
+    let (payment, mut guard, payer) = match check_payment(&h, &headers, &reqs, &TOPUP).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    guard.settled = true;
+    let paid = match x402::settle(&h, p, &payment, &reqs).await {
+        Settlement::Paid(s) => s,
+        Settlement::Rejected(why) => {
+            let why = format!("settlement failed: {why}");
+            return x402::payment_required(p, &TOPUP, &reqs, &why);
+        }
+        Settlement::NotAttempted(m) => {
+            guard.settled = false;
+            return err(StatusCode::BAD_GATEWAY, &m);
+        }
+        // ponytail: an operator credits these by hand after checking the transaction.
+        Settlement::Unknown { tx, why } => {
+            eprintln!("TOP-UP OUTCOME UNKNOWN: user {user}, amount {amount}, tx {tx:?}: {why}");
+            return (
+                StatusCode::FAILED_DEPENDENCY,
+                Json(json!({"error": format!("settlement outcome unknown, check the transaction before paying again: {why}"),
+                            "settlement": "unknown", "x402_tx": tx})),
+            )
+                .into_response();
+        }
+    };
+    let tx = paid["transaction"].as_str().unwrap_or("").to_string();
+    let payer = paid["payer"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&payer);
+    let credited = match db::credit_topup(&h.db, &tx, &user, payer, amount).await {
+        Ok(new) => new,
+        Err(e) => {
+            eprintln!("TOP-UP PAID BUT NOT CREDITED: user {user}, amount {amount}, tx {tx}: {e}");
+            let m = format!(
+                "paid in transaction {tx} but not credited yet; it will be credited by hand"
+            );
+            return err(StatusCode::INTERNAL_SERVER_ERROR, &m);
+        }
+    };
+    let balance = db::balance(&h.db, &user).await.unwrap_or_default();
+    let mut resp = Json(json!({"credited": credited, "amount": amount.to_string(),
+                               "balance": balance.to_string(), "x402_tx": tx}))
+    .into_response();
+    let v = HeaderValue::from_str(&x402::b64(&paid)).unwrap();
+    resp.headers_mut().insert("payment-response", v);
+    resp
 }
 
 async fn node_ws(ws: WebSocketUpgrade, State(h): State<S>, headers: HeaderMap) -> Response {
-    // ponytail: shared secret, constant-time compare; per-node keys later.
-    let ok =
-        bearer(&headers).is_some_and(|t| t.as_bytes().ct_eq(h.cfg.node_token.as_bytes()).into());
-    if !ok {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    let Some(token) = bearer(&headers) else {
+        return err(StatusCode::UNAUTHORIZED, "node token required");
+    };
+    let (owner, payout) = match db::node_owner(&h.db, token).await {
+        Ok(Some(o)) => o,
+        Ok(None) => return err(StatusCode::UNAUTHORIZED, "unknown or revoked node token"),
+        Err(e) => return db_down(e),
+    };
+    let Some(payout) = payout.filter(|a| valid_payout(a)) else {
+        return err(
+            StatusCode::FORBIDDEN,
+            "set a Stellar G... payout address on your contributor page first",
+        );
+    };
     ws.max_message_size(MAX_RESULT_BYTES)
         .max_frame_size(MAX_RESULT_BYTES)
-        .on_upgrade(move |s| handle_node(s, h))
+        .on_upgrade(move |s| handle_node(s, h, owner, payout))
         .into_response()
 }
 
-async fn handle_node(sock: WebSocket, h: S) {
+async fn handle_node(sock: WebSocket, h: S, owner: String, payout: String) {
     let (mut tx, mut rx) = sock.split();
     let hello = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(Ok(m)) = rx.next().await {
@@ -353,13 +418,6 @@ async fn handle_node(sock: WebSocket, h: S) {
             return;
         }
     };
-    if !valid_payout(&hello.payout) {
-        eprintln!(
-            "rejected node: JETT_PAYOUT_ADDRESS {:?} is not a Stellar G... or C... address",
-            hello.payout
-        );
-        return;
-    }
     let mut models = hello.models;
     models.retain(|m| h.cfg.catalog.get(m).is_some());
     if models.is_empty() {
@@ -373,13 +431,14 @@ async fn handle_node(sock: WebSocket, h: S) {
         nid.clone(),
         Node {
             models,
-            payout: hello.payout,
+            owner: owner.clone(),
+            payout,
             capacity: hello.capacity,
             inflight: 0,
             tx: jtx,
         },
     );
-    println!("node {nid} joined, serving {serving}");
+    println!("node {nid} of account {owner} joined, serving {serving}");
     let send = tokio::spawn(async move {
         while let Some(m) = jrx.recv().await {
             if tx
@@ -453,9 +512,44 @@ impl Drop for PayGuard {
     }
 }
 
+/// Credit taken from an account for a call. Given back unless the charge is recorded.
+struct Hold {
+    h: S,
+    user: String,
+    amount: u64,
+    open: bool,
+}
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if self.open {
+            let (h, user, amount) = (self.h.clone(), self.user.clone(), self.amount);
+            tokio::spawn(async move {
+                if let Err(e) = db::refund(&h.db, &user, amount).await {
+                    eprintln!("REFUND NOT SAVED: {amount} to account {user}: {e}");
+                }
+            });
+        }
+    }
+}
+
+/// How a call is paid.
+enum Pay {
+    X402 {
+        /// What the caller signed and what we asked for.
+        payment: Value,
+        reqs: Value,
+        payer: String,
+        guard: PayGuard,
+    },
+    Credit {
+        hold: Hold,
+    },
+}
+
 /// The node a job went to.
 struct Served {
     node: String,
+    owner: String,
     payout: String,
 }
 
@@ -487,6 +581,7 @@ fn pick(h: &Hub, model: &str, tried: &[String]) -> Pick {
     n.inflight += 1;
     let served = Served {
         node: id,
+        owner: n.owner.clone(),
         payout: n.payout.clone(),
     };
     Ok((served, n.tx.clone()))
@@ -495,14 +590,62 @@ fn pick(h: &Hub, model: &str, tried: &[String]) -> Pick {
 struct Ctx {
     body_hash: String,
     model: String,
-    payer: String,
     prompt_tokens: u64,
     reserve: u64,
-    /// What the caller signed, what we asked for, and the amount in it.
-    payment: Value,
-    reqs: Value,
+    /// The most this call can cost: what was held or what the x402 payment is for.
     amount: u64,
-    guard: PayGuard,
+    pay: Pay,
+}
+
+/// Check an x402 payment against `reqs` before any work: (payment, its replay guard, payer).
+async fn check_payment(
+    h: &S,
+    headers: &HeaderMap,
+    reqs: &Value,
+    res: &Resource,
+) -> Result<(Value, PayGuard, String), Response> {
+    let p = &h.cfg.pay;
+    let Some(sig) = headers
+        .get("payment-signature")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(x402::payment_required(
+            p,
+            res,
+            reqs,
+            "PAYMENT-SIGNATURE header is required",
+        ));
+    };
+    let Some(payment) = x402::unb64(sig) else {
+        return Err(err(StatusCode::BAD_REQUEST, "malformed PAYMENT-SIGNATURE"));
+    };
+    if !x402::accepts_match(&payment, reqs) {
+        let m = "payment does not match the requirements";
+        return Err(x402::payment_required(p, res, reqs, m));
+    }
+    let Some(keys) = x402::payment_keys(&payment) else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "PAYMENT-SIGNATURE has no transaction with signed auth entries",
+        ));
+    };
+    {
+        let mut used = h.used_payments.lock().unwrap();
+        if keys.iter().any(|k| used.contains(k)) {
+            return Err(x402::payment_required(p, res, reqs, "payment already used"));
+        }
+        used.extend(keys.iter().cloned());
+    }
+    let guard = PayGuard {
+        h: h.clone(),
+        keys,
+        settled: false,
+    };
+    match x402::verify(h, p, &payment, reqs).await {
+        Ok(payer) => Ok((payment, guard, payer)),
+        Err(Fail::Invalid(why)) => Err(x402::payment_required(p, res, reqs, &why)),
+        Err(Fail::Unreachable(m)) => Err(err(StatusCode::BAD_GATEWAY, &m)),
+    }
 }
 
 async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
@@ -550,55 +693,45 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
     let body_hash = hex(&Sha256::digest(body.to_string())); // serde_json maps are sorted, so this is deterministic
     let job_secs = h.cfg.job_timeout.as_secs().max(1);
 
-    let p = &h.cfg.pay;
-    let budget = job_secs.saturating_mul(MAX_ATTEMPTS as u64);
     let amount = x402::price(reserve, model.price_per_1k);
-    let reqs = x402::requirements(p, amount, budget);
-    let Some(sig) = headers
-        .get("payment-signature")
-        .and_then(|v| v.to_str().ok())
-    else {
-        return x402::payment_required(p, &reqs, "PAYMENT-SIGNATURE header is required");
-    };
-    let Some(payment) = x402::unb64(sig) else {
-        return err(StatusCode::BAD_REQUEST, "malformed PAYMENT-SIGNATURE");
-    };
-    if !x402::accepts_match(&payment, &reqs) {
-        return x402::payment_required(p, &reqs, "payment does not match the requirements");
-    }
-    let Some(keys) = x402::payment_keys(&payment) else {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "PAYMENT-SIGNATURE has no transaction with signed auth entries",
-        );
-    };
-    {
-        let mut used = h.used_payments.lock().unwrap();
-        if keys.iter().any(|k| used.contains(k)) {
-            return x402::payment_required(p, &reqs, "payment already used");
+    let pay = match account(&h, &headers).await {
+        Some(Err(r)) => return r,
+        Some(Ok(user)) => match db::hold(&h.db, &user, amount).await {
+            Ok(true) => Pay::Credit {
+                hold: Hold {
+                    h: h.clone(),
+                    user,
+                    amount,
+                    open: true,
+                },
+            },
+            Ok(false) => {
+                let m = format!("insufficient credit: this call can cost up to {amount} base units; top up at /v1/credits/topup");
+                return err(StatusCode::PAYMENT_REQUIRED, &m);
+            }
+            Err(e) => return db_down(e),
+        },
+        None => {
+            let budget = job_secs.saturating_mul(MAX_ATTEMPTS as u64);
+            let reqs = x402::requirements(&h.cfg.pay, amount, budget);
+            match check_payment(&h, &headers, &reqs, &CHAT).await {
+                Ok((payment, guard, payer)) => Pay::X402 {
+                    payment,
+                    reqs,
+                    payer,
+                    guard,
+                },
+                Err(r) => return r,
+            }
         }
-        used.extend(keys.iter().cloned());
-    }
-    let guard = PayGuard {
-        h: h.clone(),
-        keys,
-        settled: false,
-    };
-    let payer = match x402::verify(&h, p, &payment, &reqs).await {
-        Ok(payer) => payer,
-        Err(Fail::Invalid(why)) => return x402::payment_required(p, &reqs, &why),
-        Err(Fail::Unreachable(m)) => return err(StatusCode::BAD_GATEWAY, &m),
     };
     let ctx = Ctx {
         body_hash,
         model: model.id.clone(),
-        payer,
         prompt_tokens,
         reserve,
-        payment,
-        reqs,
         amount,
-        guard,
+        pay,
     };
 
     let mut tried = vec![];
@@ -683,9 +816,13 @@ fn prompt_tokens(model: &Model, body: &serde_json::Map<String, Value>) -> Result
     Ok(model.count_tokens(&part("messages"))? + model.count_tokens(&part("tools"))?)
 }
 
-/// Count tokens ourselves, settle the payment, sign the receipt.
+/// Count tokens ourselves, take the payment, sign the receipt, record the job.
 async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String) -> Response {
-    let Served { node: nid, payout } = served;
+    let Served {
+        node: nid,
+        owner,
+        payout,
+    } = served;
     let Some(choices) = out.get("choices").and_then(Value::as_array) else {
         return err(StatusCode::BAD_GATEWAY, "node returned an invalid response");
     };
@@ -703,8 +840,8 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
         .collect::<Vec<_>>()
         .join("\n");
     // Never trust the node's count: bill the larger of what it reported and what we measured.
-    let counted = h.cfg.catalog.get(&c.model).unwrap().count_tokens(&content);
-    let counted = counted.unwrap_or_else(|e| {
+    let model = h.cfg.catalog.get(&c.model).unwrap();
+    let counted = model.count_tokens(&content).unwrap_or_else(|e| {
         eprintln!("{e}");
         0
     });
@@ -721,36 +858,57 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
     }
     let tokens = (c.prompt_tokens + reported.max(counted)).min(c.reserve);
 
+    // x402 pays the price signed up front; credit pays for the tokens used.
     let p = &h.cfg.pay;
-    c.guard.settled = true; // keep the payment marked used once we try
-    let paid = match x402::settle(&h, p, &c.payment, &c.reqs).await {
-        Settlement::Paid(s) => s,
-        Settlement::Rejected(why) => {
-            return x402::payment_required(p, &c.reqs, &format!("settlement failed: {why}"))
+    let (charged, payer, tx, paid) = match &mut c.pay {
+        Pay::X402 {
+            payment,
+            reqs,
+            payer,
+            guard,
+        } => {
+            guard.settled = true; // keep the payment marked used once we try
+            let paid = match x402::settle(&h, p, payment, reqs).await {
+                Settlement::Paid(s) => s,
+                Settlement::Rejected(why) => {
+                    let why = format!("settlement failed: {why}");
+                    return x402::payment_required(p, &CHAT, reqs, &why);
+                }
+                Settlement::NotAttempted(m) => {
+                    guard.settled = false;
+                    return err(StatusCode::BAD_GATEWAY, &m);
+                }
+                // Not a 402 (a client would pay twice) nor a 5xx (SDKs retry those on their own).
+                // ponytail: no on-chain lookup; poll the tx over Stellar RPC and release the answer.
+                Settlement::Unknown { tx, why } => {
+                    eprintln!("settlement outcome unknown, job {job_id}, tx {tx:?}: {why}");
+                    return (
+                        StatusCode::FAILED_DEPENDENCY,
+                        Json(json!({
+                            "error": format!("settlement outcome unknown, you may have been charged; check the transaction before paying again: {why}"),
+                            "settlement": "unknown",
+                            "x402_tx": tx,
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let tx = paid["transaction"].as_str().unwrap_or("").to_string();
+            if let Some(who) = paid["payer"].as_str().filter(|s| !s.is_empty()) {
+                *payer = who.to_string();
+            }
+            (c.amount, payer.clone(), tx, Some(paid))
         }
-        Settlement::NotAttempted(m) => {
-            c.guard.settled = false;
-            return err(StatusCode::BAD_GATEWAY, &m);
-        }
-        // Not a 402 (a client would pay twice) nor a 5xx (SDKs retry those on their own).
-        // ponytail: no on-chain lookup; poll the tx over Stellar RPC and release the answer.
-        Settlement::Unknown { tx, why } => {
-            eprintln!("settlement outcome unknown, job {job_id}, tx {tx:?}: {why}");
-            return (
-                    StatusCode::FAILED_DEPENDENCY,
-                    Json(json!({
-                        "error": format!("settlement outcome unknown, you may have been charged; check the transaction before paying again: {why}"),
-                        "settlement": "unknown",
-                        "x402_tx": tx,
-                    })),
-                )
-                    .into_response();
+        Pay::Credit { hold } => {
+            let charged = x402::price(tokens, model.price_per_1k).min(c.amount);
+            (
+                charged,
+                format!("account:{}", hold.user),
+                String::new(),
+                None,
+            )
         }
     };
-    let tx = paid["transaction"].as_str().unwrap_or("");
-    if let Some(payer) = paid["payer"].as_str().filter(|p| !p.is_empty()) {
-        c.payer = payer.to_string();
-    }
 
     let resp_hash = hex(&Sha256::digest(content.as_bytes()));
     let ts = std::time::SystemTime::now()
@@ -761,28 +919,56 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
     // Fixed layout so anyone can verify it with GET /pubkey.
     let msg = format!(
         "jett-receipt-v3|{job_id}|{}|{payout}|{}|{tokens}|{}|{resp_hash}|{tx}|{ts}",
-        clean(&c.payer),
+        clean(&payer),
         c.model,
         c.body_hash
     );
-    let share = (c.amount as u128 * h.cfg.node_share as u128 / 100) as u64;
-    let saved = h
-        .ledger
-        .lock()
-        .unwrap()
-        .credit(&payout, share, &job_id, &msg);
-    if let Err(e) = saved {
-        eprintln!("EARNINGS NOT SAVED, lost on restart: job {job_id}, {share} to {payout}: {e}");
+    let node_share = (charged as u128 * h.cfg.node_share as u128 / 100) as u64;
+    let user = match &c.pay {
+        Pay::Credit { hold } => Some(hold.user.as_str()),
+        Pay::X402 { .. } => None,
+    };
+    let row = db::JobRow {
+        id: &job_id,
+        user,
+        refund: c.amount - charged,
+        payer: &payer,
+        x402_tx: paid.is_some().then_some(tx.as_str()),
+        node_owner: &owner,
+        model: &c.model,
+        tokens,
+        charged,
+        node_share,
+        receipt: &msg,
+    };
+    let saved = db::record_job(&h.db, &row).await;
+    match (saved, &mut c.pay) {
+        (Ok(()), Pay::Credit { hold }) => hold.open = false,
+        (Ok(()), Pay::X402 { .. }) => {}
+        // the hold is given back in full when it drops
+        (Err(e), Pay::Credit { .. }) => {
+            eprintln!("job {job_id} not recorded, caller not charged: {e}");
+            return err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not record the charge; you were not charged",
+            );
+        }
+        (Err(e), Pay::X402 { .. }) => eprintln!(
+            "EARNINGS NOT SAVED: job {job_id}, x402 tx {tx}, {node_share} to account {owner}: {e}"
+        ),
     }
     let sig = hex(&h.cfg.key.sign(msg.as_bytes()).to_bytes());
     out["jett_receipt"] = json!({
         "msg": msg, "sig": sig, "pubkey": h.pubkey(),
-        "fields": {"job": job_id, "payer": c.payer, "node": nid, "node_payout": payout, "model": c.model, "tokens": tokens,
-                   "request_sha256": c.body_hash, "response_sha256": resp_hash, "x402_tx": tx, "ts": ts},
+        "fields": {"job": job_id, "payer": payer, "node": nid, "node_payout": payout, "model": c.model, "tokens": tokens,
+                   "charged": charged.to_string(), "request_sha256": c.body_hash, "response_sha256": resp_hash,
+                   "x402_tx": tx, "ts": ts},
     });
     let mut resp = (StatusCode::OK, Json(out)).into_response();
-    let v = HeaderValue::from_str(&x402::b64(&paid)).unwrap();
-    resp.headers_mut().insert("payment-response", v);
+    if let Some(paid) = paid {
+        let v = HeaderValue::from_str(&x402::b64(&paid)).unwrap();
+        resp.headers_mut().insert("payment-response", v);
+    }
     resp
 }
 
@@ -792,7 +978,7 @@ mod tests {
 
     fn hub() -> S {
         Hub::new(Config {
-            node_token: "t".into(),
+            database_url: "postgres://127.0.0.1:1/none".into(),
             key: SigningKey::from_bytes(&[7; 32]),
             pay: PayCfg {
                 pay_to: String::new(),
@@ -805,8 +991,7 @@ mod tests {
             catalog: Default::default(),
             job_timeout: Duration::from_secs(1),
             node_share: 80,
-            admin_token: None,
-            state_file: None,
+            internal_token: None,
         })
         .unwrap()
     }
@@ -816,6 +1001,7 @@ mod tests {
             id.into(),
             Node {
                 models: model.split(',').map(String::from).collect(),
+                owner: String::new(),
                 payout: String::new(),
                 capacity,
                 inflight,
@@ -824,8 +1010,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pick_prefers_least_loaded() {
+    #[tokio::test]
+    async fn pick_prefers_least_loaded() {
         let h = hub();
         add(&h, "a", "m", 4, 2);
         add(&h, "b", "m", 4, 0);
@@ -836,8 +1022,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pick_rotates_on_ties() {
+    #[tokio::test]
+    async fn pick_rotates_on_ties() {
         let h = hub();
         add(&h, "a", "m", 100, 0);
         add(&h, "b", "m", 100, 0);
@@ -850,8 +1036,8 @@ mod tests {
         assert_eq!(seen.len(), 2);
     }
 
-    #[test]
-    fn pick_skips_full_tried_and_wrong_model() {
+    #[tokio::test]
+    async fn pick_skips_full_tried_and_wrong_model() {
         let h = hub();
         add(&h, "full", "m", 1, 1);
         add(&h, "other", "x", 1, 0);
@@ -877,7 +1063,7 @@ mod tests {
         let g = "GACID6GQXHUST7R2YPDXSRTSVUZERFOB7LRJX4TXW3NECZZKIT3GHSQE";
         let key = "11".repeat(32);
         let all = [
-            ("JETT_NODE_TOKEN", "t"),
+            ("DATABASE_URL", "postgres://localhost/jett"),
             ("JETT_SIGNING_KEY", &key),
             ("JETT_PAY_TO", g),
             ("JETT_NETWORK", "stellar:testnet"),
@@ -906,7 +1092,10 @@ mod tests {
 
     #[test]
     fn payout_address_needs_a_valid_checksum() {
-        assert!(valid_payout(CONTRACT));
+        assert!(
+            !valid_payout(CONTRACT),
+            "classic payments cannot reach a C... address"
+        );
         assert!(valid_payout(
             "GACID6GQXHUST7R2YPDXSRTSVUZERFOB7LRJX4TXW3NECZZKIT3GHSQE"
         ));

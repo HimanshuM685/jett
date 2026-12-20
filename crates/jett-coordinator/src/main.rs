@@ -11,6 +11,10 @@ async fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     });
+    if let Err(e) = hub.migrate().await {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
     println!("receipt pubkey {}", hub.pubkey());
     // Plain HTTP/WS: put a TLS proxy in front for any non-local bind.
     let addr = std::env::var("JETT_ADDR").unwrap_or("127.0.0.1:8787".into());

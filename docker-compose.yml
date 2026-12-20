@@ -9,15 +9,24 @@ services:
       JETT_ADDR: 0.0.0.0:8787
       JETT_PUBLIC_URL: https://${JETT_DOMAIN}
     volumes:
-      - jett_state:/data        # unpaid node earnings
       - ./models.json:/jett/models.json:ro
       - ./models:/jett/models:ro # only the tokenizers are read: scripts/fetch-models.sh tokenizers
     expose: ["8787"]            # reachable by caddy only, never published to the host
 
+  # Accounts, top-ups, API keys and the contributor pages. Sign-in is Neon Auth.
+  web:
+    build: { context: web }
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      JETT_COORDINATOR_URL: http://coordinator:8787
+      JETT_PUBLIC_URL: https://${JETT_DOMAIN}
+    expose: ["3000"]
+
   caddy:
     image: caddy:2
     restart: unless-stopped
-    depends_on: [coordinator]
+    depends_on: [coordinator, web]
     ports: ["80:80", "443:443"]
     environment:
       JETT_DOMAIN: ${JETT_DOMAIN:?set JETT_DOMAIN in .env}
@@ -52,11 +61,9 @@ services:
       JETT_NODE_TOKEN: ${JETT_NODE_TOKEN}
       JETT_MODELS: ${JETT_MODELS:-}
       JETT_CAPACITY: ${JETT_CAPACITY:-1}
-      JETT_PAYOUT_ADDRESS: ${JETT_PAYOUT_ADDRESS:-}
       JETT_COORDINATOR: ws://coordinator:8787/node
       JETT_LOCAL: http://llama:8080
 
 volumes:
-  jett_state:
   caddy_data:
   caddy_config:

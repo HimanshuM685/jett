@@ -1,12 +1,14 @@
-//! End-to-end tests: real coordinator on an ephemeral port, fake nodes over WebSocket,
-//! and a local stub standing in for the x402 facilitator. Fully offline.
+//! End-to-end tests: real coordinator on an ephemeral port, a fresh Postgres database per test,
+//! fake nodes over WebSocket, and a local stub standing in for the x402 facilitator. Offline.
+//! Needs Postgres: JETT_TEST_DATABASE_URL (default postgres://postgres@127.0.0.1:54329/postgres).
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, SigningKey, Verifier};
 use futures_util::{SinkExt, StreamExt};
-use jett_coordinator::{catalog::Catalog, router, Config, Hub, PayCfg, S};
+use jett_coordinator::{catalog::Catalog, db::secret_hash, router, Config, Hub, PayCfg, S};
 use jett_proto::{Hello, JobResult, ToNode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sqlx::{AssertSqlSafe, Connection, Executor, PgPool};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
@@ -26,12 +28,14 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
 };
 
-const TOKEN: &str = "node-token";
-const ADMIN: &str = "admin-token";
+/// Node token of the account "owner", whose payout address is NODE_PAYOUT.
+const TOKEN: &str = "jett_nt_test";
+/// API key of the account "buyer".
+const KEY: &str = "jett_sk_test";
+const INTERNAL: &str = "internal-token";
 const PAY_TO: &str = "GACID6GQXHUST7R2YPDXSRTSVUZERFOB7LRJX4TXW3NECZZKIT3GHSQE";
-
-/// Where fake nodes ask to be paid.
-const PAYOUT: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+const NODE_PAYOUT: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+const ASSET: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 /// One token per byte, so token counts in tests are easy to predict.
 const TOKENIZER: &[u8] = include_bytes!("fixtures/byte.tokenizer.json");
 
@@ -106,6 +110,44 @@ struct Env {
     addr: String,
     hub: S,
     http: reqwest::Client,
+    db: PgPool,
+}
+
+/// A new, empty database on the test server.
+/// ponytail: test databases are not dropped; the test server is throwaway.
+async fn fresh_db() -> String {
+    let admin = std::env::var("JETT_TEST_DATABASE_URL")
+        .unwrap_or("postgres://postgres@127.0.0.1:54329/postgres".into());
+    let name = format!("jett_test_{}", uuid::Uuid::new_v4().simple());
+    let mut c = sqlx::PgConnection::connect(&admin)
+        .await
+        .expect("start Postgres or set JETT_TEST_DATABASE_URL");
+    c.execute(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .await
+        .unwrap();
+    format!("{}/{name}", admin.rsplit_once('/').unwrap().0)
+}
+
+async fn sql(e: &Env, q: &str) {
+    sqlx::query(AssertSqlSafe(q.to_string()))
+        .execute(&e.db)
+        .await
+        .unwrap();
+}
+
+async fn balance(e: &Env, user: &str) -> i64 {
+    sqlx::query_scalar("SELECT balance FROM accounts WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&e.db)
+        .await
+        .unwrap()
+}
+
+async fn count(e: &Env, q: &str) -> i64 {
+    sqlx::query_scalar(AssertSqlSafe(q.to_string()))
+        .fetch_one(&e.db)
+        .await
+        .unwrap()
 }
 
 async fn start(fac_url: &str, timeout_ms: u64) -> Env {
@@ -114,13 +156,14 @@ async fn start(fac_url: &str, timeout_ms: u64) -> Env {
 }
 
 async fn start_with(catalog: Catalog, fac_url: &str, timeout_ms: u64) -> Env {
+    let database_url = fresh_db().await;
     let cfg = Config {
-        node_token: TOKEN.into(),
+        database_url: database_url.clone(),
         key: key(),
         pay: PayCfg {
             pay_to: PAY_TO.into(),
             network: "stellar:testnet".into(),
-            asset: PAYOUT.into(),
+            asset: ASSET.into(),
             facilitator_url: fac_url.into(),
             facilitator_key: "test-key".into(),
             public_url: "http://localhost".into(),
@@ -128,10 +171,18 @@ async fn start_with(catalog: Catalog, fac_url: &str, timeout_ms: u64) -> Env {
         catalog: Arc::new(catalog),
         job_timeout: Duration::from_millis(timeout_ms),
         node_share: 80,
-        admin_token: Some(ADMIN.into()),
-        state_file: None,
+        internal_token: Some(INTERNAL.into()),
     };
     let hub = Hub::new(cfg).unwrap();
+    hub.migrate().await.unwrap();
+    let db = PgPool::connect(&database_url).await.unwrap();
+    for q in [
+        format!("INSERT INTO accounts (user_id, payout_address) VALUES ('owner', '{NODE_PAYOUT}'), ('buyer', NULL)"),
+        format!("INSERT INTO node_tokens (user_id, hash, prefix) VALUES ('owner', '{}', 'jett_nt')", secret_hash(TOKEN)),
+        format!("INSERT INTO api_keys (user_id, hash, prefix) VALUES ('buyer', '{}', 'jett_sk')", secret_hash(KEY)),
+    ] {
+        sqlx::query(AssertSqlSafe(q)).execute(&db).await.unwrap();
+    }
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
     let app = router(hub.clone());
@@ -140,6 +191,7 @@ async fn start_with(catalog: Catalog, fac_url: &str, timeout_ms: u64) -> Env {
         addr,
         hub,
         http: reqwest::Client::new(),
+        db,
     }
 }
 
@@ -178,7 +230,6 @@ async fn fake_node(e: &Env, model: &str, mode: Mode) -> Counters {
         serde_json::to_string(&Hello {
             models: model.split(',').map(String::from).collect(),
             capacity: 4,
-            payout: PAYOUT.into(),
         })
         .unwrap(),
     ))
@@ -338,7 +389,7 @@ async fn unpaid_request_gets_402_with_requirements() {
     assert_eq!(a["scheme"], "exact");
     assert_eq!(a["network"], "stellar:testnet");
     assert_eq!(a["payTo"], PAY_TO);
-    assert_eq!(a["asset"], PAYOUT);
+    assert_eq!(a["asset"], ASSET);
     assert!(
         a["amount"].as_str().unwrap().parse::<u64>().unwrap() >= 50,
         "price covers max_tokens"
@@ -412,7 +463,10 @@ async fn paid_request_returns_answer_tx_and_verifiable_receipt() {
         .verify(rc["msg"].as_str().unwrap().as_bytes(), &sig)
         .unwrap();
     assert!(rc["msg"].as_str().unwrap().starts_with("jett-receipt-v3|"));
-    assert_eq!(rc["msg"].as_str().unwrap().split('|').nth(3), Some(PAYOUT));
+    assert_eq!(
+        rc["msg"].as_str().unwrap().split('|').nth(3),
+        Some(NODE_PAYOUT)
+    );
     // pubkey endpoint matches
     let pk = e
         .http
@@ -636,7 +690,6 @@ async fn caller_cannot_widen_the_work_a_node_does() {
         serde_json::to_string(&Hello {
             models: vec!["m".into()],
             capacity: 1,
-            payout: PAYOUT.into(),
         })
         .unwrap(),
     ))
@@ -871,56 +924,30 @@ async fn max_completion_tokens_sets_the_price_and_the_limit() {
 }
 
 // ---- node earnings ----
-async fn admin(e: &Env, path: &str, body: Value) -> reqwest::Response {
-    e.http
-        .post(format!("http://{}/admin/{path}", e.addr))
-        .bearer_auth(ADMIN)
-        .json(&body)
-        .send()
-        .await
-        .unwrap()
-}
-
 #[tokio::test]
-async fn paid_calls_credit_the_node_share_and_settle_once() {
+async fn paid_calls_are_recorded_and_credit_the_node_owner() {
     let (fu, _) = start_fac().await;
     let e = start(&fu, 3000).await;
     fake_node(&e, "m", reply("hello")).await;
-    assert_eq!(admin(&e, "epoch", json!({})).await.status(), 204);
-
-    let price: u64 = payment_required(&e).await["accepts"][0]["amount"]
+    let price: i64 = payment_required(&e).await["accepts"][0]["amount"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
-    let mut job = String::new();
     for n in ["earn1", "earn2", "earn3"] {
-        let b: Value = pay(&e, n).await.json().await.unwrap();
-        job = b["jett_receipt"]["fields"]["job"].as_str().unwrap().into();
+        assert_eq!(pay(&e, n).await.status(), 200);
     }
-    let proof_url = format!("http://{}/receipts/{job}/proof", e.addr);
-    assert_eq!(e.http.get(&proof_url).send().await.unwrap().status(), 404);
-
-    let batch: Value = admin(&e, "epoch", json!({})).await.json().await.unwrap();
-    let owed = (3 * (price * 80 / 100)).to_string();
-    assert_eq!(batch["payouts"], json!([[PAYOUT, owed]]));
-    assert_eq!(batch["receipts"], 3);
-
-    let wrong = admin(&e, "epoch/1/posted", json!({"root": "00"})).await;
-    assert_eq!(wrong.status(), 409);
-    let done = admin(&e, "epoch/1/posted", json!({"root": batch["root"]})).await;
-    assert_eq!(done.status(), 204);
-    assert_eq!(admin(&e, "epoch", json!({})).await.status(), 204);
-    let p: Value = e
-        .http
-        .get(&proof_url)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!((&p["epoch"], &p["root"]), (&json!(1), &batch["root"]));
+    let (jobs, earned, owed): (i64, i64, i64) =
+        sqlx::query_as("SELECT jobs, earned, owed FROM contributor_totals WHERE user_id = 'owner'")
+            .fetch_one(&e.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        (jobs, earned, owed),
+        (3, 3 * (price * 80 / 100), 3 * (price * 80 / 100))
+    );
+    let n = "SELECT count(*) FROM jobs WHERE x402_tx = 'abc123' AND user_id IS NULL AND charged = node_share + fee";
+    assert_eq!(count(&e, n).await, 3);
 }
 
 #[tokio::test]
@@ -946,7 +973,7 @@ async fn failed_or_unknown_settlement_credits_nothing() {
         assert_ne!(pay(&e, &format!("bad{i}")).await.status(), 200);
     }
     assert_eq!(fac.settle.load(SeqCst), 3);
-    assert_eq!(admin(&e, "epoch", json!({})).await.status(), 204);
+    assert_eq!(count(&e, "SELECT count(*) FROM jobs").await, 0);
 }
 
 #[tokio::test]
@@ -965,7 +992,7 @@ async fn node_is_credited_even_if_the_caller_hangs_up_during_settlement() {
     };
     tokio::select! { _ = call => panic!("answered before hanging up"), _ = settling => {} }
     for _ in 0..100 {
-        if admin(&e, "epoch", json!({})).await.status() == 200 {
+        if count(&e, "SELECT count(*) FROM jobs").await == 1 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -973,46 +1000,286 @@ async fn node_is_credited_even_if_the_caller_hangs_up_during_settlement() {
     panic!("earnings were lost");
 }
 
-#[tokio::test]
-async fn admin_routes_need_the_token() {
-    let (fu, _) = start_fac().await;
-    let e = start(&fu, 1000).await;
-    for path in ["epoch", "epoch/1/posted"] {
-        let r = e
-            .http
-            .post(format!("http://{}/admin/{path}", e.addr))
-            .bearer_auth("wrong")
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 401);
+/// Status the coordinator answers a node connecting with `token`.
+async fn node_status(e: &Env, token: &str) -> u16 {
+    let mut req = format!("ws://{}/node", e.addr)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    match connect_async(req).await {
+        Ok(_) => 101,
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => r.status().as_u16(),
+        Err(err) => panic!("{err}"),
     }
 }
 
 #[tokio::test]
-async fn node_without_a_valid_payout_address_is_rejected() {
+async fn node_owner_without_a_valid_payout_address_is_refused() {
     let (fu, _) = start_fac().await;
     let e = start(&fu, 1000).await;
-    // the last one fails its checksum
+    assert_eq!(node_status(&e, TOKEN).await, 101);
+    // the last one fails its checksum; a C... address cannot receive a classic payment
     let typo = format!("{}A", &PAY_TO[..55]);
-    for payout in ["", "nope", &typo] {
-        let mut req = format!("ws://{}/node", e.addr)
-            .into_client_request()
+    for payout in [None, Some("nope"), Some(ASSET), Some(typo.as_str())] {
+        sqlx::query("UPDATE accounts SET payout_address = $1 WHERE user_id = 'owner'")
+            .bind(payout)
+            .execute(&e.db)
+            .await
             .unwrap();
-        req.headers_mut().insert(
-            "authorization",
-            HeaderValue::from_str(&format!("Bearer {TOKEN}")).unwrap(),
-        );
-        let (mut ws, _) = connect_async(req).await.unwrap();
-        let hello = json!({"models": ["m"], "capacity": 1, "payout": payout});
-        ws.send(Message::text(hello.to_string())).await.unwrap();
-        // the coordinator hangs up instead of registering the node
-        let end = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
-        let end = end.expect("node was not rejected");
-        assert!(!matches!(end, Some(Ok(Message::Text(_)))));
-        assert_eq!(e.hub.node_count(), 0);
+        assert_eq!(node_status(&e, TOKEN).await, 403, "{payout:?}");
     }
+}
+
+#[tokio::test]
+async fn revoked_or_unknown_node_token_is_refused() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 1000).await;
+    assert_eq!(node_status(&e, "jett_nt_nope").await, 401);
+    sql(&e, "UPDATE node_tokens SET revoked_at = now()").await;
+    assert_eq!(node_status(&e, TOKEN).await, 401);
+    assert_eq!(e.hub.node_count(), 0);
+}
+
+// ---- credit and API keys ----
+async fn credit_call(e: &Env, key: &str, body: &Value) -> reqwest::Response {
+    e.http
+        .post(url(e))
+        .bearer_auth(key)
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn credit_call_charges_the_tokens_used_and_refunds_the_rest() {
+    let (fu, fac) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    fake_node(&e, "m", reply("hello")).await;
+    sql(
+        &e,
+        "UPDATE accounts SET balance = 10000 WHERE user_id = 'buyer'",
+    )
+    .await;
+    let held: i64 = payment_required(&e).await["accepts"][0]["amount"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let r = credit_call(&e, KEY, &chat_body()).await;
+    assert_eq!(r.status(), 200);
+    assert!(!r.headers().contains_key("payment-response"));
+    let body: Value = r.json().await.unwrap();
+    let f = &body["jett_receipt"]["fields"];
+    let charged: i64 = f["charged"].as_str().unwrap().parse().unwrap();
+    let tokens = f["tokens"].as_i64().unwrap();
+    assert_eq!(
+        charged, tokens,
+        "price 1000 per 1k: one base unit per token"
+    );
+    assert!(charged < held, "charged {charged}, held {held}");
+    assert_eq!(f["payer"], "account:buyer");
+    assert_eq!(f["x402_tx"], "");
+    assert_eq!(balance(&e, "buyer").await, 10000 - charged);
+    assert_eq!(fac.verify.load(SeqCst) + fac.settle.load(SeqCst), 0);
+    let q = format!("SELECT count(*) FROM jobs WHERE user_id = 'buyer' AND x402_tx IS NULL AND charged = {charged} AND node_share = {}", charged * 80 / 100);
+    assert_eq!(count(&e, &q).await, 1);
+    let list: Value = e
+        .http
+        .get(format!("http://{}/v1/credits", e.addr))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["balance"], (10000 - charged).to_string());
+}
+
+#[tokio::test]
+async fn insufficient_credit_is_402_and_reaches_no_node() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    let node = fake_node(&e, "m", reply("hello")).await;
+    sql(
+        &e,
+        "UPDATE accounts SET balance = 10 WHERE user_id = 'buyer'",
+    )
+    .await;
+    let r = credit_call(&e, KEY, &chat_body()).await;
+    assert_eq!(r.status(), 402);
+    assert!(r.json::<Value>().await.unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .contains("insufficient credit"));
+    assert_eq!(node.jobs.load(SeqCst), 0);
+    assert_eq!(balance(&e, "buyer").await, 10);
+}
+
+async fn wait_for_balance(e: &Env, user: &str, want: i64) {
+    for _ in 0..100 {
+        if balance(e, user).await == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("balance is {}, want {want}", balance(e, user).await);
+}
+
+#[tokio::test]
+async fn failed_credit_call_gives_everything_back() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    fake_node(&e, "m", Mode::Fail).await;
+    sql(
+        &e,
+        "UPDATE accounts SET balance = 10000 WHERE user_id = 'buyer'",
+    )
+    .await;
+    assert_eq!(credit_call(&e, KEY, &chat_body()).await.status(), 502);
+    wait_for_balance(&e, "buyer", 10000).await;
+    assert_eq!(count(&e, "SELECT count(*) FROM jobs").await, 0);
+}
+
+#[tokio::test]
+async fn revoked_or_unknown_api_key_is_refused() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    fake_node(&e, "m", reply("hello")).await;
+    assert_eq!(
+        credit_call(&e, "jett_sk_nope", &chat_body()).await.status(),
+        401
+    );
+    sql(&e, "UPDATE api_keys SET revoked_at = now()").await;
+    assert_eq!(credit_call(&e, KEY, &chat_body()).await.status(), 401);
+    let r = e
+        .http
+        .get(format!("http://{}/v1/credits", e.addr))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn concurrent_calls_never_overdraw() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 500).await;
+    fake_node(&e, "m", Mode::Hang).await; // every hold stays taken until the timeout
+    let held: i64 = payment_required(&e).await["accepts"][0]["amount"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let start_balance = 2 * held + held / 2;
+    sql(
+        &e,
+        &format!("UPDATE accounts SET balance = {start_balance} WHERE user_id = 'buyer'"),
+    )
+    .await;
+    let body = chat_body();
+    let calls = (0..6).map(|_| credit_call(&e, KEY, &body));
+    let codes: Vec<u16> = futures_util::future::join_all(calls)
+        .await
+        .iter()
+        .map(|r| r.status().as_u16())
+        .collect();
+    assert_eq!(codes.iter().filter(|c| **c == 402).count(), 4, "{codes:?}");
+    assert_eq!(codes.iter().filter(|c| **c == 504).count(), 2, "{codes:?}");
+    wait_for_balance(&e, "buyer", start_balance).await;
+}
+
+// ---- top-ups ----
+fn topup_url(e: &Env) -> String {
+    format!("http://{}/v1/credits/topup", e.addr)
+}
+
+/// Ask for the terms of a top-up, then pay them.
+async fn topup(e: &Env, auth: &[(&str, &str)], nonce: &str) -> reqwest::Response {
+    let send = |sig: Option<String>| {
+        let mut r = e.http.post(topup_url(e)).json(&json!({"amount": "5000"}));
+        for (k, v) in auth {
+            r = r.header(*k, *v);
+        }
+        if let Some(sig) = sig {
+            r = r.header("payment-signature", sig);
+        }
+        r.send()
+    };
+    let r = send(None).await.unwrap();
+    assert_eq!(r.status(), 402);
+    let pr = decode(r.headers()["payment-required"].to_str().unwrap());
+    assert_eq!(pr["accepts"][0]["amount"], "5000");
+    assert_eq!(pr["accepts"][0]["payTo"], PAY_TO);
+    assert!(pr["resource"]["url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/v1/credits/topup"));
+    send(Some(signature(&pr, nonce, None))).await.unwrap()
+}
+
+#[tokio::test]
+async fn topup_is_credited_once_per_transaction() {
+    let (fu, fac) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    let key = format!("Bearer {KEY}");
+    let auth = [("authorization", key.as_str())];
+    let r = topup(&e, &auth, "t1").await;
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().contains_key("payment-response"));
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(
+        (&v["credited"], &v["balance"]),
+        (&json!(true), &json!("5000"))
+    );
+    // the stub settles every payment as transaction "abc123": the second must not count
+    let v: Value = topup(&e, &auth, "t2").await.json().await.unwrap();
+    assert_eq!(
+        (&v["credited"], &v["balance"]),
+        (&json!(false), &json!("5000"))
+    );
+    assert_eq!(fac.settle.load(SeqCst), 2);
+    assert_eq!(balance(&e, "buyer").await, 5000);
+    let bad = e
+        .http
+        .post(topup_url(&e))
+        .bearer_auth(KEY)
+        .json(&json!({"amount": "0"}));
+    assert_eq!(bad.send().await.unwrap().status(), 400);
+    let anon = e.http.post(topup_url(&e)).json(&json!({"amount": "5"}));
+    assert_eq!(anon.send().await.unwrap().status(), 401);
+}
+
+#[tokio::test]
+async fn web_app_can_top_up_and_call_for_a_signed_in_user() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    fake_node(&e, "m", reply("hello")).await;
+    let auth = [("x-jett-internal", INTERNAL), ("x-jett-user", "new-user")];
+    assert_eq!(topup(&e, &auth, "w1").await.status(), 200);
+    assert_eq!(balance(&e, "new-user").await, 5000);
+    let r = e
+        .http
+        .post(url(&e))
+        .header("x-jett-internal", INTERNAL)
+        .header("x-jett-user", "new-user")
+        .json(&chat_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let wrong = e
+        .http
+        .post(topup_url(&e))
+        .header("x-jett-internal", "guess")
+        .header("x-jett-user", "new-user")
+        .json(&json!({"amount": "5"}));
+    assert_eq!(wrong.send().await.unwrap().status(), 401);
 }
 
 // ---- several models ----
@@ -1114,7 +1381,6 @@ async fn real_models() {
         .env("JETT_COORDINATOR", format!("ws://{}/node", e.addr))
         .env("JETT_LOCAL", &local)
         .env("JETT_NODE_TOKEN", TOKEN)
-        .env("JETT_PAYOUT_ADDRESS", PAYOUT)
         .env_remove("JETT_MODELS")
         .spawn()
         .expect("run `cargo build` first");

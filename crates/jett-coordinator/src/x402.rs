@@ -43,14 +43,28 @@ pub fn requirements(p: &PayCfg, amount: u64, job_budget_secs: u64) -> Value {
     })
 }
 
+/// What a payment buys, for the `resource` field of the 402.
+pub struct Resource {
+    pub path: &'static str,
+    pub description: &'static str,
+}
+pub const CHAT: Resource = Resource {
+    path: "/v1/chat/completions",
+    description: "OpenAI-compatible chat completion",
+};
+pub const TOPUP: Resource = Resource {
+    path: "/v1/credits/topup",
+    description: "Jett credit top-up",
+};
+
 /// 402 with the base64 `PAYMENT-REQUIRED` header. The body repeats the reason for humans.
-pub fn payment_required(p: &PayCfg, reqs: &Value, error: &str) -> Response {
+pub fn payment_required(p: &PayCfg, res: &Resource, reqs: &Value, error: &str) -> Response {
     let pr = json!({
         "x402Version": 2,
         "error": error,
         "resource": {
-            "url": format!("{}/v1/chat/completions", p.public_url.trim_end_matches('/')),
-            "description": "OpenAI-compatible chat completion",
+            "url": format!("{}{}", p.public_url.trim_end_matches('/'), res.path),
+            "description": res.description,
             "mimeType": "application/json",
         },
         "accepts": [reqs],

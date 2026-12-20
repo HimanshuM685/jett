@@ -1,10 +1,10 @@
 # Deploying Jett with Docker on an Oracle Cloud VPS
 
-You will end up with: a coordinator behind Caddy (automatic HTTPS) on one VM, reachable at `https://your-domain`, plus contributor nodes connecting to it from anywhere.
+You will end up with: the coordinator and the web app behind Caddy (automatic HTTPS) on one VM, reachable at `https://your-domain`, a Neon Postgres database, and contributor nodes connecting from anywhere.
 
 ## 0. What you need
 
-- An Oracle Cloud account and a domain you control.
+- An Oracle Cloud account, a domain you control, and a [Neon](https://neon.com) account.
 - Local: `ssh`, `openssl`.
 - Optional node on the same VM: about 3 GB of disk and 6 GB of free RAM for the three models in `models.json`.
 
@@ -62,36 +62,43 @@ git clone <your jett repo url> jett && cd jett
 
 Set your prices in `models.json` (`price_per_1k_tokens`, in USDC base units: `1000` is 0.0001 USDC per 1000 reserved tokens).
 
-## 6. Configure secrets
+## 6. Neon
 
-You need a Stellar account that receives the payments and a facilitator API key.
+1. Create a Neon project in an AWS region. Copy its connection string (pooled is fine) as `DATABASE_URL`.
+2. In the project, enable **Auth** and turn on Google sign-in. Shared Google credentials work for testing; production needs your own Google OAuth client.
+3. Add `https://your-domain` to Auth's trusted domains (localhost is allowed by default).
+4. Copy the Auth URL as `NEON_AUTH_BASE_URL`.
 
-1. Create the receiving account (testnet) on any machine with the Stellar CLI: `stellar keys generate jett-treasury --network testnet --fund`, then `stellar keys address jett-treasury`. Keep its secret key out of this server: the coordinator only needs the public `G...` address.
-2. Open the account to USDC once: `stellar tx new change-trust --source-account jett-treasury --line USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5 --network testnet`.
+The coordinator creates Jett's tables on start. Neon Auth keeps its users in its own `neon_auth` schema.
+
+## 7. Configure secrets
+
+You need a Stellar treasury account and a facilitator API key.
+
+1. Create the treasury (testnet) on any machine with the Stellar CLI: `stellar keys generate jett-admin --network testnet --fund`, then `stellar keys address jett-admin`. Keep its secret key off this server: the coordinator and web app only need the public `G...` address; the payout script gets the secret when you run it.
+2. Open the account to USDC once: `stellar tx new change-trust --source-account jett-admin --line USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5 --network testnet`.
 3. Generate a facilitator API key at https://channels.openzeppelin.com/testnet/gen (it cannot be shown again).
 
 ```bash
 cp .env.example .env && chmod 600 .env
-echo "node token:   $(openssl rand -hex 32)"
-echo "signing key:  $(openssl rand -hex 32)"
 nano .env
 ```
 
-Fill in `JETT_DOMAIN`, `JETT_NODE_TOKEN`, `JETT_SIGNING_KEY`, `JETT_PAY_TO` (the `G...` address) and `JETT_FACILITATOR_KEY`. The network, asset and facilitator URL are already set for testnet.
+Fill in every empty value; `.env.example` says how to generate each. `JETT_PAY_TO` is the treasury's `G...` address.
 
-Save the signing key somewhere safe. If you lose it, past receipts can no longer be verified against a new key. The coordinator refuses to start without it.
+Save `JETT_SIGNING_KEY` and `JETT_WALLET_KEY` somewhere safe. Losing the signing key means past receipts no longer verify; losing the wallet key loses any testnet wallets the web app generated for contributors.
 
-## 7. Start
+## 8. Start
 
 ```bash
 docker compose up -d --build
 docker compose ps
-docker compose logs -f coordinator caddy     # Ctrl-C to leave
+docker compose logs -f coordinator web caddy     # Ctrl-C to leave
 ```
 
 The first build compiles Rust and takes a few minutes (longer on small ARM shapes). Caddy requests a certificate on first start; the logs show `certificate obtained successfully`.
 
-## 8. Verify
+## 9. Verify
 
 ```bash
 curl -s https://jett.example.com/pubkey          # 64 hex chars
@@ -101,9 +108,11 @@ curl -s -D - -o /dev/null https://jett.example.com/v1/chat/completions \
 # HTTP/2 402 and a payment-required header: the paywall works.
 ```
 
-Decode the header with `... | sed 's/^[^:]*: //' | tr -d '\r' | base64 -d`; it names your `payTo`, the USDC contract and the amount. A paid request needs a client with a funded wallet: see [examples/README.md](../examples/README.md). Until a node joins, a paid request fails with 503 before any money moves.
+Open `https://jett.example.com`, sign in with Google, and check the dashboard loads. Decode the header with `... | sed 's/^[^:]*: //' | tr -d '\r' | base64 -d`; it names your `payTo`, the USDC contract and the amount. A paid request needs a client with a funded wallet: see [examples/README.md](../examples/README.md). Until a node joins, a paid request fails with 503 before any money moves.
 
-## 9. Add a node
+## 10. Add a node
+
+Sign in, set a payout address (connect Freighter, paste one, or let Jett create a testnet wallet) and create a node token on the "Run a node" page. The node is refused until the payout address is set.
 
 ### A. On the same VM (optional)
 
@@ -113,7 +122,7 @@ docker compose --profile node up -d --build
 docker compose logs -f node
 ```
 
-Set `JETT_PAYOUT_ADDRESS` in `.env` first (the Stellar address this node's earnings go to; the node is rejected without it), and `JETT_CAPACITY` for more than 1 job at a time. `JETT_MODELS` limits which models this node offers.
+Set `JETT_NODE_TOKEN` in `.env` first, and `JETT_CAPACITY` for more than 1 job at a time. `JETT_MODELS` limits which models this node offers.
 
 ### B. On any other machine (the intended case)
 
@@ -124,18 +133,17 @@ docker build --target node -t jett-node https://<your jett repo url>   # or buil
 docker run -d --restart unless-stopped --name jett-node --network host \
   -e JETT_COORDINATOR=wss://jett.example.com/node \
   -e JETT_NODE_TOKEN=<node token> \
-  -e JETT_PAYOUT_ADDRESS=<your G... address> \
   -e JETT_LOCAL=http://127.0.0.1:8080 \
   jett-node
 ```
 
 Without Docker: `cargo build --release` and run `target/release/jett-node` with the same environment variables. The node only makes outbound connections, so NAT and home routers need no changes.
 
-Hand the node token only to operators you trust: anyone holding it can register nodes and read the prompts routed to them.
+A node token belongs to one account: its earnings go there. Anyone holding it can serve as that account's node and read the prompts routed to it, so revoke it on the contributor page if it leaks.
 
 Check it joined: `docker compose logs coordinator | grep joined`, then repeat the chat request from step 8. A 200 response with a `jett_receipt` means the full path works.
 
-## 10. Verify a receipt
+## 11. Verify a receipt
 
 See [API.md](API.md#receipt). The key to check against is whatever `GET /pubkey` returns on your domain.
 
@@ -146,11 +154,12 @@ See [API.md](API.md#receipt). The key to check against is whatever `GET /pubkey`
 | Logs | `docker compose logs -f coordinator` |
 | Restart | `docker compose restart coordinator` (node list and replay guard reset; payments already settled are on-chain) |
 | Upgrade | `git pull && docker compose up -d --build` |
-| Stop | `docker compose down` (keeps certificates and unpaid node earnings in volumes; `down -v` deletes both) |
-| Pay nodes | `JETT_URL=https://jett.example.com ./scripts/settle.sh` from a machine with the admin's Stellar identity, the Stellar CLI, `JETT_ADMIN_TOKEN` and `JETT_SETTLE_CONTRACT`. See [onchain.md](onchain.md). |
+| Stop | `docker compose down` (keeps certificates; data is in Neon) |
+| Pay nodes | From a machine with the treasury's Stellar identity and a clone with `.env`: `cd web && npm ci && STELLAR_SECRET="$(stellar keys secret jett-admin)" npm run payout -- --dry-run`, then without `--dry-run`. Safe to rerun at any time. |
+| Credit a top-up stuck at 424 | Find `TOP-UP OUTCOME UNKNOWN` in the coordinator log, check the hash on stellar.expert, and if it landed insert it into `topups` and add it to `accounts.balance` in one transaction. |
 | Change prices or add a model | edit `models.json`, run `./scripts/fetch-models.sh` (add `tokenizers` on a coordinator-only host), then `docker compose restart` |
 | Change payment account | edit `JETT_PAY_TO` in `.env`, then `docker compose up -d` |
-| Rotate node token | change `JETT_NODE_TOKEN` in `.env`, `docker compose up -d`, then update every node |
+| Revoke a node or API key | the owner does it on their page; it takes effect on the next connection or call |
 | Rotate signing key | change `JETT_SIGNING_KEY`; receipts issued under the old key verify only against the old public key, so record it first |
 
 Containers use `restart: unless-stopped`, so they come back after a reboot once Docker starts.
@@ -165,8 +174,11 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 | `curl` to the domain times out | Oracle security list or on-host iptables is missing the rule. |
 | Coordinator exits at start with `error: set JETT_...` | `.env` is missing that value. See the required block in `.env.example`. |
 | Coordinator exits with `run scripts/fetch-models.sh` | A tokenizer from `models.json` is not in `models/`. |
-| Node logs `coordinator closed the connection` | `JETT_PAYOUT_ADDRESS` is missing or mistyped; or the node serves no model the coordinator sells. The coordinator log says which. |
-| Node logs `disconnected: HTTP error: 401` | Token mismatch between node and coordinator. |
+| Node logs `coordinator refused the node: HTTP 403` | The token's owner has no valid payout address. Set one on the contributor page. |
+| Node logs `coordinator refused the node: HTTP 401` | Token unknown or revoked. Create a new one. |
+| Node logs `coordinator closed the connection` | The node serves no model the coordinator sells. The coordinator log says which. |
+| Coordinator exits with a database error | `DATABASE_URL` is wrong or Neon is unreachable. |
+| Sign-in fails with `invalid domain` | Add your domain to Neon Auth's trusted domains. |
 | Node logs `disconnected` repeatedly over `wss://` | Domain or certificate not ready, or `JETT_COORDINATOR` is missing the `/node` path. |
 | 503 `no node available for this model` | No connected node serves it: check `nodes` in `GET /v1/models`. |
 | 503 `all nodes busy` | Every matching node is at `JETT_CAPACITY`. Add nodes or raise capacity. |
@@ -178,4 +190,4 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 
 ## Not production-ready yet
 
-Node state lives in memory, there is one shared node token, and contributor payouts depend on the operator posting them. Treat this deployment as a testnet-grade service until the items in the [README](../README.md#whats-unfinished) are fixed.
+Credit is custodial, routing state lives in memory, and contributor payouts depend on the operator running the script. Treat this deployment as a testnet-grade service until the items in the [README](../README.md#whats-unfinished) are fixed.

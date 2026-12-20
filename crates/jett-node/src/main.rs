@@ -26,7 +26,6 @@ struct Cfg {
     /// Serve only these; every model the local server lists if empty.
     only: Vec<String>,
     capacity: usize,
-    payout: String,
 }
 
 #[tokio::main]
@@ -56,10 +55,9 @@ fn config() -> Result<Cfg, String> {
         )?
         .trim_end_matches('/')
         .into(),
-        token: need("JETT_NODE_TOKEN", "from the coordinator's operator")?,
-        payout: need(
-            "JETT_PAYOUT_ADDRESS",
-            "Stellar G... or C... address for your earnings",
+        token: need(
+            "JETT_NODE_TOKEN",
+            "create one on your Jett contributor page; earnings go to that account",
         )?,
         only: get("JETT_MODELS")
             .map(|v| v.split(',').map(|m| m.trim().to_string()).collect())
@@ -100,13 +98,22 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
         "authorization",
         HeaderValue::from_str(&format!("Bearer {}", cfg.token))?,
     );
-    let (ws, _) = connect_async(req).await?;
+    // A refused token or a missing payout address comes back as an HTTP error with a reason.
+    let (ws, _) = connect_async(req).await.map_err(|e| -> Box<dyn Error> {
+        match e {
+            tokio_tungstenite::tungstenite::Error::Http(r) => {
+                let body = r.body().as_deref().unwrap_or_default();
+                let why = String::from_utf8_lossy(body);
+                format!("coordinator refused the node: HTTP {} {why}", r.status()).into()
+            }
+            e => e.into(),
+        }
+    })?;
     println!("connected to {}, offering {}", cfg.coord, models.join(", "));
     let (mut sink, mut stream) = ws.split();
     sink.send(Message::text(serde_json::to_string(&Hello {
         models,
         capacity: cfg.capacity,
-        payout: cfg.payout.clone(),
     })?))
     .await?;
 
@@ -151,7 +158,7 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
                     }
                 }
                 Message::Close(_) => {
-                    eprintln!("coordinator closed the connection (bad JETT_PAYOUT_ADDRESS, or no model it sells?)");
+                    eprintln!("coordinator closed the connection (does it sell any model this node serves?)");
                     break;
                 }
                 _ => {} // ping/pong/binary: ignore (tungstenite answers pings itself)

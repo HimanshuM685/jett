@@ -4,6 +4,7 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+COPY db db
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim AS base
@@ -13,13 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 USER jett
 
 FROM base AS coordinator
-USER root
-RUN mkdir /data && chown jett /data
-USER jett
-VOLUME /data
 COPY --from=build /src/target/release/jett-coordinator /usr/local/bin/
 # Mount models.json and the tokenizers at /jett (docker-compose.yml does).
-ENV JETT_ADDR=0.0.0.0:8787 JETT_STATE_FILE=/data/jett-state.json \
+ENV JETT_ADDR=0.0.0.0:8787 \
     JETT_CATALOG=/jett/models.json JETT_MODELS_DIR=/jett/models
 EXPOSE 8787
 CMD ["jett-coordinator"]

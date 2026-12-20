@@ -1,0 +1,34 @@
+// Settings the web app needs. All come from the environment (see ../.env.example); none are built in.
+function need(name: string): string {
+  const v = process.env[name];
+  if (!v) throw new Error(`set ${name} (see .env.example)`);
+  return v;
+}
+
+export const config = {
+  /** Coordinator base URL as the web server reaches it. */
+  coordinator: () => need("JETT_COORDINATOR_URL").replace(/\/$/, ""),
+  /** Coordinator base URL as callers and nodes reach it. */
+  publicUrl: () => need("JETT_PUBLIC_URL").replace(/\/$/, ""),
+  internalToken: () => need("JETT_INTERNAL_TOKEN"),
+  network: () => need("JETT_NETWORK"),
+  /** Classic asset nodes are paid in, CODE:ISSUER; the same token as JETT_ASSET. */
+  payoutAsset: () => need("JETT_PAYOUT_ASSET"),
+  horizon: () => need("STELLAR_HORIZON_URL").replace(/\/$/, ""),
+  /** 64 hex chars; encrypts the secret keys of wallets Jett generates. */
+  walletKey: () => need("JETT_WALLET_KEY"),
+};
+
+/** Asset base units shown as a decimal (7 places, the Stellar classic precision). */
+export function units(n: string | number | bigint): string {
+  const v = BigInt(n);
+  const unit = BigInt(10_000_000);
+  const whole = v / unit;
+  const frac = (v % unit).toString().padStart(7, "0").replace(/0+$/, "");
+  return frac ? `${whole}.${frac}` : whole.toString();
+}
+
+export function explorerTx(hash: string): string {
+  const net = process.env.JETT_NETWORK === "stellar:pubnet" ? "public" : "testnet";
+  return `https://stellar.expert/explorer/${net}/tx/${hash}`;
+}

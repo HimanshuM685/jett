@@ -1,58 +1,40 @@
 # On-chain evidence
 
-Network: **Stellar testnet**. Everything below can be opened on [stellar.expert](https://stellar.expert/explorer/testnet) or Stellar Lab.
+Network: **Stellar testnet**. Everything below can be opened on [stellar.expert](https://stellar.expert/explorer/testnet) or Stellar Lab. There is no Jett contract: money comes in through x402 settlements and goes out as plain Stellar payments.
 
 | Item | Value |
 |---|---|
 | Asset | testnet USDC, `USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5` |
 | Asset contract (SAC) | `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` |
-| Coordinator account (`JETT_PAY_TO`) | _not recorded yet_ |
+| Treasury account (`JETT_PAY_TO`) | _not recorded yet_ |
 | Facilitator | OpenZeppelin "Built on Stellar" testnet, `https://channels.openzeppelin.com/x402/testnet` |
-| `jett-settle` contract | _not deployed yet_ |
 
-## x402 settlements (caller pays coordinator)
+## Top-ups (wallet pays treasury, account is credited)
 
-Each row is one paid chat completion. Open the hash and look for a USDC `transfer` event from the payer to the coordinator account.
+Open the hash and look for a USDC `transfer` event from the payer to the treasury. The same hash is the primary key of the `topups` table, so it is credited once.
 
 | Date (UTC) | Tx hash | Amount (USDC base units) | Link |
 |---|---|---|---|
-| _pending first paid run_ | | | |
+| _pending first top-up_ | | | |
 
-## How to record a row
+## Per-call x402 settlements (no account)
 
-1. Run `./scripts/demo.sh "your question"` with a funded client wallet. It makes one paid call per model and prints `tx:` and a link for each.
-2. Check it: `stellar tx fetch events --hash <tx> --network testnet` shows the `transfer` (payer, recipient, amount).
-3. Add the row above with the date. Do not add rows you did not produce from a real run.
-
-## Node payouts (`jett-settle` pays nodes)
-
-| Date (UTC) | Call | Tx hash | Amount (USDC base units) | Link |
+| Date (UTC) | Model | Tx hash | Amount (USDC base units) | Link |
 |---|---|---|---|---|
-| _pending first epoch_ | | | | |
+| _pending first paid call_ | | | | |
 
-### Deploy the contract
+Calls paid from credit have no transaction of their own; they show as rows on the contributors page and are covered by the top-up above.
 
-Needs Stellar CLI 30 or newer. `jett-admin` is the identity whose address is `JETT_PAY_TO`: payouts are pulled from that account. `PUBKEY` is the receipt key the coordinator prints at start (also `GET /pubkey`).
+## Node payouts (treasury pays node owners)
 
-```bash
-stellar contract build --manifest-path contracts/jett-settle/Cargo.toml
-```
+One transaction holds one `payment` operation per contributor.
 
-```bash
-stellar contract deploy --network testnet --source-account jett-admin \
-  --wasm contracts/jett-settle/target/wasm32v1-none/release/jett_settle.wasm \
-  -- --admin jett-admin --token CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA \
-  --receipt_pubkey "$PUBKEY"
-```
+| Date (UTC) | Tx hash | Payments | Total (USDC base units) | Link |
+|---|---|---|---|---|
+| _pending first payout_ | | | | |
 
-Put the printed `C...` id in `.env` as `JETT_SETTLE_CONTRACT`.
+## How to record rows
 
-### Pay and claim
-
-`./scripts/demo.sh` with `JETT_SETTLE_CONTRACT` set makes a paid call per model, posts an epoch and checks the receipt against the on-chain root. To post an epoch from a running coordinator: `./scripts/settle.sh`.
-
-The node then claims with its own wallet. A `G...` account needs the USDC trustline first (see [examples/README.md](../examples/README.md)):
-
-```bash
-stellar contract invoke --network testnet --source-account node-1 --id "$JETT_SETTLE_CONTRACT" -- claim --node node-1
-```
+1. Run `./scripts/demo.sh "your question"` with funded wallets. It prints `tx:` and a link for the top-up and the keyless call, then the payout script prints the payout hash.
+2. Check each: `stellar tx fetch events --hash <tx> --network testnet` shows the transfer (from, to, amount). For a payout, the operations list shows each `payment`.
+3. Add the rows with the date. Do not add rows you did not produce from a real run.
