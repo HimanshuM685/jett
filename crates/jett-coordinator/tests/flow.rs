@@ -26,7 +26,11 @@ use tokio_tungstenite::{
 };
 
 const TOKEN: &str = "node-token";
+const ADMIN: &str = "admin-token";
 const PAY_TO: &str = "GACID6GQXHUST7R2YPDXSRTSVUZERFOB7LRJX4TXW3NECZZKIT3GHSQE";
+
+/// Where fake nodes ask to be paid.
+const PAYOUT: &str = jett_coordinator::TESTNET_USDC;
 
 fn key() -> SigningKey {
     SigningKey::from_bytes(&[9; 32])
@@ -107,8 +111,11 @@ async fn start(fac_url: Option<&str>, timeout_ms: u64) -> Env {
         dev_free: pay.is_none(),
         pay,
         job_timeout: Duration::from_millis(timeout_ms),
+        node_share: 80,
+        admin_token: Some(ADMIN.into()),
+        state_file: None,
     };
-    let hub = Hub::new(cfg);
+    let hub = Hub::new(cfg).unwrap();
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
     let app = router(hub.clone());
@@ -155,6 +162,7 @@ async fn fake_node(e: &Env, model: &str, mode: Mode) -> Counters {
         serde_json::to_string(&Hello {
             model: model.into(),
             capacity: 4,
+            payout: PAYOUT.into(),
         })
         .unwrap(),
     ))
@@ -387,7 +395,8 @@ async fn paid_request_returns_answer_tx_and_verifiable_receipt() {
         .verifying_key()
         .verify(rc["msg"].as_str().unwrap().as_bytes(), &sig)
         .unwrap();
-    assert!(rc["msg"].as_str().unwrap().starts_with("jett-receipt-v2|"));
+    assert!(rc["msg"].as_str().unwrap().starts_with("jett-receipt-v3|"));
+    assert_eq!(rc["msg"].as_str().unwrap().split('|').nth(3), Some(PAYOUT));
     // pubkey endpoint matches
     let pk = e
         .http
@@ -545,6 +554,38 @@ async fn three_failures_give_502_without_settling() {
 }
 
 #[tokio::test]
+async fn node_error_is_retried_on_another_node() {
+    let (fu, fac) = start_fac().await;
+    let e = start(Some(&fu), 3000).await;
+    let bad = fake_node(&e, "m", Mode::Fail).await;
+    let good = fake_node(&e, "m", reply("second")).await;
+    // Four requests: round-robin picks the failing node first in at least one.
+    for n in ["err1", "err2", "err3", "err4"] {
+        assert_eq!(pay(&e, n).await.status(), 200);
+    }
+    assert!(bad.jobs.load(SeqCst) >= 1);
+    assert_eq!(good.jobs.load(SeqCst), 4);
+    assert_eq!(fac.settle.load(SeqCst), 4);
+}
+
+#[tokio::test]
+async fn node_error_is_returned_when_every_node_fails() {
+    let (fu, fac) = start_fac().await;
+    let e = start(Some(&fu), 3000).await;
+    let mut nodes = vec![];
+    for _ in 0..3 {
+        nodes.push(fake_node(&e, "m", Mode::Fail).await);
+    }
+    let r = pay(&e, "allfail").await;
+    assert_eq!(r.status(), 502);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["error"], "boom");
+    for n in &nodes {
+        assert_eq!(n.jobs.load(SeqCst), 1);
+    }
+    assert_eq!(fac.settle.load(SeqCst), 0);
+}
+
+#[tokio::test]
 async fn timeout_cancels_the_job_on_the_node() {
     let (fu, fac) = start_fac().await;
     let e = start(Some(&fu), 300).await;
@@ -606,6 +647,7 @@ async fn caller_cannot_widen_the_work_a_node_does() {
         serde_json::to_string(&Hello {
             model: "m".into(),
             capacity: 1,
+            payout: String::new(),
         })
         .unwrap(),
     ))
@@ -855,4 +897,148 @@ async fn receipt_names_the_serving_model_when_the_caller_did_not() {
     let r = pay_for(&e, "nomodel", &json!({"max_tokens": 50, "messages": []})).await;
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["jett_receipt"]["fields"]["model"], "llama-8b");
+}
+
+// ---- node earnings ----
+async fn admin(e: &Env, path: &str, body: Value) -> reqwest::Response {
+    e.http
+        .post(format!("http://{}/admin/{path}", e.addr))
+        .bearer_auth(ADMIN)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn paid_calls_credit_the_node_share_and_settle_once() {
+    let (fu, _) = start_fac().await;
+    let e = start(Some(&fu), 3000).await;
+    fake_node(&e, "m", reply("hello")).await;
+    assert_eq!(admin(&e, "epoch", json!({})).await.status(), 204);
+
+    let price: u64 = payment_required(&e).await["accepts"][0]["amount"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut job = String::new();
+    for n in ["earn1", "earn2", "earn3"] {
+        let b: Value = pay(&e, n).await.json().await.unwrap();
+        job = b["jett_receipt"]["fields"]["job"].as_str().unwrap().into();
+    }
+    let proof_url = format!("http://{}/receipts/{job}/proof", e.addr);
+    assert_eq!(e.http.get(&proof_url).send().await.unwrap().status(), 404);
+
+    let batch: Value = admin(&e, "epoch", json!({})).await.json().await.unwrap();
+    let owed = (3 * (price * 80 / 100)).to_string();
+    assert_eq!(batch["payouts"], json!([[PAYOUT, owed]]));
+    assert_eq!(batch["receipts"], 3);
+
+    let wrong = admin(&e, "epoch/1/posted", json!({"root": "00"})).await;
+    assert_eq!(wrong.status(), 409);
+    let done = admin(&e, "epoch/1/posted", json!({"root": batch["root"]})).await;
+    assert_eq!(done.status(), 204);
+    assert_eq!(admin(&e, "epoch", json!({})).await.status(), 204);
+    let p: Value = e
+        .http
+        .get(&proof_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!((&p["epoch"], &p["root"]), (&json!(1), &batch["root"]));
+}
+
+#[tokio::test]
+async fn failed_or_unknown_settlement_credits_nothing() {
+    let (fu, fac) = start_fac().await;
+    let e = start(Some(&fu), 3000).await;
+    fake_node(&e, "m", reply("hello")).await;
+    for (i, (status, body)) in [
+        (
+            200,
+            json!({"success": false, "errorReason": "nope", "transaction": ""}),
+        ),
+        (
+            200,
+            json!({"success": false, "errorReason": "slow", "transaction": "abc"}),
+        ),
+        (500, json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *fac.settle_as.lock().unwrap() = Some((status, body));
+        assert_ne!(pay(&e, &format!("bad{i}")).await.status(), 200);
+    }
+    assert_eq!(fac.settle.load(SeqCst), 3);
+    assert_eq!(admin(&e, "epoch", json!({})).await.status(), 204);
+}
+
+#[tokio::test]
+async fn node_is_credited_even_if_the_caller_hangs_up_during_settlement() {
+    let (fu, fac) = start_fac().await;
+    let e = start(Some(&fu), 3000).await;
+    fake_node(&e, "m", reply("hello")).await;
+    fac.settle_delay_ms.store(300, SeqCst);
+    let call = async {
+        pay(&e, "hangup").await;
+    };
+    let settling = async {
+        while fac.settle.load(SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! { _ = call => panic!("answered before hanging up"), _ = settling => {} }
+    for _ in 0..100 {
+        if admin(&e, "epoch", json!({})).await.status() == 200 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("earnings were lost");
+}
+
+#[tokio::test]
+async fn admin_routes_need_the_token() {
+    let e = start(None, 1000).await;
+    for path in ["epoch", "epoch/1/posted"] {
+        let r = e
+            .http
+            .post(format!("http://{}/admin/{path}", e.addr))
+            .bearer_auth("wrong")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+    }
+}
+
+#[tokio::test]
+async fn node_without_a_valid_payout_address_is_rejected() {
+    let (fu, _) = start_fac().await;
+    let e = start(Some(&fu), 1000).await;
+    // the last one fails its checksum
+    let typo = format!("{}A", &PAY_TO[..55]);
+    for payout in ["", "nope", &typo] {
+        let mut req = format!("ws://{}/node", e.addr)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {TOKEN}")).unwrap(),
+        );
+        let (mut ws, _) = connect_async(req).await.unwrap();
+        let hello = json!({"model": "m", "capacity": 1, "payout": payout});
+        ws.send(Message::text(hello.to_string())).await.unwrap();
+        // the coordinator hangs up instead of registering the node
+        let end = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+        let end = end.expect("node was not rejected");
+        assert!(!matches!(end, Some(Ok(Message::Text(_)))));
+        assert_eq!(e.hub.node_count(), 0);
+    }
 }

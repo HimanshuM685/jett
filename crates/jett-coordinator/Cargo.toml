@@ -7,6 +7,7 @@ edition = "2021"
 jett-proto = { path = "../jett-proto" }
 axum = { version = "0.8", features = ["ws"] }
 tokio.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true
 uuid.workspace = true

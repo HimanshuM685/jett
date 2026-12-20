@@ -2,3 +2,6 @@ target/
 .env
 models/
 node_modules/
+jett-state.json
+jett-state.tmp
+graphify-out/

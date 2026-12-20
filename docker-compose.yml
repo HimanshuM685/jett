@@ -8,6 +8,7 @@ services:
     environment:
       JETT_ADDR: 0.0.0.0:8787
       JETT_PUBLIC_URL: https://${JETT_DOMAIN}
+    volumes: ["jett_state:/data"] # unpaid node earnings
     expose: ["8787"]            # reachable by caddy only, never published to the host
 
   caddy:
@@ -40,9 +41,11 @@ services:
       JETT_NODE_TOKEN: ${JETT_NODE_TOKEN}
       JETT_MODEL: ${JETT_MODEL:-default}
       JETT_CAPACITY: ${JETT_CAPACITY:-1}
+      JETT_PAYOUT_ADDRESS: ${JETT_PAYOUT_ADDRESS:-}
       JETT_COORDINATOR: ws://coordinator:8787/node
       JETT_LOCAL: http://llama:8080/v1/chat/completions
 
 volumes:
+  jett_state:
   caddy_data:
   caddy_config:

@@ -110,7 +110,7 @@ docker compose --profile node up -d --build
 docker compose logs -f node
 ```
 
-Set `JETT_MODEL` and `JETT_CAPACITY` in `.env` first if you want a specific model name or more than 1 concurrent job.
+Set `JETT_PAYOUT_ADDRESS` in `.env` first (the Stellar address this node's earnings go to; the node is rejected without it), and `JETT_MODEL` and `JETT_CAPACITY` if you want a specific model name or more than 1 concurrent job.
 
 ### B. On any other machine (the intended case)
 
@@ -122,6 +122,7 @@ docker run -d --restart unless-stopped --name jett-node --network host \
   -e JETT_COORDINATOR=wss://jett.example.com/node \
   -e JETT_NODE_TOKEN=<node token> \
   -e JETT_MODEL=my-model \
+  -e JETT_PAYOUT_ADDRESS=<your G... address> \
   -e JETT_LOCAL=http://127.0.0.1:8080/v1/chat/completions \
   jett-node
 ```
@@ -143,7 +144,8 @@ See [API.md](API.md#verifying-a-receipt). The key to check against is whatever `
 | Logs | `docker compose logs -f coordinator` |
 | Restart | `docker compose restart coordinator` (node list and replay guard reset; payments already settled are on-chain) |
 | Upgrade | `git pull && docker compose up -d --build` |
-| Stop | `docker compose down` (keeps Caddy's certificates in the `caddy_data` volume) |
+| Stop | `docker compose down` (keeps certificates and unpaid node earnings in volumes; `down -v` deletes both) |
+| Pay nodes | `JETT_URL=https://jett.example.com ./scripts/settle.sh` from a machine with the admin's Stellar identity, the Stellar CLI, `JETT_ADMIN_TOKEN` and `JETT_SETTLE_CONTRACT`. See [onchain.md](onchain.md). |
 | Change price or payout account | edit `JETT_PRICE_PER_1K_TOKENS` / `JETT_PAY_TO` in `.env`, then `docker compose up -d` |
 | Rotate node token | change `JETT_NODE_TOKEN` in `.env`, `docker compose up -d`, then update every node |
 | Rotate signing key | change `JETT_SIGNING_KEY`; receipts issued under the old key verify only against the old public key, so record it first |
@@ -159,6 +161,7 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 | Caddy cannot get a certificate | DNS not pointing at the VM yet, or port 80/443 blocked. Re-check step 2 (both layers) and step 3. `docker compose logs caddy`. |
 | `curl` to the domain times out | Oracle security list or on-host iptables is missing the rule. |
 | Coordinator exits at start with `error: set JETT_...` | `.env` is missing that value. Required: `JETT_NODE_TOKEN`, `JETT_SIGNING_KEY`, `JETT_PAY_TO`, `JETT_FACILITATOR_KEY`. |
+| Node logs `coordinator closed the connection` | `JETT_PAYOUT_ADDRESS` is missing or mistyped; the coordinator log says which value it rejected. |
 | Node logs `disconnected: HTTP error: 401` | Token mismatch between node and coordinator. |
 | Node logs `disconnected` repeatedly over `wss://` | Domain or certificate not ready, or `JETT_COORDINATOR` is missing the `/node` path. |
 | 503 `no node available for this model` | No node connected, or none started with a matching `JETT_MODEL`. |
@@ -171,4 +174,4 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 
 ## Not production-ready yet
 
-Node state lives in memory, there is one shared node token, and contributor payouts are not on-chain yet (callers pay the coordinator account). Treat this deployment as a testnet-grade service until the roadmap items in the [README](../README.md#roadmap) land.
+Node state lives in memory, there is one shared node token, and contributor payouts depend on the operator posting them. Treat this deployment as a testnet-grade service until the roadmap items in the [README](../README.md#roadmap) land.

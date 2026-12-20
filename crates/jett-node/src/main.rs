@@ -25,6 +25,7 @@ struct Cfg {
     token: String,
     model: String,
     capacity: usize,
+    payout: String,
 }
 
 #[tokio::main]
@@ -38,10 +39,14 @@ async fn main() {
         capacity: env("JETT_CAPACITY", "1")
             .parse()
             .expect("JETT_CAPACITY must be a number"),
+        payout: env("JETT_PAYOUT_ADDRESS", ""),
     };
     if cfg.model.is_empty() || !(1..=64).contains(&cfg.capacity) {
         eprintln!("error: JETT_MODEL must be non-empty and JETT_CAPACITY between 1 and 64");
         std::process::exit(2);
+    }
+    if cfg.payout.is_empty() {
+        eprintln!("warning: JETT_PAYOUT_ADDRESS is not set; only a JETT_DEV_FREE coordinator accepts this node");
     }
     let http = reqwest::Client::new(); // each job sets its own timeout, see `forward`
     loop {
@@ -64,6 +69,7 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
     sink.send(Message::text(serde_json::to_string(&Hello {
         model: cfg.model.clone(),
         capacity: cfg.capacity,
+        payout: cfg.payout.clone(),
     })?))
     .await?;
 
@@ -108,7 +114,7 @@ async fn run(cfg: &Cfg, http: &reqwest::Client) -> Result<(), Box<dyn Error>> {
                     }
                 }
                 Message::Close(_) => {
-                    eprintln!("coordinator closed the connection (bad JETT_MODEL/JETT_CAPACITY, or token rejected)");
+                    eprintln!("coordinator closed the connection (bad JETT_MODEL, JETT_CAPACITY or JETT_PAYOUT_ADDRESS?)");
                     break;
                 }
                 _ => {} // ping/pong/binary: ignore (tungstenite answers pings itself)

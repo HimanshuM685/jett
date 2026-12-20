@@ -1,8 +1,10 @@
 # Jett
 
+[![CI](https://github.com/HimanshuM685/jett/actions/workflows/ci.yml/badge.svg)](https://github.com/HimanshuM685/jett/actions/workflows/ci.yml)
+
 **Pay-per-call AI inference on Stellar, served by whoever has a spare model.** An agent pays testnet USDC over [x402](https://www.x402.org/) and gets an answer, a settlement transaction hash, and a signed receipt. No account, no API key.
 
-> **Status: hackathon MVP on Stellar testnet.** Per-call payments, routing, retries and signed receipts work. Contributor payouts are not on-chain yet. Read [What's mocked or unfinished](#whats-mocked-or-unfinished) before trusting anything.
+> **Status: hackathon MVP on Stellar testnet.** Per-call payments, routing, retries and signed receipts work. The Soroban contract that pays contributors is written and tested but not deployed yet. Read [What's mocked or unfinished](#whats-mocked-or-unfinished) before trusting anything.
 
 ## Who it's for
 
@@ -26,7 +28,8 @@
 3. The coordinator has the facilitator **verify** the payment *before* any node works. Unpaid or underpaid requests never reach a node.
 4. A node runs the request on its local model. The coordinator counts the answer's tokens itself instead of trusting the node's number.
 5. Only after a good answer does the coordinator **settle** the payment. The response carries the settlement tx hash (`PAYMENT-RESPONSE` header and `jett_receipt.fields.x402_tx`).
-6. The receipt is signed with the coordinator's ed25519 key and binds payer, node, model, billed tokens, request hash, response hash and tx. Verify it against `GET /pubkey`.
+6. The receipt is signed with the coordinator's ed25519 key and binds payer, the node's payout address, model, billed tokens, request hash, response hash and tx. Verify it against `GET /pubkey`.
+7. The node's payout address is credited a share of the payment (80% by default). `scripts/settle.sh` posts each batch to the [`jett-settle`](contracts/jett-settle/src/lib.rs) Soroban contract with the Merkle root of its receipts, and the node calls `claim` to get its USDC.
 
 **Pricing:** callers pay for the tokens *reserved* (`max_tokens` plus an estimate of the prompt), not the tokens used. `exact` charges a fixed amount, so there is no refund of unused tokens. Metered MPP sessions are the upgrade and are not built.
 
@@ -73,11 +76,14 @@ Coordinator (secrets go in `.env`, which is git-ignored; see [.env.example](.env
 | `JETT_NETWORK` / `JETT_ASSET` | no | `stellar:testnet` / testnet USDC contract | |
 | `JETT_FACILITATOR_URL` | no | OpenZeppelin testnet | |
 | `JETT_JOB_TIMEOUT_SECS` | no | `120` | Per-attempt job timeout, sent to nodes with each job. Payment signatures stay valid for 3 times this plus 120s. |
+| `JETT_NODE_SHARE` | no | `80` | Percent of each paid call credited to the node that served it. |
+| `JETT_STATE_FILE` | no | `jett-state.json` | Unpaid node earnings and receipt hashes. Back it up. |
+| `JETT_ADMIN_TOKEN` | no | none | Enables the `/admin` routes that `scripts/settle.sh` uses. |
 | `JETT_ADDR` | no | `127.0.0.1:8787` | Bind address. Plain HTTP: put TLS in front of any public bind. |
 | `JETT_PUBLIC_URL` | no | `http://127.0.0.1:8787` | Used in the 402's `resource.url`. |
 | `JETT_DEV_FREE` | no | off | `1` disables payment. Never on a public host. |
 
-Node: `JETT_NODE_TOKEN` (required), `JETT_COORDINATOR` (default `ws://127.0.0.1:8787/node`), `JETT_LOCAL` (default `http://127.0.0.1:8080/v1/chat/completions`), `JETT_MODEL` (default `default`), `JETT_CAPACITY` (1 to 64, default `1`).
+Node: `JETT_NODE_TOKEN` (required), `JETT_PAYOUT_ADDRESS` (Stellar `G...` or `C...` address its earnings go to, required unless the coordinator runs with `JETT_DEV_FREE=1`), `JETT_COORDINATOR` (default `ws://127.0.0.1:8787/node`), `JETT_LOCAL` (default `http://127.0.0.1:8080/v1/chat/completions`), `JETT_MODEL` (default `default`), `JETT_CAPACITY` (1 to 64, default `1`).
 
 Deploying on a VPS with Docker and automatic HTTPS: [docs/DEPLOY.md](docs/DEPLOY.md).
 
@@ -88,20 +94,22 @@ Coordinator account and settlement transactions: see [docs/onchain.md](docs/onch
 
 ## What's mocked or unfinished
 
-- **Contributor payouts are not on-chain.** Callers pay the coordinator's account. A Soroban settlement contract for node payouts is planned, not built.
+- **Contributor payouts have not run on-chain yet.** Callers pay the coordinator's account. The payout contract, the earnings ledger and the settle script are tested offline only; no contract is deployed.
+- **The operator has to post payouts.** Until an epoch is posted, nodes trust the coordinator to credit and pay them. If a settlement's outcome is unknown (424), the node is not credited even if the payment later lands.
 - **Completion tokens are an estimate** (bytes / 3), not a real tokenizer. The coordinator bills the larger of what the node reports and what it measures, capped by the reservation, and logs nodes that differ by more than 20%.
 - **No proof a node ran the model it claims.** Receipts bind the request and response hashes, but nothing verifies inference. Canary checks are planned.
 - **Centralized coordinator.** It sees every prompt and answer, signs receipts and holds the payment account. Nodes share one registration token.
-- **State is in memory.** A restart forgets nodes and the replay guard; settled payments are on-chain.
-- **No streaming**, no retry of a failed settlement, no persistence of earnings.
+- **Routing state is in memory.** A restart forgets nodes and the replay guard. Unpaid earnings are kept in a JSON file.
+- **No streaming**, no retry of a failed settlement.
 - The default `exact` scheme means no refund when a model uses fewer tokens than reserved.
 
 ## Development
 
 ```bash
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+cargo test --manifest-path contracts/jett-settle/Cargo.toml
 ```
 
-Tests run offline: a stub facilitator and fake nodes cover the paywall, replay, retry, timeout and billing paths.
+Tests run offline: a stub facilitator and fake nodes cover the paywall, replay, retry, timeout, billing and node-earnings paths.
 
 Docs: [architecture](docs/ARCHITECTURE.md) · [API](docs/API.md) · [deploy](docs/DEPLOY.md) · [on-chain evidence](docs/onchain.md) · [judge Q&A](docs/JUDGES.md) · [for agents](AGENTS.md)

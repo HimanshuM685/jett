@@ -11,6 +11,9 @@ pub struct Hello {
     pub model: String,
     /// Max concurrent jobs the node accepts.
     pub capacity: usize,
+    /// Stellar address (G... or C...) that this node's earnings go to.
+    #[serde(default)]
+    pub payout: String,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

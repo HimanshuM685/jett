@@ -1,14 +1,15 @@
 //! Jett coordinator: relay and router that holds no model weights.
 //! Callers pay per request over x402 (Stellar); nodes connect outbound over WebSocket.
-//! ponytail: all state in memory, one shared node token, completion tokens are a byte-heuristic estimate.
-//! Upgrade path: persisted ledger, per-node keys, real tokenizer, Soroban settlement.
+//! ponytail: routing state in memory, one shared node token, completion tokens are a byte-heuristic estimate, earnings in one JSON file.
+//! Upgrade path: per-node keys, real tokenizer.
+pub mod ledger;
 pub mod x402;
 
 use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket},
-        State, WebSocketUpgrade,
+        Path, State, WebSocketUpgrade,
     },
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -18,16 +19,19 @@ use axum::{
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use jett_proto::{Hello, Job, JobResult, ToNode, MAX_RESULT_BYTES};
+use ledger::{Inclusion, Ledger};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering::Relaxed},
         Arc, Mutex,
     },
     time::Duration,
 };
+use stellar_xdr::ScAddress;
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 use x402::{Fail, PaymentKey, Settlement};
@@ -81,6 +85,12 @@ pub struct Config {
     pub dev_free: bool,
     pub pay: Option<PayCfg>,
     pub job_timeout: Duration,
+    /// Percent of each paid call credited to the node that served it.
+    pub node_share: u64,
+    /// Enables the settlement routes used by `scripts/settle.sh`.
+    pub admin_token: Option<String>,
+    /// Where unpaid node earnings are kept.
+    pub state_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -106,7 +116,7 @@ impl Config {
         } else {
             let pay_to = get("JETT_PAY_TO")
                 .ok_or("set JETT_PAY_TO (Stellar G... address that receives payments)")?;
-            if !valid_g_address(&pay_to) {
+            if !matches!(pay_to.parse(), Ok(ScAddress::Account(_))) {
                 return Err("JETT_PAY_TO is not a Stellar G... address".into());
             }
             Some(PayCfg {
@@ -132,22 +142,37 @@ impl Config {
                 .map_err(|_| "JETT_JOB_TIMEOUT_SECS must be a number")?,
             None => 120,
         });
+        let node_share = match get("JETT_NODE_SHARE") {
+            Some(v) => v
+                .parse()
+                .ok()
+                .filter(|s| *s <= 100)
+                .ok_or("JETT_NODE_SHARE must be a whole percentage from 0 to 100")?,
+            None => 80,
+        };
         Ok(Config {
             node_token,
             key,
             dev_free,
             pay,
             job_timeout,
+            node_share,
+            admin_token: get("JETT_ADMIN_TOKEN"),
+            state_file: (!dev_free).then(|| {
+                get("JETT_STATE_FILE")
+                    .unwrap_or("jett-state.json".into())
+                    .into()
+            }),
         })
     }
 }
 
-/// Shape check only (G + 55 base32 chars); the facilitator rejects accounts that do not exist.
-fn valid_g_address(s: &str) -> bool {
-    s.len() == 56
-        && s.starts_with('G')
-        && s.bytes()
-            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+/// A G... or C... address with a correct checksum. Not a check that it exists.
+fn valid_payout(s: &str) -> bool {
+    matches!(
+        s.parse(),
+        Ok(ScAddress::Account(_) | ScAddress::Contract(_))
+    )
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -167,6 +192,7 @@ pub fn unhex32(s: &str) -> Option<[u8; 32]> {
 
 struct Node {
     model: String,
+    payout: String,
     capacity: usize,
     inflight: usize,
     tx: mpsc::UnboundedSender<ToNode>,
@@ -182,12 +208,14 @@ pub struct Hub {
     /// ponytail: grows with paid requests; prune by expiry (maxTimeoutSeconds) if it matters.
     used_payments: Mutex<HashSet<PaymentKey>>,
     rr: AtomicUsize,
+    ledger: Mutex<Ledger>,
 }
 pub type S = Arc<Hub>;
 
 impl Hub {
-    pub fn new(cfg: Config) -> S {
-        Arc::new(Hub {
+    pub fn new(cfg: Config) -> Result<S, String> {
+        Ok(Arc::new(Hub {
+            ledger: Mutex::new(Ledger::open(cfg.state_file.clone())?),
             cfg,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
@@ -197,7 +225,7 @@ impl Hub {
             pending: Default::default(),
             used_payments: Default::default(),
             rr: Default::default(),
-        })
+        }))
     }
     pub fn pubkey(&self) -> String {
         hex(self.cfg.key.verifying_key().as_bytes())
@@ -212,6 +240,9 @@ pub fn router(h: S) -> Router {
         .route("/node", get(node_ws))
         .route("/pubkey", get(pubkey))
         .route("/v1/chat/completions", post(chat))
+        .route("/receipts/{job}/proof", get(receipt_proof))
+        .route("/admin/epoch", post(freeze_epoch))
+        .route("/admin/epoch/{epoch}/posted", post(epoch_posted))
         .with_state(h)
 }
 
@@ -226,6 +257,61 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
 
 async fn pubkey(State(h): State<S>) -> String {
     h.pubkey()
+}
+
+/// Proof that a receipt is under the Merkle root posted on-chain for its epoch.
+async fn receipt_proof(State(h): State<S>, Path(job): Path<String>) -> Response {
+    match h.ledger.lock().unwrap().inclusion(&job) {
+        Inclusion::Posted { epoch, root, proof } => {
+            Json(json!({"epoch": epoch, "root": root, "proof": proof})).into_response()
+        }
+        Inclusion::NotPosted => err(StatusCode::NOT_FOUND, "not posted on-chain yet"),
+        Inclusion::UnknownJob => err(StatusCode::NOT_FOUND, "no paid receipt for this job"),
+    }
+}
+
+/// None if the caller is the admin. The routes do not exist unless a token is configured.
+fn refuse_admin(h: &Hub, headers: &HeaderMap) -> Option<Response> {
+    let Some(want) = &h.cfg.admin_token else {
+        return Some(StatusCode::NOT_FOUND.into_response());
+    };
+    let ok = bearer(headers).is_some_and(|t| t.as_bytes().ct_eq(want.as_bytes()).into());
+    (!ok).then(|| StatusCode::UNAUTHORIZED.into_response())
+}
+
+/// The batch to post on-chain. Returns the same one until it is marked posted; 204 if empty.
+async fn freeze_epoch(State(h): State<S>, headers: HeaderMap) -> Response {
+    if let Some(r) = refuse_admin(&h, &headers) {
+        return r;
+    }
+    match h.ledger.lock().unwrap().freeze() {
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        // amounts are strings: the Stellar CLI expects i128 that way
+        Ok(Some(b)) => Json(json!({
+            "root": b.root(),
+            "receipts": b.receipt_count(),
+            "payouts": b.payouts.iter().map(|(a, n)| json!([a, n.to_string()])).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+async fn epoch_posted(
+    State(h): State<S>,
+    Path(epoch): Path<u64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(r) = refuse_admin(&h, &headers) {
+        return r;
+    }
+    let root = body["root"].as_str().unwrap_or("");
+    match h.ledger.lock().unwrap().mark_posted(epoch, root) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => err(StatusCode::CONFLICT, "root is not the batch being posted"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 async fn node_ws(ws: WebSocketUpgrade, State(h): State<S>, headers: HeaderMap) -> Response {
@@ -259,12 +345,21 @@ async fn handle_node(sock: WebSocket, h: S) {
             return;
         }
     };
+    let free_without_payout = h.cfg.dev_free && hello.payout.is_empty();
+    if !free_without_payout && !valid_payout(&hello.payout) {
+        eprintln!(
+            "rejected node: JETT_PAYOUT_ADDRESS {:?} is not a Stellar G... or C... address",
+            hello.payout
+        );
+        return;
+    }
     let nid = uuid::Uuid::new_v4().to_string();
     let (jtx, mut jrx) = mpsc::unbounded_channel::<ToNode>();
     h.nodes.lock().unwrap().insert(
         nid.clone(),
         Node {
             model: hello.model,
+            payout: hello.payout,
             capacity: hello.capacity,
             inflight: 0,
             tx: jtx,
@@ -344,8 +439,14 @@ impl Drop for PayGuard {
     }
 }
 
-/// (node id, the model it registered, its job channel)
-type Pick = Result<(String, String, mpsc::UnboundedSender<ToNode>), (StatusCode, &'static str)>;
+/// The node a job went to, as it registered.
+struct Served {
+    node: String,
+    model: String,
+    payout: String,
+}
+
+type Pick = Result<(Served, mpsc::UnboundedSender<ToNode>), (StatusCode, &'static str)>;
 
 /// Least-loaded node serving `model`, round-robin among ties; marks a slot busy.
 fn pick(h: &Hub, model: Option<&str>, tried: &[String]) -> Pick {
@@ -371,7 +472,12 @@ fn pick(h: &Hub, model: Option<&str>, tried: &[String]) -> Pick {
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "all nodes busy"))?;
     let n = nodes.get_mut(&id).unwrap();
     n.inflight += 1;
-    Ok((id, n.model.clone(), n.tx.clone()))
+    let served = Served {
+        node: id,
+        model: n.model.clone(),
+        payout: n.payout.clone(),
+    };
+    Ok((served, n.tx.clone()))
 }
 
 /// Byte heuristic for token counts. ponytail: swap for the model's tokenizer.
@@ -465,19 +571,19 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
 
     let mut tried = vec![];
     let mut timed_out = false;
+    let mut node_error = None;
     for _ in 0..MAX_ATTEMPTS {
-        let (nid, served, ntx) = match pick(&h, model.as_deref(), &tried) {
+        let (served, ntx) = match pick(&h, model.as_deref(), &tried) {
             Ok(x) => x,
             Err((c, m)) => {
-                return if timed_out {
-                    err(StatusCode::GATEWAY_TIMEOUT, "timeout")
-                } else if tried.is_empty() {
+                return if tried.is_empty() {
                     err(c, m)
                 } else {
-                    err(StatusCode::BAD_GATEWAY, "nodes unavailable")
+                    all_failed(timed_out, node_error)
                 };
             }
         };
+        let nid = served.node.clone();
         tried.push(nid.clone());
         let job_id = uuid::Uuid::new_v4().to_string();
         let (otx, mut orx) = oneshot::channel();
@@ -515,30 +621,36 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
             Ok(Ok(r)) => {
                 d.done = true;
                 if !r.ok {
-                    return (StatusCode::BAD_GATEWAY, Json(json!({"error": r.body})))
-                        .into_response();
+                    node_error = Some(r.body);
+                    continue; // nothing was settled: try another node
                 }
                 drop(d); // the node is done: free its slot before the slow settlement
-                return finish(&h, ctx, r.body, &nid, &served, &job_id).await;
+                         // Its own task: a caller hanging up mid-settlement must not cost the node its credit.
+                return tokio::spawn(finish(h.clone(), ctx, r.body, served, job_id))
+                    .await
+                    .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "internal error"));
             }
         }
     }
+    all_failed(timed_out, node_error)
+}
+
+/// Every node we tried failed. Nothing was settled.
+fn all_failed(timed_out: bool, node_error: Option<Value>) -> Response {
     if timed_out {
-        err(StatusCode::GATEWAY_TIMEOUT, "timeout")
-    } else {
-        err(StatusCode::BAD_GATEWAY, "nodes unavailable")
+        return err(StatusCode::GATEWAY_TIMEOUT, "timeout");
     }
+    let e = node_error.unwrap_or_else(|| json!("nodes unavailable"));
+    (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response()
 }
 
 /// Count tokens ourselves, settle the payment, sign the receipt.
-async fn finish(
-    h: &S,
-    mut c: Ctx,
-    mut out: Value,
-    nid: &str,
-    model: &str,
-    job_id: &str,
-) -> Response {
+async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String) -> Response {
+    let Served {
+        node: nid,
+        model,
+        payout,
+    } = served;
     let Some(choices) = out.get("choices").and_then(Value::as_array) else {
         return err(StatusCode::BAD_GATEWAY, "node returned an invalid response");
     };
@@ -578,7 +690,7 @@ async fn finish(
         if let Some(g) = c.guard.as_mut() {
             g.settled = true;
         } // keep the payment marked used once we try
-        match x402::settle(h, p, payload, reqs).await {
+        match x402::settle(&h, p, payload, reqs).await {
             Settlement::Paid(s) => {
                 tx = s["transaction"].as_str().unwrap_or("").to_string();
                 if let Some(pp) = s["payer"].as_str().filter(|p| !p.is_empty()) {
@@ -620,15 +732,29 @@ async fn finish(
     let clean = |s: &str| s.replace('|', "_");
     // Fixed layout so anyone can verify it with GET /pubkey.
     let msg = format!(
-        "jett-receipt-v2|{job_id}|{}|{nid}|{}|{tokens}|{}|{resp_hash}|{tx}|{ts}",
+        "jett-receipt-v3|{job_id}|{}|{payout}|{}|{tokens}|{}|{resp_hash}|{tx}|{ts}",
         clean(&c.payer),
-        clean(model),
+        clean(&model),
         c.body_hash
     );
+    if let Some((_, reqs)) = &c.pay {
+        let paid: u64 = reqs["amount"].as_str().unwrap().parse().unwrap();
+        let share = (paid as u128 * h.cfg.node_share as u128 / 100) as u64;
+        let saved = h
+            .ledger
+            .lock()
+            .unwrap()
+            .credit(&payout, share, &job_id, &msg);
+        if let Err(e) = saved {
+            eprintln!(
+                "EARNINGS NOT SAVED, lost on restart: job {job_id}, {share} to {payout}: {e}"
+            );
+        }
+    }
     let sig = hex(&h.cfg.key.sign(msg.as_bytes()).to_bytes());
     out["jett_receipt"] = json!({
         "msg": msg, "sig": sig, "pubkey": h.pubkey(),
-        "fields": {"job": job_id, "payer": c.payer, "node": nid, "model": model, "tokens": tokens,
+        "fields": {"job": job_id, "payer": c.payer, "node": nid, "node_payout": payout, "model": model, "tokens": tokens,
                    "request_sha256": c.body_hash, "response_sha256": resp_hash, "x402_tx": tx, "ts": ts},
     });
     let mut resp = (StatusCode::OK, Json(out)).into_response();
@@ -650,7 +776,11 @@ mod tests {
             dev_free: true,
             pay: None,
             job_timeout: Duration::from_secs(1),
+            node_share: 80,
+            admin_token: None,
+            state_file: None,
         })
+        .unwrap()
     }
     fn add(h: &S, id: &str, model: &str, capacity: usize, inflight: usize) {
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -658,6 +788,7 @@ mod tests {
             id.into(),
             Node {
                 model: model.into(),
+                payout: String::new(),
                 capacity,
                 inflight,
                 tx,
@@ -671,8 +802,8 @@ mod tests {
         add(&h, "a", "m", 4, 2);
         add(&h, "b", "m", 4, 0);
         for _ in 0..3 {
-            let (id, ..) = pick(&h, None, &[]).unwrap();
-            assert_eq!(id, "b");
+            let (s, _) = pick(&h, None, &[]).unwrap();
+            assert_eq!(s.node, "b");
             h.nodes.lock().unwrap().get_mut("b").unwrap().inflight = 0;
         }
     }
@@ -684,7 +815,7 @@ mod tests {
         add(&h, "b", "m", 100, 0);
         let mut seen = HashSet::new();
         for _ in 0..4 {
-            let (id, ..) = pick(&h, None, &[]).unwrap();
+            let id = pick(&h, None, &[]).unwrap().0.node;
             h.nodes.lock().unwrap().get_mut(&id).unwrap().inflight = 0;
             seen.insert(id);
         }
@@ -697,17 +828,18 @@ mod tests {
         add(&h, "full", "m", 1, 1);
         add(&h, "other", "x", 1, 0);
         add(&h, "ok", "m", 1, 0);
-        assert_eq!(pick(&h, Some("m"), &[]).unwrap().0, "ok");
+        assert_eq!(pick(&h, Some("m"), &[]).unwrap().0.node, "ok");
         // "ok" is now busy and the rest don't qualify
-        assert_eq!(pick(&h, Some("m"), &[]).unwrap_err().1, "all nodes busy");
+        assert_eq!(pick(&h, Some("m"), &[]).err().unwrap().1, "all nodes busy");
         assert_eq!(
             pick(&h, Some("m"), &["ok".into(), "full".into()])
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .1,
             "no node available for this model"
         );
         assert_eq!(
-            pick(&h, Some("nope"), &[]).unwrap_err().0,
+            pick(&h, Some("nope"), &[]).err().unwrap().0,
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
@@ -733,13 +865,14 @@ mod tests {
     }
 
     #[test]
-    fn g_address_shape() {
-        assert!(valid_g_address(
+    fn payout_address_needs_a_valid_checksum() {
+        assert!(valid_payout(TESTNET_USDC));
+        assert!(valid_payout(
             "GACID6GQXHUST7R2YPDXSRTSVUZERFOB7LRJX4TXW3NECZZKIT3GHSQE"
         ));
-        assert!(!valid_g_address("GACID6"));
-        assert!(!valid_g_address(
-            "XACID6GQXHUST7R2YPDXSRTSVUZERFOB7LRJX4TXW3NECZZKIT3GHSQE"
+        assert!(!valid_payout(""));
+        assert!(!valid_payout(
+            "GACID6GQXHUST7R2YPDXSRTSVUZERFOB7LRJX4TXW3NECZZKIT3GHSQA"
         ));
     }
 }

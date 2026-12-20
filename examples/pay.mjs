@@ -1,6 +1,7 @@
 // Pays for one Jett chat completion with x402 on Stellar testnet and prints the answer and tx hash.
 //   STELLAR_SECRET="$(stellar keys secret agent-1)" node examples/pay.mjs "your prompt"
 // The secret is read from the environment only; never put it in a file.
+import { writeFileSync } from "node:fs";
 import { wrapFetchWithPaymentFromConfig, decodePaymentResponseHeader } from "@x402/fetch";
 import { createEd25519Signer } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
@@ -32,6 +33,7 @@ if (!res.ok) {
   console.error(`HTTP ${res.status}`, JSON.stringify(body));
   process.exit(1);
 }
+if (process.env.JETT_RESPONSE_FILE) writeFileSync(process.env.JETT_RESPONSE_FILE, JSON.stringify(body));
 const header = res.headers.get("payment-response");
 const settlement = header ? decodePaymentResponseHeader(header) : null;
 

@@ -12,7 +12,10 @@ async fn main() {
             "WARNING: JETT_DEV_FREE=1, payment is disabled. Never use this on a public host."
         );
     }
-    let hub = Hub::new(cfg);
+    let hub = Hub::new(cfg).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
     println!("receipt pubkey {}", hub.pubkey());
     // Plain HTTP/WS: put a TLS proxy in front for any non-local bind.
     let addr = std::env::var("JETT_ADDR").unwrap_or("127.0.0.1:8787".into());

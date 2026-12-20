@@ -37,14 +37,14 @@ The amount depends on the request: `price = ceil(reserve * JETT_PRICE_PER_1K_TOK
 
 ```json
 "jett_receipt": {
-  "msg": "jett-receipt-v2|<job>|<payer>|<node>|<model>|<tokens>|<sha256 request>|<sha256 response content>|<x402 tx>|<unix ts>",
+  "msg": "jett-receipt-v3|<job>|<payer>|<node payout address>|<model>|<tokens>|<sha256 request>|<sha256 response content>|<x402 tx>|<unix ts>",
   "sig": "<128 hex, ed25519 over msg>", "pubkey": "<64 hex>",
-  "fields": {"job": "...", "payer": "...", "node": "...", "model": "...", "tokens": 46,
+  "fields": {"job": "...", "payer": "...", "node": "...", "node_payout": "G...", "model": "...", "tokens": 46,
              "request_sha256": "...", "response_sha256": "...", "x402_tx": "...", "ts": 1797716103}
 }
 ```
 
-`request_sha256` is over the normalised JSON forwarded to the node (keys sorted). `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is prompt estimate plus the larger of the node's reported and the measured completion tokens, capped at the reservation. `model` is the name the serving node registered. `payer` and `model` have `|` replaced with `_`. In `JETT_DEV_FREE` mode `payer` is `dev-free` and the tx is empty.
+`request_sha256` is over the normalised JSON forwarded to the node (keys sorted). `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is prompt estimate plus the larger of the node's reported and the measured completion tokens, capped at the reservation. `model` is the name the serving node registered. `payer` and `model` have `|` replaced with `_`. In `JETT_DEV_FREE` mode `payer` is `dev-free`, the tx is empty, and the payout address may be empty.
 
 ### Errors
 
@@ -56,7 +56,7 @@ JSON `{"error": "..."}` unless noted.
 | 402 | Payment required or rejected (with a fresh `PAYMENT-REQUIRED` header): missing, does not match the requirements, already used, rejected by the facilitator, or settlement failed. The node did no work unless the message says settlement failed. |
 | 413 / 415 | Body too large (over 2 MB): plain text from the HTTP layer. |
 | 424 | Settlement outcome unknown: you **may have been charged**. Body has `"settlement": "unknown"` and `x402_tx` (the hash, or `null` if not known). The answer is withheld. Check the transaction or your balance before paying again. |
-| 502 | Node failed, invalid or empty node response, retries exhausted, or the facilitator is unreachable or refusing requests. Nothing is settled. |
+| 502 | Every node tried failed (`error` holds the last node's error, if it sent one), invalid or empty node response, or the facilitator is unreachable or refusing requests. Nothing is settled. |
 | 503 | No node serves the model, or all matching nodes are busy. Nothing is settled. |
 | 504 | No node answered within `JETT_JOB_TIMEOUT_SECS`. Nothing is settled. |
 
@@ -66,12 +66,25 @@ A payment is only settled after a node returned a valid answer. If the job fails
 
 Receipt-signing public key, 64 hex characters (plain text). Verify with [examples/verify_receipt.mjs](../examples/verify_receipt.mjs).
 
+## `GET /receipts/{job}/proof`
+
+Proof that a paid receipt is part of a posted epoch: `{"epoch": 1, "root": "<hex>", "proof": ["<hex>", ...]}`. 404 if the job is unknown, was not paid, or is not posted yet.
+
+The leaf is `sha256(0x00 || msg)`. For each proof entry, hash `sha256(0x01 || smaller || larger)` of the current value and the entry. The result must equal `root(epoch)` on the `jett-settle` contract. `verify_receipt.mjs` does this when `JETT_SETTLE_CONTRACT` is set.
+
+## `/admin` routes
+
+Used by `scripts/settle.sh`. They need `Authorization: Bearer <JETT_ADMIN_TOKEN>` and answer 404 when no token is configured.
+
+- `POST /admin/epoch`: freezes and returns the batch to post, `{"root", "receipts", "payouts": [["G...", "400"]]}`. Returns the same batch until it is marked posted; 204 if there is nothing to pay.
+- `POST /admin/epoch/{epoch}/posted` with `{"root": "<hex>"}`: marks that batch posted. 409 if the root is not the frozen batch.
+
 ## `WS /node`: node protocol
 
 For people writing their own node; `jett-node` implements it.
 
 1. Connect with header `Authorization: Bearer <JETT_NODE_TOKEN>`. Wrong or missing token: HTTP 401.
-2. Within 10 seconds send one text frame: `{"model":"my-model","capacity":2}` (`capacity` 1 to 64, non-empty `model`). Otherwise the coordinator drops the socket.
+2. Within 10 seconds send one text frame: `{"model":"my-model","capacity":2,"payout":"G..."}` (`capacity` 1 to 64, non-empty `model`, `payout` a valid Stellar `G...` or `C...` address). Otherwise the coordinator drops the socket.
 3. Receive:
    - `{"t":"job","id":"<uuid>","body":{...},"timeout_secs":120}`: run the OpenAI chat body against your local model. The coordinator stops waiting after `timeout_secs`.
    - `{"t":"cancel","id":"<uuid>"}`: stop that job; no reply needed.
