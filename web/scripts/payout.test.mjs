@@ -11,18 +11,20 @@ import { Asset, Keypair, TransactionBuilder, Networks } from "@stellar/stellar-s
 
 const ISSUER = Keypair.random().publicKey();
 const treasury = Keypair.random();
-const [alice, bob, broke] = [0, 1, 2].map(() => Keypair.random().publicKey());
+const [alice, bob, broke, exchange] = [0, 1, 2, 3].map(() => Keypair.random().publicKey());
 
 /** Horizon stand-in. `submit` decides what POST /transactions does; landed hashes are found later. */
 function horizon() {
-  const h = { submit: "ok", landed: new Map(), sent: [] };
+  const h = { submit: "ok", noTrust: null, landed: new Map(), sent: [] };
   const account = (id, usdc) => ({
     id, account_id: id, sequence: "100", subentry_count: 0, last_modified_ledger: 1, paging_token: id,
-    thresholds: { low_threshold: 0, med_threshold: 0, high_threshold: 0 }, flags: {}, signers: [], data: {}, data_attr: {},
+    thresholds: { low_threshold: 0, med_threshold: 0, high_threshold: 0 }, flags: {}, signers: [], data: id === exchange ? { "config.memo_required": "MQ==" } : {},
+    // the SDK renames `data` to `data_attr` because of this link, as with the real Horizon
+    _links: { data: { href: `http://127.0.0.1/accounts/${id}/data/{key}`, templated: true } },
     balances: [{ asset_type: "native", balance: "100.0000000" },
       ...(usdc ? [{ asset_type: "credit_alphanum4", asset_code: "USDC", asset_issuer: ISSUER, balance: usdc }] : [])],
   });
-  const accounts = { [treasury.publicKey()]: "1000.0000000", [alice]: "0.0000000", [bob]: "0.0000000", [broke]: null };
+  const accounts = { [treasury.publicKey()]: "1000.0000000", [alice]: "0.0000000", [bob]: "0.0000000", [broke]: null, [exchange]: "0.0000000" };
   h.server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
@@ -38,6 +40,13 @@ function horizon() {
         const tx = TransactionBuilder.fromXDR(xdr, Networks.TESTNET);
         const hash = Buffer.from(tx.hash()).toString("hex");
         h.sent.push(tx);
+        const operations = tx.operations.map((o) => (o.destination === h.noTrust ? "op_no_trust" : "op_success"));
+        if (operations.includes("op_no_trust")) {
+          return send(400, { title: "Transaction Failed", extras: { result_codes: { transaction: "tx_failed", operations } } });
+        }
+        if (h.submit === "underfunded") {
+          return send(400, { extras: { result_codes: { transaction: "tx_failed", operations: ["op_underfunded", "op_underfunded"] } } });
+        }
         if (h.submit === "timeout") return send(504, { type: "timeout", title: "Timeout" });
         if (h.submit === "timeout-but-lands") {
           h.landed.set(hash, true);
@@ -76,9 +85,10 @@ async function setup() {
   await new Promise((r) => h.server.listen(0, "127.0.0.1", r));
   const run = (...args) => new Promise((resolve) => {
     execFile(process.execPath, [new URL("./payout.mjs", import.meta.url).pathname, ...args], {
-      env: { ...process.env, DATABASE_URL: url, STELLAR_SECRET: treasury.secret(), JETT_NETWORK: "stellar:testnet",
+      env: { ...process.env, DATABASE_URL: url, STELLAR_SECRET: treasury.secret(), JETT_PAY_TO: treasury.publicKey(), JETT_NETWORK: "stellar:testnet",
         JETT_PAYOUT_ASSET: `USDC:${ISSUER}`, JETT_ASSET: new Asset("USDC", ISSUER).contractId(Networks.TESTNET), STELLAR_HORIZON_URL: `http://127.0.0.1:${h.server.address().port}`,
         JETT_PAYOUT_MIN: "1000000",
+        ...(args.includes("--wrong-key") ? { STELLAR_SECRET: Keypair.random().secret() } : {}),
         ...(args.includes("--wrong-asset") ? { JETT_ASSET: new Asset("EURC", ISSUER).contractId(Networks.TESTNET) } : {}) },
     }, (err, stdout, stderr) => resolve({ code: err?.code ?? 0, out: stdout + stderr }));
   });
@@ -152,6 +162,53 @@ test("refuses to pay in a token other than the one callers pay in", async () => 
     const r = await t.run("--wrong-asset");
     assert.notEqual(r.code, 0);
     assert.match(r.out, /not the token in JETT_ASSET/);
+    assert.equal(t.h.sent.length, 0);
+  } finally { await t.done(); }
+});
+
+test("an address the network refuses is left out and the others are paid", async () => {
+  const t = await setup();
+  try {
+    t.h.noTrust = alice; // passes the check before sending, then loses its trustline
+    const r = await t.run();
+    assert.equal(r.code, 0, r.out);
+    assert.ok(r.out.includes(`skipped ${alice}: op_no_trust`), r.out);
+    assert.equal(t.h.sent.length, 2);
+    assert.deepEqual(paidTo(t.h.sent[1]), [[bob, "0.4000000"]]);
+    assert.deepEqual(await t.owed(), { alice: 8_000_000, bob: 0, broke: 5_000_000, carol: 1_000 });
+  } finally { await t.done(); }
+});
+
+test("a rejection that is not a destination's fault stops the run", async () => {
+  const t = await setup();
+  try {
+    t.h.submit = "underfunded";
+    const r = await t.run();
+    assert.notEqual(r.code, 0);
+    assert.match(r.out, /was rejected/);
+    assert.equal(t.h.sent.length, 1);
+    assert.equal((await t.owed()).alice, 8_000_000);
+  } finally { await t.done(); }
+});
+
+test("an address that needs a memo does not block the others", async () => {
+  const t = await setup();
+  try {
+    await t.db.query("UPDATE accounts SET payout_address = $1 WHERE user_id = 'alice'", [exchange]);
+    const r = await t.run();
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /payments with a memo/);
+    assert.deepEqual(paidTo(t.h.sent[0]), [[bob, "0.4000000"]]);
+    assert.equal((await t.owed()).alice, 8_000_000);
+  } finally { await t.done(); }
+});
+
+test("refuses a key that is not the treasury's", async () => {
+  const t = await setup();
+  try {
+    const r = await t.run("--wrong-key");
+    assert.notEqual(r.code, 0);
+    assert.match(r.out, /not the key of JETT_PAY_TO/);
     assert.equal(t.h.sent.length, 0);
   } finally { await t.done(); }
 });

@@ -11,19 +11,19 @@ Calls paid from credit have no transaction each; they are rows in Postgres, show
 We don't, yet. Receipts bind the request hash and the response hash, so a caller can show what it was sent. Planned: canary prompts at temperature 0 compared against known outputs. That is a spot check, not proof of inference.
 
 **What stops a node billing zero tokens, or the maximum?**
-The coordinator counts the answer's tokens itself with the model's own tokenizer and bills the larger of its measurement and the node's report, capped at what the caller reserved. Nodes whose report differs by more than 20% are logged. A test covers a node reporting 0 tokens with a long answer.
+The coordinator bills its own count of the answer, made with the model's own tokenizer and capped at what the caller reserved. The node's report is only compared and logged. Tests cover a node reporting 0 tokens for a long answer and 9,999,999 for a short one. What this does not stop: a node can pad the answer itself, up to `max_tokens`.
 
 **Why x402 for top-ups instead of per call only?**
 A Stellar transaction per call is fine for agents, but people want an API key and to pay for tokens used, not reserved. Top-ups keep one on-chain transaction per deposit and let the coordinator meter exactly. Agents can still pay per call.
 
 **Why no smart contract?**
-Paying nodes is a list of transfers. Plain payment operations do that, up to 100 per transaction, and the payout script makes it idempotent with a time-limited transaction whose hash is saved first. A contract would add a deploy, an audit and CLI version pinning for no new guarantee while the coordinator already decides who earned what.
+Paying nodes is a list of transfers. Plain payment operations do that, up to 100 per transaction, and the payout script makes it idempotent with a time-limited transaction whose hash is saved first. A contract would add a deploy, an audit and CLI version pinning for no new guarantee while the coordinator already decides who earned what. The test for not paying twice is "an unknown outcome that later lands is not paid again" in [payout.test.mjs](../web/scripts/payout.test.mjs).
 
 **Why would an agent use this instead of OpenRouter, and who is the first user?**
 No account needed: any agent with a Stellar wallet pays per call. The first user is our own agent work and the demo client in `examples/`. We have not measured demand beyond that.
 
 **What does a contributor with one GPU earn per hour?**
-At the placeholder price, about 0.015 to 0.02 USDC, and only if it is busy the whole hour and callers reserve exactly what they use. That is measured speed x price per 1000 tokens (0.0001 USDC) x the node share (80%). So today's price is for testing; the operator sets real ones in `models.json`. Payout is a plain USDC payment once the node's account is owed more than `JETT_PAYOUT_MIN`.
+About 0.015 to 0.02 USDC, and only if it is busy the whole hour: measured speed x 0.10 USDC per 1M tokens x the node share (80%), one request at a time, answer tokens only. That is very little, and may not cover the electricity of a larger machine. We cannot charge much more: 0.10 is already what hosted APIs ask for models this small ([README](../README.md#models)). Running a node makes sense on hardware that is on anyway. The point of Jett is not a high income or the lowest price; it is that an agent can pay per call with no signup, and that anyone can serve. Better pay needs larger models, which the catalog allows but we have not tried. Payout is a plain USDC payment once the node's account is owed more than `JETT_PAYOUT_MIN`.
 
 Measured 2026-12-21 on an Apple M5 laptop (16 GB, on battery), one request at a time, median of 5 answers of up to 400 tokens, models already loaded:
 

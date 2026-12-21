@@ -9,6 +9,8 @@ import { createTestnetWallet, payoutProblem } from "@/lib/stellar";
 
 export type Result = { ok: true; value?: string } | { ok: false; error: string };
 
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 function name(v: unknown): string {
   return String(v ?? "").trim().slice(0, 60);
 }
@@ -25,6 +27,7 @@ export async function createApiKey(label: string): Promise<Result> {
 
 export async function revokeApiKey(id: string): Promise<Result> {
   const user = await requireUser();
+  if (!UUID.test(id)) return { ok: false, error: "unknown key" };
   await db.query("UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL", [
     id, user.id,
   ]);
@@ -44,6 +47,7 @@ export async function createNodeToken(label: string): Promise<Result> {
 
 export async function revokeNodeToken(id: string): Promise<Result> {
   const user = await requireUser();
+  if (!UUID.test(id)) return { ok: false, error: "unknown key" };
   await db.query("UPDATE node_tokens SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL", [
     id, user.id,
   ]);

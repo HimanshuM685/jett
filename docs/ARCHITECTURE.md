@@ -19,13 +19,13 @@ A call carries either an account (`Authorization: Bearer jett_sk_...`, or the we
 
 1. Caller posts a chat request for a model in the catalog (404 otherwise). The coordinator normalises it (`stream=false`, `max_tokens` default 1024 and capped at the model's limit, forwards only an allowlist of fields so a caller cannot widen the work).
 2. **Price.** `reserve = prompt tokens + max_tokens`, counted with the model's tokenizer; more than the model's context is a 400. `amount = ceil(reserve * price_per_1k / 1000)` in asset base units, at that model's price. x402 without `PAYMENT-SIGNATURE`: respond 402 with the requirements.
-3. **Account: hold the credit.** `UPDATE accounts SET balance = balance - amount WHERE balance >= amount`. No row: 402 "insufficient credit". A drop guard gives it back on every failure path.
+3. **Account: hold the credit.** One statement debits `accounts.balance` (only if it covers the amount) and inserts a `holds` row. Not enough: 402 "insufficient credit". A drop guard gives it back on every failure path.
    **x402: check the payment, before any work.** Decode the header, require `accepted` to equal our requirements (scheme, network, amount, asset, payTo), reject a payment already seen, then ask the facilitator's `/verify` using our requirements (so an underpaying transaction fails there). Any failure is a 402 and no node is touched.
 4. **Route.** Pick a node serving the requested `model` with a free slot (`inflight < capacity`), fewest jobs in flight, round-robin on ties.
 5. **Dispatch.** Send the job over the node's WebSocket. Up to 3 attempts across different nodes: a node that returns an error, disconnects mid-job, or does not answer within the timeout, is skipped and the next one tried. Nothing is settled yet, so retrying is safe.
-6. **Measure.** An answer with no content and no tool calls is a 502. Otherwise the node's slot is freed and the coordinator concatenates `choices[*].message.content` and counts its tokens with the model's tokenizer. `billed = prompt tokens + max(node-reported completion tokens, measured)`, capped at the reservation. A node whose report differs from the measurement by more than 20% is logged.
+6. **Measure.** An answer with no content and no tool calls is a 502. Otherwise the node's slot is freed and the coordinator counts the answer's tokens (`choices[*].message.content`, plus any `tool_calls` as JSON) with the model's tokenizer. `billed = prompt tokens + measured`, capped at the reservation. The node's report is never billed; one that differs from the measurement by more than 20% is logged. If counting fails, the caller gets a 500 and pays nothing.
 7. **Charge.** Account: `charged = ceil(billed * price_per_1k / 1000)`, at most the hold; the rest goes back. x402: call the facilitator's `/settle`; success returns the Stellar transaction hash and `charged = amount`. Only then is the answer released.
-8. **Receipt and record.** Sign `jett-receipt-v3|job|payer|node_payout|model|tokens|sha256(request)|sha256(response)|x402_tx|ts` with ed25519. One transaction refunds the unused hold and inserts the `jobs` row: charged, the node owner's share (`JETT_NODE_SHARE` percent), the fee, the receipt. If that insert fails on the credit path the whole hold is returned and the caller gets 503. A node's token count can only move its share within the reservation, and the measurement overrides a low report.
+8. **Receipt and record.** Sign `jett-receipt-v3|job|payer|node_payout|model|tokens|sha256(request)|sha256(response)|x402_tx|ts` with ed25519. One transaction ends the hold, refunds what was not used and inserts the `jobs` row: charged, the node owner's share (`JETT_NODE_SHARE` percent), the fee, the receipt. If that insert fails on the credit path the whole hold is returned and the caller gets 503. What a node says about its token count changes nothing. It can still pad the answer itself, up to `max_tokens`.
 
 ## Failure handling
 
@@ -35,6 +35,7 @@ A call carries either an account (`Authorization: Bearer jett_sk_...`, or the we
 - **Settlement outcome unknown** (timeout, 5xx, or submitted but not confirmed): 424 with the transaction hash if known, and no new payment terms, because the transfer may still land. There is no on-chain lookup yet, so the answer is withheld.
 - **Facilitator never processed the settlement** (connection refused, rate limit, bad key): 502, and the payment can be used again.
 - **Top-up outcome unknown** (424): not credited. The log line `TOP-UP OUTCOME UNKNOWN` names the payer; the operator checks the hash and credits by hand.
+- **Coordinator crash mid-call:** the caller's `holds` row stays. A sweep, at start and every minute, refunds holds older than any call can run (3 x `JETT_JOB_TIMEOUT_SECS` + 120 s). A call that finishes after its hold was refunded charges nothing.
 - **Coordinator restart:** on SIGTERM it stops accepting requests and finishes those in flight. Compose allows 8 minutes; raise `stop_grace_period` along with `JETT_JOB_TIMEOUT_SECS`.
 - **Replay:** the (address, nonce) of each payment's signed auth entries is kept while in flight and after settlement attempts. The same signed payment cannot buy a second answer.
 - **Result from the wrong node** is ignored: a result counts only from the node the job was sent to.
@@ -58,8 +59,8 @@ x402 v2, `exact` scheme on Stellar (SEP-41 token transfer authorised by a signed
 
 1. Takes a Postgres advisory lock, so two runs cannot overlap.
 2. Resolves earlier `pending` payouts: a hash found on Horizon is `sent` (or `failed` if the transaction failed); one still missing after its 5-minute time limit can never land and is `failed`. One that could still land stops the run.
-3. Builds one transaction with a payment per contributor owed at least `JETT_PAYOUT_MIN` (up to 100), skipping addresses without the trustline, and checks the treasury can cover it.
-4. Saves the rows as `pending` with the transaction hash, then submits. A rejected transaction marks them `failed`; an unknown outcome leaves them `pending` for the next run.
+3. Builds one transaction with a payment per contributor owed at least `JETT_PAYOUT_MIN` (up to 100), skipping addresses without the trustline or that need a memo, and checks the treasury can cover it.
+4. Saves the rows as `pending` with the transaction hash, then submits. A rejected transaction marks them `failed`; if only some destinations caused it, the others are paid in a new transaction right away. An unknown outcome leaves them `pending` for the next run.
 
 So a crash at any point pays nobody twice: `pending` already counts as paid, and the time limit decides it for good.
 

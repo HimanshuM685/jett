@@ -2,8 +2,8 @@
 //
 //   cd web && node --env-file=../.env scripts/payout.mjs [--dry-run]
 //
-// Needs DATABASE_URL, STELLAR_SECRET (the treasury, JETT_PAY_TO), JETT_NETWORK, JETT_PAYOUT_ASSET,
-// STELLAR_HORIZON_URL and JETT_PAYOUT_MIN. The secret is read from the environment only.
+// Needs DATABASE_URL, STELLAR_SECRET (the key of JETT_PAY_TO, the treasury), JETT_PAY_TO, JETT_NETWORK,
+// JETT_ASSET, JETT_PAYOUT_ASSET, STELLAR_HORIZON_URL and JETT_PAYOUT_MIN. The secret is read from the environment only.
 //
 // Never pays twice: each transaction has a time limit and its hash is saved as `pending` before it
 // is sent. A later run marks a pending hash `sent` if it is on the network, or `failed` once its
@@ -15,6 +15,8 @@ import {
 
 const TX_SECONDS = 300;
 const MAX_PAYMENTS = 100; // Stellar's limit of operations per transaction
+// Rejections that are the destination's fault: leave that one out and pay the others.
+const BAD_DESTINATION = new Set(["op_no_destination", "op_no_trust", "op_not_authorized", "op_line_full"]);
 const LOCK = 7_340_221; // pg advisory lock id for payout runs
 
 const env = (k) => process.env[k] || fail(`set ${k}`);
@@ -31,6 +33,7 @@ const asset = new Asset(code, issuer);
 if (asset.contractId(passphrase) !== env("JETT_ASSET")) fail("JETT_PAYOUT_ASSET is not the token in JETT_ASSET");
 const min = BigInt(env("JETT_PAYOUT_MIN"));
 const treasury = Keypair.fromSecret(env("STELLAR_SECRET"));
+if (treasury.publicKey() !== env("JETT_PAY_TO")) fail("STELLAR_SECRET is not the key of JETT_PAY_TO");
 const horizonUrl = env("STELLAR_HORIZON_URL");
 const horizon = new Horizon.Server(horizonUrl, { allowHttp: horizonUrl.startsWith("http://") });
 const explorer = passphrase === Networks.PUBLIC ? "public" : "testnet";
@@ -81,13 +84,33 @@ async function payOwed() {
   );
   const pay = [];
   for (const r of rows) {
-    // one payment to an account without the trustline would fail the whole transaction
-    const ok = StrKey.isValidEd25519PublicKey(r.payout_address)
-      && await horizon.loadAccount(r.payout_address).then(holds, () => false);
-    if (ok) pay.push({ ...r, owed: BigInt(r.owed) });
-    else console.log(`skipped ${r.payout_address}: no ${code} trustline or no such account`);
+    // one payment that cannot arrive would fail the whole transaction
+    const why = await problem(r.payout_address);
+    if (why) console.log(`skipped ${r.payout_address}: ${why}`);
+    else pay.push({ ...r, owed: BigInt(r.owed) });
   }
   if (!pay.length) return console.log("nothing to pay");
+  // send() names the destinations that made the network reject the payment; try again without them
+  for (let rest = pay; rest.length;) {
+    const bad = await send(rest);
+    if (!bad.size) return;
+    rest = rest.filter((_, i) => !bad.has(i));
+  }
+  console.log("nobody could be paid");
+}
+
+/** Why `address` cannot be paid, or null. */
+async function problem(address) {
+  if (!StrKey.isValidEd25519PublicKey(address)) return "not a G... address";
+  const acct = await horizon.loadAccount(address).catch(() => null);
+  if (!acct) return "no such account";
+  if (!holds(acct)) return `no ${code} trustline`;
+  if (acct.data_attr["config.memo_required"] === "MQ==") return "it only accepts payments with a memo";
+  return null;
+}
+
+/** Pays everyone in one transaction. Returns the positions in `pay` that made it fail; empty if paid. */
+async function send(pay) {
   const total = pay.reduce((s, p) => s + p.owed, 0n);
   const source = await horizon.loadAccount(treasury.publicKey());
   const [whole, frac = ""] = (holds(source)?.balance ?? "0").split(".");
@@ -100,7 +123,10 @@ async function payOwed() {
   tx.sign(treasury);
   const hash = Buffer.from(tx.hash()).toString("hex");
   for (const p of pay) console.log(`${p.payout_address}  ${amount(p.owed)} ${code}`);
-  if (dry) return console.log(`dry run: would send ${amount(total)} ${code} in ${pay.length} payments`);
+  if (dry) {
+    console.log(`dry run: would send ${amount(total)} ${code} in ${pay.length} payments`);
+    return new Set();
+  }
 
   await db.query("BEGIN");
   for (const p of pay) {
@@ -111,14 +137,22 @@ async function payOwed() {
   await db.query("COMMIT");
 
   try {
-    await horizon.submitTransaction(tx);
+    // problem() already checked for memos; the SDK's own check would throw before sending
+    await horizon.submitTransaction(tx, { skipMemoRequiredCheck: true });
   } catch (e) {
     const codes = e?.response?.data?.extras?.result_codes;
     if (!codes) fail(`sent ${hash}, outcome unknown (${e.message}); run again to check it`);
     await db.query("UPDATE payouts SET status = 'failed' WHERE tx_hash = $1 AND status = 'pending'", [hash]);
+    const ops = codes.operations ?? [];
+    const bad = new Set(ops.flatMap((c, i) => (BAD_DESTINATION.has(c) ? [i] : [])));
+    if (bad.size && ops.every((c) => c === "op_success" || BAD_DESTINATION.has(c))) {
+      for (const i of bad) console.log(`skipped ${pay[i].payout_address}: ${ops[i]}`);
+      return bad;
+    }
     fail(`payout ${hash} was rejected: ${JSON.stringify(codes)}`);
   }
   await db.query("UPDATE payouts SET status = 'sent' WHERE tx_hash = $1 AND status = 'pending'", [hash]);
   console.log(`paid ${amount(total)} ${code} to ${pay.length} accounts`);
   console.log(`tx:   ${hash}\nlink: https://stellar.expert/explorer/${explorer}/tx/${hash}`);
+  return new Set();
 }

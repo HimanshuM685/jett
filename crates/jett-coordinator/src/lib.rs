@@ -213,6 +213,17 @@ impl Hub {
     pub async fn migrate(&self) -> Result<(), String> {
         db::migrate(&self.db).await
     }
+    /// Give back credit whose call can no longer finish: this process died, or a refund failed.
+    /// Returns how many accounts got credit back.
+    pub async fn refund_lost_holds(&self) -> Result<u64, String> {
+        let job = self.cfg.job_timeout.as_secs().max(1);
+        let age = job
+            .saturating_mul(MAX_ATTEMPTS as u64)
+            .saturating_add(x402::SETTLE_MARGIN_SECS);
+        db::refund_older_than(&self.db, age)
+            .await
+            .map_err(|e| e.to_string())
+    }
     pub fn pubkey(&self) -> String {
         hex(self.cfg.key.verifying_key().as_bytes())
     }
@@ -513,19 +524,20 @@ impl Drop for PayGuard {
 }
 
 /// Credit taken from an account for a call. Given back unless the charge is recorded.
+/// If this process dies first, `Hub::refund_lost_holds` gives it back.
 struct Hold {
     h: S,
+    id: String,
     user: String,
-    amount: u64,
     open: bool,
 }
 impl Drop for Hold {
     fn drop(&mut self) {
         if self.open {
-            let (h, user, amount) = (self.h.clone(), self.user.clone(), self.amount);
+            let (h, id) = (self.h.clone(), self.id.clone());
             tokio::spawn(async move {
-                if let Err(e) = db::refund(&h.db, &user, amount).await {
-                    eprintln!("REFUND NOT SAVED: {amount} to account {user}: {e}");
+                if let Err(e) = db::refund(&h.db, &id).await {
+                    eprintln!("hold {id} not refunded yet, the sweep will retry: {e}");
                 }
             });
         }
@@ -696,21 +708,24 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
     let amount = x402::price(reserve, model.price_per_1k);
     let pay = match account(&h, &headers).await {
         Some(Err(r)) => return r,
-        Some(Ok(user)) => match db::hold(&h.db, &user, amount).await {
-            Ok(true) => Pay::Credit {
-                hold: Hold {
-                    h: h.clone(),
-                    user,
-                    amount,
-                    open: true,
+        Some(Ok(user)) => {
+            let id = uuid::Uuid::new_v4().to_string();
+            match db::hold(&h.db, &id, &user, amount).await {
+                Ok(true) => Pay::Credit {
+                    hold: Hold {
+                        h: h.clone(),
+                        id,
+                        user,
+                        open: true,
+                    },
                 },
-            },
-            Ok(false) => {
-                let m = format!("insufficient credit: this call can cost up to {amount} base units; top up at /v1/credits/topup");
-                return err(StatusCode::PAYMENT_REQUIRED, &m);
+                Ok(false) => {
+                    let m = format!("insufficient credit: this call can cost up to {amount} base units; top up at /v1/credits/topup");
+                    return err(StatusCode::PAYMENT_REQUIRED, &m);
+                }
+                Err(e) => return db_down(e),
             }
-            Err(e) => return db_down(e),
-        },
+        }
         None => {
             let budget = job_secs.saturating_mul(MAX_ATTEMPTS as u64);
             let reqs = x402::requirements(&h.cfg.pay, amount, budget);
@@ -839,12 +854,25 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
         .filter_map(|ch| ch.pointer("/message/content").and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join("\n");
-    // Never trust the node's count: bill the larger of what it reported and what we measured.
+    // The bill is our own count of what the node returned: its text and any tool calls.
     let model = h.cfg.catalog.get(&c.model).unwrap();
-    let counted = model.count_tokens(&content).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        0
-    });
+    let counted = choices
+        .iter()
+        .filter_map(|ch| ch.pointer("/message/tool_calls"))
+        .filter(|t| t.as_array().is_some_and(|t| !t.is_empty()))
+        .map(Value::to_string)
+        .chain([content.clone()])
+        .map(|text| model.count_tokens(&text))
+        .sum::<Result<u64, String>>();
+    let counted = match counted {
+        Ok(n) => n,
+        Err(e) => {
+            // nothing is settled yet: the hold or the payment is released
+            eprintln!("job {job_id}: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "cannot count tokens");
+        }
+    };
+    // The node's own number is only compared and logged.
     let usage = |k: &str| out["usage"][k].as_u64();
     let reported = usage("completion_tokens")
         .or_else(|| {
@@ -856,7 +884,7 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
     if reported * 5 < counted * 4 || reported * 4 > counted * 5 {
         eprintln!("flag node {nid}: reported {reported} completion tokens, measured {counted}");
     }
-    let tokens = (c.prompt_tokens + reported.max(counted)).min(c.reserve);
+    let tokens = (c.prompt_tokens + counted).min(c.reserve);
 
     // x402 pays the price signed up front; credit pays for the tokens used.
     let p = &h.cfg.pay;
@@ -924,13 +952,13 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
         c.body_hash
     );
     let node_share = (charged as u128 * h.cfg.node_share as u128 / 100) as u64;
-    let user = match &c.pay {
-        Pay::Credit { hold } => Some(hold.user.as_str()),
+    let held = match &c.pay {
+        Pay::Credit { hold } => Some((hold.id.as_str(), hold.user.as_str())),
         Pay::X402 { .. } => None,
     };
     let row = db::JobRow {
         id: &job_id,
-        user,
+        held,
         refund: c.amount - charged,
         payer: &payer,
         x402_tx: paid.is_some().then_some(tx.as_str()),

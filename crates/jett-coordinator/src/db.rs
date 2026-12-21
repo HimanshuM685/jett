@@ -59,11 +59,15 @@ pub async fn balance(db: &PgPool, user: &str) -> sqlx::Result<i64> {
     Ok(b.unwrap_or(0))
 }
 
-/// Take `amount` from the balance if it is all there. false: not enough credit.
-pub async fn hold(db: &PgPool, user: &str, amount: u64) -> sqlx::Result<bool> {
+/// Take `amount` from the balance if it is all there, and remember it under `id` until the call is
+/// recorded or refunded. false: not enough credit.
+pub async fn hold(db: &PgPool, id: &str, user: &str, amount: u64) -> sqlx::Result<bool> {
     let r = sqlx::query(
-        "UPDATE accounts SET balance = balance - $2 WHERE user_id = $1 AND balance >= $2",
+        "WITH a AS (UPDATE accounts SET balance = balance - $3
+                    WHERE user_id = $2 AND balance >= $3 RETURNING user_id)
+         INSERT INTO holds (id, user_id, amount) SELECT $1::uuid, user_id, $3 FROM a",
     )
+    .bind(id)
     .bind(user)
     .bind(big(amount))
     .execute(db)
@@ -71,19 +75,38 @@ pub async fn hold(db: &PgPool, user: &str, amount: u64) -> sqlx::Result<bool> {
     Ok(r.rows_affected() == 1)
 }
 
-pub async fn refund(db: &PgPool, user: &str, amount: u64) -> sqlx::Result<()> {
-    sqlx::query("UPDATE accounts SET balance = balance + $2 WHERE user_id = $1")
-        .bind(user)
-        .bind(big(amount))
-        .execute(db)
-        .await?;
+/// Give a hold back. Does nothing if it is already gone.
+pub async fn refund(db: &PgPool, id: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH d AS (DELETE FROM holds WHERE id = $1::uuid RETURNING user_id, amount)
+         UPDATE accounts a SET balance = balance + d.amount FROM d WHERE a.user_id = d.user_id",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
     Ok(())
+}
+
+/// Give back every hold older than `secs`. Returns the number of accounts refunded.
+pub async fn refund_older_than(db: &PgPool, secs: u64) -> sqlx::Result<u64> {
+    // Summed per account: UPDATE ... FROM applies only one matching row to each account.
+    let r = sqlx::query(
+        "WITH d AS (DELETE FROM holds WHERE created_at < now() - $1 * interval '1 second'
+                    RETURNING user_id, amount),
+              s AS (SELECT user_id, sum(amount)::bigint AS amount FROM d GROUP BY user_id)
+         UPDATE accounts a SET balance = balance + s.amount FROM s WHERE a.user_id = s.user_id",
+    )
+    .bind(big(secs))
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
 }
 
 pub struct JobRow<'a> {
     pub id: &'a str,
-    /// Set when paid from credit; that user gets `refund` back in the same transaction.
-    pub user: Option<&'a str>,
+    /// (hold id, user) when paid from credit: the hold ends and the user gets `refund` back in the
+    /// same transaction.
+    pub held: Option<(&'a str, &'a str)>,
     pub refund: u64,
     pub payer: &'a str,
     pub x402_tx: Option<&'a str>,
@@ -97,7 +120,14 @@ pub struct JobRow<'a> {
 
 pub async fn record_job(db: &PgPool, j: &JobRow<'_>) -> sqlx::Result<()> {
     let mut tx = db.begin().await?;
-    if let (Some(user), 1..) = (j.user, j.refund) {
+    if let Some((hold, user)) = j.held {
+        let ended = sqlx::query("DELETE FROM holds WHERE id = $1::uuid")
+            .bind(hold)
+            .execute(&mut *tx)
+            .await?;
+        if ended.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound); // already refunded by the sweep: charge nothing
+        }
         sqlx::query("UPDATE accounts SET balance = balance + $2 WHERE user_id = $1")
             .bind(user)
             .bind(big(j.refund))
@@ -109,7 +139,7 @@ pub async fn record_job(db: &PgPool, j: &JobRow<'_>) -> sqlx::Result<()> {
          VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(j.id)
-    .bind(j.user)
+    .bind(j.held.map(|(_, user)| user))
     .bind(j.payer)
     .bind(j.x402_tx)
     .bind(j.node_owner)

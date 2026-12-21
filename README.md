@@ -8,7 +8,7 @@
 
 ## Who it's for
 
-- **Developers** who want a cheap OpenAI-compatible API: sign in with Google, top up from a Stellar wallet, use an API key.
+- **Developers** who want an OpenAI-compatible API paid from a Stellar wallet: sign in with Google, top up from a Stellar wallet, use an API key.
 - **AI agents** with a Stellar wallet: pay per call over x402, no signup.
 - **People with a spare GPU or laptop** who run an open model (1B to 2B class by default) and are paid in USDC. Nodes connect outbound, so NAT is not a problem.
 
@@ -25,7 +25,7 @@
 2. **Call with an API key.** The coordinator holds the most the call can cost, runs it on a node serving that model, counts the answer's tokens with the model's own tokenizer, charges what was used and gives back the rest. A failed call costs nothing.
 3. **Call without a key.** The `402` / `PAYMENT-SIGNATURE` flow: verify before any work, settle only after a good answer. Here the price is fixed up front (prompt plus `max_tokens`).
 4. **Every answered call** is a row in Postgres: who paid, which node's owner earned what (80% by default), and a receipt signed with the coordinator's ed25519 key (`GET /pubkey`).
-5. **Payout.** [`web/scripts/payout.mjs`](web/scripts/payout.mjs) pays everyone owed more than `JETT_PAYOUT_MIN` from the treasury, as Stellar payment operations in one transaction. It never pays twice: the transaction has a time limit and its hash is saved before it is sent. No smart contract is involved.
+5. **Payout.** [`web/scripts/payout.mjs`](web/scripts/payout.mjs) pays everyone owed more than `JETT_PAYOUT_MIN` from the treasury, as Stellar payment operations in one transaction. An address that cannot be paid is left out, so it does not block the others. It never pays twice: the transaction has a time limit and its hash is saved before it is sent. No smart contract is involved.
 
 The [contributors page](web/app/contributors/page.tsx) lists each node's earnings and payouts, and every top-up and payout links to its transaction.
 
@@ -71,7 +71,19 @@ Sign-in needs a Neon project with Neon Auth and Google enabled ([docs/DEPLOY.md]
 | `smollm2-1.7b-instruct` | 1.1 GB | Apache 2.0 |
 | `llama-3.2-1b-instruct` | 0.8 GB | Llama 3.2 Community |
 
-To add one, add an entry and run `./scripts/fetch-models.sh`. Downloads are pinned to a revision and SHA-256. `price_per_1k_tokens` is in asset base units (USDC has 7 decimals, so 1000 = 0.0001 USDC). The prices in the file are placeholders to set yourself.
+To add one, add an entry and run `./scripts/fetch-models.sh`. Downloads are pinned to a revision and SHA-256. `price_per_1k_tokens` is in asset base units (USDC has 7 decimals, so 1000 = 0.0001 USDC).
+
+### Prices and what a node earns
+
+| Model | USDC per 1M tokens | Node earns per busy hour (USDC) |
+|---|---|---|
+| `qwen2.5-1.5b-instruct` | 0.10 | 0.016 |
+| `smollm2-1.7b-instruct` | 0.10 | 0.015 |
+| `llama-3.2-1b-instruct` | 0.10 | 0.020 |
+
+Earnings are speed measured on an Apple M5 laptop ([numbers](docs/JUDGES.md)) x price x 80%, one request at a time, answer tokens only.
+
+Why 0.10: it is what [Fireworks](https://docs.fireworks.ai/serverless/pricing) charges for models under 4B parameters. On 21 Dec 2026 [OpenRouter's price list](https://openrouter.ai/api/v1/models) had LFM-3 1.7B at $0.08 in and $0.20 out per 1M tokens, Ministral 3B at $0.10 for both, and Gemma 3 4B at $0.05 in and $0.10 out. Jett is in that range, not below it: LFM-3 1.7B also has a free tier there. What Jett adds is paying per call from a wallet with no signup, and letting anyone serve.
 
 ### Run a node
 
@@ -121,7 +133,7 @@ Not ready for real money:
 
 ```bash
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-cd web && npm run lint && npx tsc --noEmit && npm test && npm run build
+cd web && npm run lint && npx next typegen && npx tsc --noEmit && npm test && npm run build
 ```
 
 The tests need a Postgres server they can create databases on: `JETT_TEST_DATABASE_URL` (default `postgres://postgres@127.0.0.1:54329/postgres`). A stand-in facilitator, a stand-in Horizon and test nodes, all only in test files, cover the paywall, credit, top-up, replay, retry, timeout, routing, billing and payout paths. To check every catalog model through a real node and `llama-server`, start `./scripts/llama.sh`, then:

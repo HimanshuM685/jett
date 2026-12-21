@@ -26,7 +26,10 @@ export async function payoutProblem(address: string): Promise<string | null> {
     const ok = acct.balances.some(
       (b) => "asset_code" in b && b.asset_code === asset.getCode() && b.asset_issuer === asset.getIssuer(),
     );
-    return ok ? null : `the account has no ${asset.getCode()} trustline yet`;
+    if (!ok) return `the account has no ${asset.getCode()} trustline yet`;
+    // exchanges set this; payouts carry no memo, so the money could not be credited to you
+    if (acct.data_attr["config.memo_required"] === "MQ==") return "the account only accepts payments with a memo";
+    return null;
   } catch {
     return "the account does not exist on the network yet";
   }

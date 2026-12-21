@@ -204,6 +204,8 @@ enum Mode {
     },
     /// Answer with exactly this body.
     Raw(Value),
+    /// Answer after this many milliseconds.
+    Slow(u64),
     Fail,
     Drop,
     Hang,
@@ -257,6 +259,15 @@ async fn fake_node(e: &Env, model: &str, mode: Mode) -> Counters {
                             ok: true,
                             body: body.clone(),
                         },
+                        Mode::Slow(ms) => {
+                            tokio::time::sleep(Duration::from_millis(*ms)).await;
+                            let body = json!({"choices": [{"message": {"content": "late"}}]});
+                            JobResult {
+                                id: job.id,
+                                ok: true,
+                                body,
+                            }
+                        }
                         Mode::Fail => JobResult {
                             id: job.id,
                             ok: false,
@@ -564,6 +575,58 @@ async fn zero_token_report_is_billed_by_measured_content() {
         (300..400).contains(&tokens),
         "billed {tokens}, measured completion alone is 300"
     );
+}
+
+#[tokio::test]
+async fn a_node_reporting_too_many_tokens_changes_no_bill() {
+    let (fu, _fac) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    let short = "hello";
+    let inflated = Mode::Reply {
+        content: short.into(),
+        total_tokens: 9_999_999,
+    };
+    fake_node(&e, "m", inflated).await;
+    // the test tokenizer counts one token per byte
+    let prompt = chat_body()["messages"].to_string().len() as i64;
+    let want = prompt + short.len() as i64;
+
+    let body: Value = pay(&e, "inflated").await.json().await.unwrap();
+    assert_eq!(body["jett_receipt"]["fields"]["tokens"], want);
+
+    sql(
+        &e,
+        "UPDATE accounts SET balance = 10000 WHERE user_id = 'buyer'",
+    )
+    .await;
+    let r = credit_call(&e, KEY, &chat_body()).await;
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body["jett_receipt"]["fields"]["charged"],
+        want.to_string(),
+        "price 1000 per 1k: one base unit per token"
+    );
+    assert_eq!(balance(&e, "buyer").await, 10000 - want);
+}
+
+#[tokio::test]
+async fn tool_calls_are_counted_without_the_nodes_report() {
+    let (fu, _fac) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    let calls =
+        json!([{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
+    let answer = json!({"choices": [{"message": {"content": null, "tool_calls": calls}}]});
+    fake_node(&e, "m", Mode::Raw(answer)).await;
+    let mut ask = chat_body();
+    ask["max_tokens"] = json!(500);
+    sql(
+        &e,
+        "UPDATE accounts SET balance = 10000 WHERE user_id = 'buyer'",
+    )
+    .await;
+    let body: Value = credit_call(&e, KEY, &ask).await.json().await.unwrap();
+    let want = ask["messages"].to_string().len() + calls.to_string().len();
+    assert_eq!(body["jett_receipt"]["fields"]["tokens"], want);
 }
 
 #[tokio::test]
@@ -879,15 +942,14 @@ async fn node_usage_cannot_corrupt_the_receipt() {
         v["jett_receipt"]["fields"]["tokens"].as_i64().unwrap()
     };
     let honest = tokens(json!({"completion_tokens": 20})).await;
-    // the prompt inside total_tokens is not counted twice
-    let total_only = json!({"prompt_tokens": 500, "total_tokens": 520});
-    assert_eq!(tokens(total_only).await, honest);
-    // overflow attempts end up at the reservation (honest + the 30 unused of max_tokens 50)
-    let huge = tokens(json!({"completion_tokens": i64::MAX})).await;
-    assert_eq!(huge, honest + 30);
-    assert!(tokens(json!({"completion_tokens": i64::MIN})).await > 0);
-    let wrap = json!({"total_tokens": i64::MIN, "prompt_tokens": i64::MAX});
-    assert!(tokens(wrap).await > 0);
+    for usage in [
+        json!({"prompt_tokens": 500, "total_tokens": 520}),
+        json!({"completion_tokens": i64::MAX}),
+        json!({"completion_tokens": i64::MIN}),
+        json!({"total_tokens": i64::MIN, "prompt_tokens": i64::MAX}),
+    ] {
+        assert_eq!(tokens(usage).await, honest);
+    }
 }
 
 #[tokio::test]
@@ -1098,6 +1160,7 @@ async fn credit_call_charges_the_tokens_used_and_refunds_the_rest() {
         .await
         .unwrap();
     assert_eq!(list["balance"], (10000 - charged).to_string());
+    assert_eq!(count(&e, "SELECT count(*) FROM holds").await, 0);
 }
 
 #[tokio::test]
@@ -1128,6 +1191,52 @@ async fn wait_for_balance(e: &Env, user: &str, want: i64) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("balance is {}, want {want}", balance(e, user).await);
+}
+
+/// What a crashed coordinator leaves behind: the balance is debited and the hold is still there.
+#[tokio::test]
+async fn credit_held_by_a_crashed_call_is_refunded_once() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    sql(
+        &e,
+        "INSERT INTO holds (id, user_id, amount, created_at) VALUES
+        (gen_random_uuid(), 'buyer', 300, now() - interval '1 hour'),
+        (gen_random_uuid(), 'buyer', 40, now() - interval '1 hour'),
+        (gen_random_uuid(), 'buyer', 5, now())",
+    )
+    .await;
+    assert_eq!(e.hub.refund_lost_holds().await, Ok(1));
+    assert_eq!(balance(&e, "buyer").await, 340, "the fresh hold is kept");
+    assert_eq!(e.hub.refund_lost_holds().await, Ok(0));
+    assert_eq!(balance(&e, "buyer").await, 340);
+    assert_eq!(count(&e, "SELECT count(*) FROM holds").await, 1);
+}
+
+#[tokio::test]
+async fn a_call_finishing_after_its_hold_was_refunded_charges_nothing() {
+    let (fu, _) = start_fac().await;
+    let e = Arc::new(start(&fu, 5000).await);
+    fake_node(&e, "m", Mode::Slow(1000)).await;
+    sql(
+        &e,
+        "UPDATE accounts SET balance = 10000 WHERE user_id = 'buyer'",
+    )
+    .await;
+    let e2 = e.clone();
+    let call = tokio::spawn(async move { credit_call(&e2, KEY, &chat_body()).await });
+    while count(&e, "SELECT count(*) FROM holds").await == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sql(
+        &e,
+        "UPDATE holds SET created_at = now() - interval '1 hour'",
+    )
+    .await;
+    assert_eq!(e.hub.refund_lost_holds().await, Ok(1));
+    assert_eq!(call.await.unwrap().status(), 503);
+    assert_eq!(balance(&e, "buyer").await, 10000);
+    assert_eq!(count(&e, "SELECT count(*) FROM jobs").await, 0);
 }
 
 #[tokio::test]

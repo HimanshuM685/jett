@@ -15,6 +15,18 @@ async fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     }
+    let sweeper = hub.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            every.tick().await; // the first tick is immediate
+            match sweeper.refund_lost_holds().await {
+                Ok(0) => {}
+                Ok(n) => println!("refunded unfinished calls of {n} accounts"),
+                Err(e) => eprintln!("refund sweep: {e}"),
+            }
+        }
+    });
     println!("receipt pubkey {}", hub.pubkey());
     // Plain HTTP/WS: put a TLS proxy in front for any non-local bind.
     let addr = std::env::var("JETT_ADDR").unwrap_or("127.0.0.1:8787".into());

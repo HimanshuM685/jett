@@ -53,7 +53,7 @@ The amount depends on the request: `price = ceil(reserve * price_per_1k_tokens /
 }
 ```
 
-`request_sha256` is over the normalised JSON forwarded to the node (keys sorted). `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is the prompt tokens plus the larger of the node's reported and the measured completion tokens, capped at the reservation. `model` is the catalog id the caller asked for. `charged` is what the call cost in asset base units (not part of the signed message). For a credit call, `payer` is `account:<user id>` and `x402_tx` is empty.
+`request_sha256` is over the normalised JSON forwarded to the node (keys sorted). `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is the prompt tokens plus the coordinator's own count of the answer (its text, and any `tool_calls` as JSON), capped at the reservation. The node's reported usage is not billed. Tool calls are counted but not covered by `response_sha256`. `model` is the catalog id the caller asked for. `charged` is what the call cost in asset base units (not part of the signed message). For a credit call, `payer` is `account:<user id>` and `x402_tx` is empty.
 
 ### Errors
 

@@ -14,7 +14,7 @@ use stellar_xdr::{
 };
 
 /// Slack in the signature lifetime for verifying before the job and settling after it.
-const SETTLE_MARGIN_SECS: u64 = 120;
+pub const SETTLE_MARGIN_SECS: u64 = 120;
 
 pub fn b64(v: &Value) -> String {
     STANDARD.encode(v.to_string())
