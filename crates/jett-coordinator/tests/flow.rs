@@ -1365,6 +1365,22 @@ async fn topup_is_credited_once_per_transaction() {
 }
 
 #[tokio::test]
+async fn topup_is_credited_even_if_the_caller_hangs_up_during_settlement() {
+    let (fu, fac) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    fac.settle_delay_ms.store(300, SeqCst);
+    let key = format!("Bearer {KEY}");
+    let auth = [("authorization", key.as_str())];
+    let settling = async {
+        while fac.settle.load(SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! { _ = topup(&e, &auth, "hangup") => panic!("answered before hanging up"), _ = settling => {} }
+    wait_for_balance(&e, "buyer", 5000).await;
+}
+
+#[tokio::test]
 async fn web_app_can_top_up_and_call_for_a_signed_in_user() {
     let (fu, _) = start_fac().await;
     let e = start(&fu, 2000).await;

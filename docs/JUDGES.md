@@ -1,40 +1,70 @@
-# Likely questions, with honest answers
+# Questions we expect, and our honest answers
 
-**What happens on Stellar for each request, and where is the tx hash?**
-Three kinds of transaction, no contract of our own:
-- A **top-up** is one x402 `exact` settlement: a SEP-41 USDC `transfer` from the user's wallet to the treasury, submitted by the facilitator with fees sponsored. The hash is the primary key of the top-up row, so it is credited once.
-- A **keyless call** is the same kind of settlement, per call. The hash is in the `PAYMENT-RESPONSE` header and `jett_receipt.fields.x402_tx`.
-- A **payout** is one Stellar transaction with a `payment` operation per contributor, from the treasury.
-Calls paid from credit have no transaction each; they are rows in Postgres, shown on the contributors page. All hashes go in [onchain.md](onchain.md). None has run on testnet yet.
+These are the questions we'd ask if we were judging Jett. Where the answer is "we haven't done that yet", we say so.
 
-**How do you know a node ran the model it claims?**
-We don't, yet. Receipts bind the request hash and the response hash, so a caller can show what it was sent. Planned: canary prompts at temperature 0 compared against known outputs. That is a spot check, not proof of inference.
+## What happens on Stellar, and where are the transaction hashes?
 
-**What stops a node billing zero tokens, or the maximum?**
-The coordinator bills its own count of the answer, made with the model's own tokenizer and capped at what the caller reserved. The node's report is only compared and logged. Tests cover a node reporting 0 tokens for a long answer and 9,999,999 for a short one. What this does not stop: a node can pad the answer itself, up to `max_tokens`.
+Three kinds of transaction touch Stellar, and none of them uses a contract of our own.
 
-**Why x402 for top-ups instead of per call only?**
-A Stellar transaction per call is fine for agents, but people want an API key and to pay for tokens used, not reserved. Top-ups keep one on-chain transaction per deposit and let the coordinator meter exactly. Agents can still pay per call.
+A top-up is one x402 payment: a USDC transfer from the user's wallet to Jett's treasury. The facilitator submits it and pays the fee. Its hash is the key of the top-up's row in our database, so the same payment can never be credited twice.
 
-**Why no smart contract?**
-Paying nodes is a list of transfers. Plain payment operations do that, up to 100 per transaction, and the payout script makes it idempotent with a time-limited transaction whose hash is saved first. A contract would add a deploy, an audit and CLI version pinning for no new guarantee while the coordinator already decides who earned what. The test for not paying twice is "an unknown outcome that later lands is not paid again" in [payout.test.mjs](../web/scripts/payout.test.mjs).
+A call paid without an account is the same kind of transfer, one per call. Its hash comes back in the `PAYMENT-RESPONSE` header and in the receipt, as `jett_receipt.fields.x402_tx`.
 
-**Why would an agent use this instead of OpenRouter, and who is the first user?**
-No account needed: any agent with a Stellar wallet pays per call. The first user is our own agent work and the demo client in `examples/`. We have not measured demand beyond that.
+A payout is one transaction from the treasury, with a payment to each contributor in it.
 
-**What does a contributor with one GPU earn per hour?**
-About 0.015 to 0.02 USDC, and only if it is busy the whole hour: measured speed x 0.10 USDC per 1M tokens x the node share (80%), one request at a time, answer tokens only. That is very little, and may not cover the electricity of a larger machine. We cannot charge much more: 0.10 is already what hosted APIs ask for models this small ([README](../README.md#models)). Running a node makes sense on hardware that is on anyway. The point of Jett is not a high income or the lowest price; it is that an agent can pay per call with no signup, and that anyone can serve. Better pay needs larger models, which the catalog allows but we have not tried. Payout is a plain USDC payment once the node's account is owed more than `JETT_PAYOUT_MIN`.
+Calls paid from credit don't get a transaction each. They're rows in Postgres, and they show up on the contributors page. Every hash will be listed in [onchain.md](onchain.md). We haven't run on testnet yet, so that page is still empty.
 
-Measured 2026-12-21 on an Apple M5 laptop (16 GB, on battery), one request at a time, median of 5 answers of up to 400 tokens, models already loaded:
+## How do you know a node ran the model it says it did?
 
-| Model (Q4_K_M) | Tokens/s |
+We don't, yet. Each receipt records a hash of the request and a hash of the answer's text, so a caller can prove what they were given. Tool calls aren't covered by that hash yet. We plan to send nodes known prompts at temperature 0 and compare the answers. That would be a spot check, not a proof.
+
+## Can a node charge for tokens it didn't produce?
+
+Not by lying about the count. The coordinator counts every answer itself, with the model's own tokenizer, and that count is the bill, capped at what the caller reserved. The number the node reports is only compared and logged. Our tests send a long answer reported as 0 tokens, and a five-letter answer reported as 9,999,999 tokens, and both are billed at the real count.
+
+What a node can still do is pad a real answer with extra text, up to `max_tokens`. We don't catch that.
+
+## Why top up with x402 instead of paying for every call?
+
+Paying per call works well for agents, and Jett still supports it. But most developers want an API key, and they want to pay for the tokens they used, not the most a call could have used. A top-up is one transaction on Stellar. After that, the coordinator can charge each call exactly.
+
+## Why no smart contract?
+
+Paying contributors is a list of transfers. Stellar does that natively, with up to 100 payments in one transaction. The hard part is never paying anyone twice, and the payout script handles that: each transaction has a time limit, and its hash is saved before it's sent. A contract would have added a deployment, an audit and another tool to keep up to date, without a guarantee we don't already have. Either way, the coordinator decides who earned what.
+
+The test that shows a payout isn't sent twice is "an unknown outcome that later lands is not paid again", in [payout.test.mjs](../web/scripts/payout.test.mjs).
+
+## Why would an agent use this instead of OpenRouter? Who's the first user?
+
+Because it doesn't need an account. Any agent with a Stellar wallet can pay per call. Our first users are our own agents and the demo clients in `examples/`. We haven't measured demand beyond that.
+
+## What does someone running a node earn?
+
+About 0.015 to 0.02 USDC an hour, and only if their node is busy the whole hour. That's the speed we measured, times 0.10 USDC per million tokens, times the node's 80% share. It's for one request at a time, counting answer tokens only.
+
+That's very little, and on a bigger machine it may not cover the electricity. We can't charge much more, because 0.10 is already what hosted APIs ask for models this small (the [README](../README.md#models-prices-and-what-a-node-earns) has the sources). So a node makes sense on a machine that's switched on anyway. Jett's point isn't high pay or the lowest price. It's that an agent can pay per call with no signup, and that anyone can serve. Bigger models would pay better. The catalog allows them, but we haven't tried any yet.
+
+Payouts are plain USDC payments, sent once someone is owed more than `JETT_PAYOUT_MIN`.
+
+We measured these speeds on 21 December 2026, on an Apple M5 laptop with 16 GB, running on battery. It was one request at a time, with the models already loaded, and each number is the median of 5 answers of up to 400 tokens.
+
+| Model (Q4_K_M) | Tokens per second |
 |---|---|
 | `qwen2.5-1.5b-instruct` | 54 |
 | `smollm2-1.7b-instruct` | 52 |
 | `llama-3.2-1b-instruct` | 69 |
 
-**The coordinator holds the payment account and the signing key. What is decentralized?**
-Compute is: nodes are independent machines that dial in. Routing, pricing, receipts, credit balances and the treasury are centralized today, and the coordinator sees every prompt. Every top-up and payout is a public transaction, so totals can be checked against the contributors page. Next step: several coordinators.
+## The coordinator holds the money and the signing key. So what's decentralized?
 
-**What can be checked by the deadline?**
-Commit history from Dec 20, `cargo test --workspace` and `npm test` in `web/` (against a local Postgres), the models answering locally (`real_models` test), and (once recorded) the testnet transactions in [onchain.md](onchain.md). Anything not in that list is not claimed.
+The compute is. Nodes are independent machines that connect in. Routing, pricing, receipts, credit balances and the treasury are all central today, and the coordinator sees every prompt.
+
+What anyone can check is the money. Every top-up and every payout is a public Stellar transaction, so the totals can be compared with the contributors page. The next step would be several coordinators.
+
+## What can we check ourselves before the deadline?
+
+These, and nothing we don't list:
+
+- the commit history, starting 20 December
+- `cargo test --workspace`, and `npm test` in `web/`, both against a local Postgres
+- the three models answering through a real node, in the `real_models` test
+- the testnet transactions in [onchain.md](onchain.md), once we've recorded them

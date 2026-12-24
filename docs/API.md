@@ -1,11 +1,10 @@
 # API reference
 
-Base URL: your coordinator, e.g. `https://jett.example.com`. Payments follow x402 **v2** with the `exact` scheme on Stellar ([spec](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_stellar.md)).
+This page lists every endpoint Jett has, what it returns, and every error you can get. If you only want to make a first call, the README's "Use the API" section is quicker. Each section here stands on its own, so jump to the one you need.
 
-There are two ways to pay:
+All paths are relative to your coordinator, for example `https://jett.example.com`. Payments use x402 version 2 with the `exact` scheme on Stellar ([spec](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_stellar.md)). An `exact` payment is for a fixed amount, signed by the payer before the call runs.
 
-- **Credit:** `Authorization: Bearer jett_sk_...` (an API key from the dashboard). Top up with `POST /v1/credits/topup`. You pay for the tokens used.
-- **Per call:** no key, an x402 payment for each call. You pay for the tokens reserved.
+There are two ways to pay. With credit, you send an API key from your dashboard as `Authorization: Bearer jett_sk_...`, after topping up with `POST /v1/credits/topup`. You pay for the tokens each call actually uses. Per call, you send no key and attach an x402 payment to each request instead. You pay for the tokens reserved (the prompt plus `max_tokens`), because the amount is fixed before the call runs.
 
 ## `POST /v1/chat/completions`
 

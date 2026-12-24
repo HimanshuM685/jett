@@ -1,92 +1,206 @@
-# Architecture
+# How Jett works
 
-## Components
+This is the longer version of the README's "How it works" section. It's for anyone who wants to review the design or change the code. We cover the parts first, then follow one call from start to finish, then what happens when something fails, and last how nodes get paid.
 
-| Crate / dir | Role |
-|---|---|
-| `jett-coordinator` | HTTP API for callers, WebSocket endpoint for nodes, x402 paywall, routing, billing, receipt signing. Holds no model weights. `lib.rs` has the logic (so tests can drive it), `x402.rs` the payment protocol, `catalog.rs` the models with their prices and tokenizers, `db.rs` the Postgres queries (credit, keys, top-ups, jobs), `main.rs` only wires config. |
-| `jett-node` | Contributor client. Reads the models from a local OpenAI-compatible server, connects outbound, receives jobs, calls that server, returns results. |
-| `jett-proto` | Wire types: `Hello`, `Job`, `ToNode` (`Job` or `Cancel`), `JobResult`. JSON over WebSocket text frames. |
-| `web/` | Next.js app: Google sign-in (Neon Auth), top-up with Freighter, API keys, node tokens, payout address, public contributors page. `scripts/payout.mjs` pays nodes. |
-| `db/migrations` | Postgres schema. The coordinator applies it at start; the web app and payout script use the same tables. |
-| `models.json` | The catalog: for each model its download, hashes, context, output limit and price. The coordinator refuses to start if a tokenizer is missing or its hash differs. |
-| `scripts/` | `fetch-models.sh` (verified downloads), `llama.sh` (one `llama-server` for all models), `demo.sh` (everything on one machine). |
-| `examples/` | `pay.mjs` (per-call x402 client), `topup.mjs` (buy credit), `verify_receipt.mjs` (receipt check). |
+## The parts
 
-## Request flow
+```mermaid
+flowchart LR
+    subgraph callers["Callers"]
+        dev["Developer or app<br/>(API key)"]
+        agent["Agent with a wallet<br/>(no account)"]
+    end
+    web["Web app<br/>sign-in, top-up, keys"]
+    coord["Coordinator<br/>prices, routes, counts tokens,<br/>charges, signs receipts"]
+    db[("Postgres<br/>balances, keys, jobs, payouts")]
+    subgraph nodes["Contributor machines"]
+        n1["jett-node + llama-server"]
+        n2["jett-node + llama-server"]
+    end
+    fac["x402 facilitator<br/>(OpenZeppelin)"]
+    stellar[("Stellar testnet<br/>USDC")]
+    payout["Payout script<br/>(run by the operator)"]
 
-A call carries either an account (`Authorization: Bearer jett_sk_...`, or the web app's internal token plus a user id) or an x402 payment. Steps 2, 3 and 7 differ; the rest is the same.
+    dev -->|chat request| coord
+    agent -->|chat request + payment| coord
+    web --> coord
+    web --> db
+    coord --> db
+    coord <-->|"jobs over WebSocket<br/>(the node dials out)"| n1
+    coord <--> n2
+    coord -->|verify and settle payments| fac
+    fac --> stellar
+    payout --> db
+    payout -->|plain USDC payments| stellar
+```
 
-1. Caller posts a chat request for a model in the catalog (404 otherwise). The coordinator normalises it (`stream=false`, `max_tokens` default 1024 and capped at the model's limit, forwards only an allowlist of fields so a caller cannot widen the work).
-2. **Price.** `reserve = prompt tokens + max_tokens`, counted with the model's tokenizer; more than the model's context is a 400. `amount = ceil(reserve * price_per_1k / 1000)` in asset base units, at that model's price. x402 without `PAYMENT-SIGNATURE`: respond 402 with the requirements.
-3. **Account: hold the credit.** One statement debits `accounts.balance` (only if it covers the amount) and inserts a `holds` row. Not enough: 402 "insufficient credit". A drop guard gives it back on every failure path.
-   **x402: check the payment, before any work.** Decode the header, require `accepted` to equal our requirements (scheme, network, amount, asset, payTo), reject a payment already seen, then ask the facilitator's `/verify` using our requirements (so an underpaying transaction fails there). Any failure is a 402 and no node is touched.
-4. **Route.** Pick a node serving the requested `model` with a free slot (`inflight < capacity`), fewest jobs in flight, round-robin on ties.
-5. **Dispatch.** Send the job over the node's WebSocket. Up to 3 attempts across different nodes: a node that returns an error, disconnects mid-job, or does not answer within the timeout, is skipped and the next one tried. Nothing is settled yet, so retrying is safe.
-6. **Measure.** An answer with no content and no tool calls is a 502. Otherwise the node's slot is freed and the coordinator counts the answer's tokens (`choices[*].message.content`, plus any `tool_calls` as JSON) with the model's tokenizer. `billed = prompt tokens + measured`, capped at the reservation. The node's report is never billed; one that differs from the measurement by more than 20% is logged. If counting fails, the caller gets a 500 and pays nothing.
-7. **Charge.** Account: `charged = ceil(billed * price_per_1k / 1000)`, at most the hold; the rest goes back. x402: call the facilitator's `/settle`; success returns the Stellar transaction hash and `charged = amount`. Only then is the answer released.
-8. **Receipt and record.** Sign `jett-receipt-v3|job|payer|node_payout|model|tokens|sha256(request)|sha256(response)|x402_tx|ts` with ed25519. One transaction ends the hold, refunds what was not used and inserts the `jobs` row: charged, the node owner's share (`JETT_NODE_SHARE` percent), the fee, the receipt. If that insert fails on the credit path the whole hold is returned and the caller gets 503. What a node says about its token count changes nothing. It can still pad the answer itself, up to `max_tokens`.
+The **coordinator** (`crates/jett-coordinator`) is a Rust server built on axum. It's the only part that takes requests from callers. It prices each call, holds or checks the payment, picks a node, counts the answer's tokens, charges for them, and signs a receipt. It never holds model weights, and it never holds anyone's Stellar key. The files are:
 
-## Failure handling
+- `lib.rs`: the request logic, kept apart from `main.rs` so the tests can drive it directly
+- `x402.rs`: the payment protocol
+- `catalog.rs`: the models, with their prices and tokenizers
+- `db.rs`: every Postgres query
+- `main.rs`: reads the settings, starts the server and the refund sweep
 
-- **Job fails, times out or all nodes fail:** the payment is never settled. The signed payment can be sent again (until it expires).
-- **Caller disconnects or the job times out:** the node slot is freed and a `Cancel` is sent; the node aborts its local request.
-- **Facilitator refuses to settle a good answer:** the answer is withheld (402) and the payment stays marked used.
-- **Settlement outcome unknown** (timeout, 5xx, or submitted but not confirmed): 424 with the transaction hash if known, and no new payment terms, because the transfer may still land. There is no on-chain lookup yet, so the answer is withheld.
-- **Facilitator never processed the settlement** (connection refused, rate limit, bad key): 502, and the payment can be used again.
-- **Top-up outcome unknown** (424): not credited. The log line `TOP-UP OUTCOME UNKNOWN` names the payer; the operator checks the hash and credits by hand.
-- **Coordinator crash mid-call:** the caller's `holds` row stays. A sweep, at start and every minute, refunds holds older than any call can run (3 x `JETT_JOB_TIMEOUT_SECS` + 120 s). A call that finishes after its hold was refunded charges nothing.
-- **Coordinator restart:** on SIGTERM it stops accepting requests and finishes those in flight. Compose allows 8 minutes; raise `stop_grace_period` along with `JETT_JOB_TIMEOUT_SECS`.
-- **Replay:** the (address, nonce) of each payment's signed auth entries is kept while in flight and after settlement attempts. The same signed payment cannot buy a second answer.
-- **Result from the wrong node** is ignored: a result counts only from the node the job was sent to.
-- **Hung local server:** the coordinator cancels the job after `JETT_JOB_TIMEOUT_SECS`. That limit is also sent with the job, and the node's HTTP client enforces it as a backstop.
+A **node** (`crates/jett-node`) runs on a contributor's machine next to an OpenAI-compatible model server, usually `llama-server`. At start it asks that server which models it has. Then it opens a WebSocket to the coordinator, so it works behind NAT. From then on it passes each job it receives to the model server and sends back the result. It knows nothing about payments. The messages both sides send are defined in `crates/jett-proto`: JSON over WebSocket text frames.
 
-Guards (`Dispatch`, `PayGuard`, `Hold`) are drop guards, so every exit path, including cancelled requests, releases slots and the payment mark.
+The **web app** (`web/`) is a Next.js app. It handles Google sign-in through Neon Auth, top-ups with the Freighter wallet, API keys, node tokens, payout addresses and the public contributors page. For a top-up, the browser talks to a route in the web app, and that route forwards the payment to the coordinator. It proves which user is signed in with a token only the two of them share (`JETT_INTERNAL_TOKEN`).
 
-## Payments
+**Postgres** holds everything that has to survive a restart. The schema is in `db/migrations`, and the coordinator applies it when it starts. The web app and the payout script read and write the same tables.
 
-x402 v2, `exact` scheme on Stellar (SEP-41 token transfer authorised by a signed Soroban auth entry). The facilitator (OpenZeppelin "Built on Stellar" on testnet) sponsors fees, re-simulates and submits the transaction. The coordinator never holds a client key and never builds transactions; it only relays `PaymentPayload` to the facilitator over HTTP. `JETT_PAY_TO` receives the USDC.
+The **facilitator** is OpenZeppelin's x402 service for Stellar. The coordinator sends it the signed payment to verify, and later to settle. Settling means the facilitator submits the transfer to Stellar and pays the network fee. The coordinator never builds a Stellar transaction for a call.
+
+The **payout script** (`web/scripts/payout.mjs`) is the only part that holds the treasury's secret key. The operator runs it by hand, and it reads the key from the environment for that run only.
+
+## Following one call
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Caller
+    participant J as Coordinator
+    participant D as Postgres
+    participant N as Node
+    participant F as Facilitator
+
+    C->>J: POST /v1/chat/completions
+    J->>J: count prompt tokens, work out the most it can cost
+    alt with an API key
+        J->>D: take that amount from the balance, record a hold
+    else without a key (x402)
+        J-->>C: 402 with the price
+        C->>J: same request + PAYMENT-SIGNATURE
+        J->>F: verify the payment
+    end
+    J->>N: job over WebSocket
+    N-->>J: answer
+    J->>J: count the answer's tokens itself
+    alt with an API key
+        J->>D: end the hold, charge tokens used, refund the rest, record the job
+    else without a key (x402)
+        J->>F: settle (the USDC moves on Stellar)
+        J->>D: record the job
+    end
+    J-->>C: answer + signed receipt
+```
+
+Here's the same thing in words.
+
+1. **The request arrives.** The model has to be in the catalog, or the caller gets a 404. The coordinator cleans up the request. It turns streaming off, sets `max_tokens` to 1024 if it's missing, caps it at the model's limit, and forwards only a fixed list of fields. That way a caller can't make a node do more work than they're paying for.
+
+2. **It works out the price.** The coordinator counts the prompt with the model's own tokenizer. It adds `max_tokens` to get the most the call could use, which we call the reservation. If that's more than the model's context, the caller gets a 400. The price of the reservation is `ceil(reservation × price per 1,000 tokens / 1000)`, in USDC's smallest unit.
+
+3. **It makes sure it will be paid.** This step depends on how the caller pays.
+   - With an API key, one SQL statement takes the full price from the balance and writes a row in `holds`. If the balance is too low, the caller gets a 402 that says "insufficient credit".
+   - Without a key, a request with no payment gets a 402 with the price. When it comes back with a payment, the coordinator first checks that the caller agreed to exactly our terms: amount, asset, receiving account and network. It refuses a payment it has already seen. Then it asks the facilitator to verify it.
+
+   Either way, no node has done any work yet.
+
+4. **It picks a node.** It looks for a node that serves the model and has a free slot, and takes the one with the fewest jobs running. Ties go round-robin.
+
+5. **It sends the job.** If the node returns an error, drops its connection or doesn't answer within `JETT_JOB_TIMEOUT_SECS`, the coordinator tries another node, up to three in all. Nothing has been charged yet, so trying again is safe.
+
+6. **It counts the answer.** An answer with no text and no tool calls counts as a failure. Otherwise the coordinator counts the answer's tokens with the model's tokenizer: the text plus any tool calls. That count, plus the prompt, is what gets billed, capped at the reservation. The node reports its own count too. We only compare it and log the node if the two differ by more than 20%; it never changes the bill. If counting fails for some reason, the caller gets a 500 and pays nothing.
+
+7. **It charges.** With an API key, the charge is the price of the tokens counted, and the rest of the hold goes back. Without a key, the coordinator asks the facilitator to settle. That's the moment the USDC actually moves, and it returns a Stellar transaction hash. The x402 charge is the full reservation, because that's what the caller signed.
+
+8. **It writes the receipt and the record.** The coordinator signs this line with its ed25519 key:
+
+   ```
+   jett-receipt-v3|job|payer|node payout address|model|tokens|sha256(request)|sha256(answer)|x402 tx|time
+   ```
+
+   Anyone can check the signature against `GET /pubkey`. In one database transaction, the coordinator ends the hold, refunds what wasn't used, and writes the job: what was charged, the node owner's share (`JETT_NODE_SHARE`, 80% by default), Jett's fee and the receipt. Only then does the caller get the answer.
+
+A node can't raise its pay by lying about token counts. It can still pad a real answer with extra text, up to `max_tokens`. We don't catch that yet.
+
+## When things go wrong
+
+We built every failure path so that money is taken only for an answer the caller actually got. The guards in the code are Rust values that undo their work when they're dropped: `Dispatch` frees the node's slot, `PayGuard` releases the payment, `Hold` refunds the credit. Even a request cancelled halfway cleans up after itself.
+
+### A node fails
+
+If a node errors, disconnects or times out, the job moves to another node. If all three attempts fail, the caller gets a 502 or a 504. Nothing is charged: the hold is refunded, or the x402 payment is never settled. The caller can send the same signed payment again until it expires.
+
+When a caller hangs up or a job times out, the coordinator sends the node a cancel message, and the node stops its local request. The node also gets the timeout with each job and enforces it on its side, in case its model server hangs. A result only counts if it comes from the node the job was sent to.
+
+### The payment service has trouble
+
+Sometimes the facilitator refuses to settle after a good answer. Then the answer is withheld, the caller gets a 402, and that payment stays marked as used.
+
+Sometimes it never got the settlement at all: the connection was refused, it hit a rate limit, or our key was wrong. Then the caller gets a 502 and can use the same payment again.
+
+Sometimes we can't tell whether the transfer went through, for example after a timeout. Then the caller gets a 424 with the transaction hash if we have one, and no new price, because the transfer may still land. The caller should check that transaction before paying again. A top-up in this state isn't credited automatically. The coordinator logs `TOP-UP OUTCOME UNKNOWN` with the payer, and the operator checks Stellar and adds the credit by hand.
+
+Each signed payment is identified by the address and nonce of its signed Stellar authorization. It can't buy two answers.
+
+### The coordinator itself stops
+
+On a normal shutdown (SIGTERM), the coordinator stops taking new requests and finishes the ones in flight. Docker Compose gives it 8 minutes for that. If you raise `JETT_JOB_TIMEOUT_SECS`, raise `stop_grace_period` with it.
+
+If it crashes in the middle of a call, the caller's hold is still in the `holds` table. A sweep runs at start and then every minute. It refunds any hold older than the longest a call can take: three times `JETT_JOB_TIMEOUT_SECS`, plus two minutes. If the call somehow finishes after its hold was refunded, it charges nothing and returns a 503.
+
+The list of connected nodes and the record of used payments live in memory, so a restart forgets them. Nodes reconnect on their own.
 
 ## Accounts and nodes
 
-- A user signs in with Google through Neon Auth. The web app creates an `accounts` row and lets them create API keys and node tokens. Only a sha256 of each is stored; the key is shown once.
-- A node connects with `Bearer jett_nt_...`. The coordinator looks up the owner and refuses the node (403) until the owner has a valid `G...` payout address with a trustline for the payout asset.
-- Earnings are a view: `contributor_totals.owed` = sum of `jobs.node_share` minus payouts not `failed`. There is no second balance to drift.
+People sign in with Google, and the web app creates their account. API keys and node tokens are shown once. We store only their SHA-256 hash.
 
-## Node payouts
+A node connects with a node token. The coordinator looks up who owns it, and refuses the node with a 403 until the owner has set a valid Stellar `G...` address. The web app checks more when the owner saves the address: the account must exist, hold a USDC trustline, and not insist on a memo. The payout script checks all of that again before it pays.
 
-`web/scripts/payout.mjs`, run by the operator with the treasury key in `STELLAR_SECRET`:
+We never keep a separate "amount owed" number that could drift. What a contributor is owed is always worked out from the records: everything they earned in `jobs`, minus every payout that wasn't marked failed. That's the `contributor_totals` view.
 
-1. Takes a Postgres advisory lock, so two runs cannot overlap.
-2. Resolves earlier `pending` payouts: a hash found on Horizon is `sent` (or `failed` if the transaction failed); one still missing after its 5-minute time limit can never land and is `failed`. One that could still land stops the run.
-3. Builds one transaction with a payment per contributor owed at least `JETT_PAYOUT_MIN` (up to 100), skipping addresses without the trustline or that need a memo, and checks the treasury can cover it.
-4. Saves the rows as `pending` with the transaction hash, then submits. A rejected transaction marks them `failed`; if only some destinations caused it, the others are paid in a new transaction right away. An unknown outcome leaves them `pending` for the next run.
+## Paying nodes
 
-So a crash at any point pays nobody twice: `pending` already counts as paid, and the time limit decides it for good.
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> pending: hash saved, then sent
+    pending --> sent: found on Stellar
+    pending --> failed: rejected, or not on Stellar after its time limit
+    sent --> [*]
+    failed --> [*]: still owed, paid again next run
+```
 
-## Trust model (current)
+The operator runs `web/scripts/payout.mjs` with the treasury's secret key in `STELLAR_SECRET`. It refuses to start if that key doesn't belong to `JETT_PAY_TO`, or if the payout asset isn't the token callers pay in. Here's what it does:
 
-| Party | Can do |
+1. It takes a Postgres lock, so two runs can't overlap.
+2. It settles earlier payouts still marked `pending`. If the transaction is on Stellar, they become `sent` (or `failed`, if it failed there). If it isn't there and its 5-minute time limit has passed, it can never land, so they become `failed`. If it could still land, the script stops and asks you to run it again in a few minutes.
+3. It builds one transaction with a payment for each person owed at least `JETT_PAYOUT_MIN`, up to 100 people. It skips addresses that can't receive USDC, and checks that the treasury holds enough.
+4. It saves the rows as `pending`, with the transaction's hash, before sending anything. Then it sends.
+5. If Stellar rejects the transaction because of some of the addresses, those people are left out and everyone else is paid in a fresh transaction straight away. If it's rejected for any other reason, the run stops. If the outcome is unknown, the rows stay `pending` for the next run.
+
+So a crash at any point can't pay anyone twice. A `pending` row already counts as paid. And the transaction's time limit means that, sooner or later, we know for certain whether it landed.
+
+## Who can do what
+
+This is the honest picture today.
+
+| Who | What they can do |
 |---|---|
-| Coordinator operator | Read all prompts and answers, withhold answers, forge receipts (holds the signing key), edit credit balances and earnings in the database, keep the treasury's money until payouts run. |
-| Node operator | Read prompts routed to it, return wrong answers. Cannot raise what it earns above the reservation, and a lie in its token count is overridden by measurement. |
-| Caller | Spend only what it signs. Cannot widen the work a node does, replay a payment, or get an answer without a valid payment. |
-| Facilitator | Sees payments before the network does and can refuse to settle. |
+| The coordinator's operator | Read every prompt and answer, withhold answers, sign false receipts (they hold the signing key), change balances and earnings in the database, and keep the treasury's money until payouts run. |
+| A node's operator | Read the prompts sent to their node and return wrong answers. They can't earn more than the caller reserved, and lying about token counts changes nothing. |
+| A caller | Spend only what they sign or hold in credit. They can't make a node do more work than they paid for, reuse a payment, or get an answer without paying. |
+| The facilitator | See payments before the network does, and refuse to settle them. |
 
 ## Known gaps
 
-- Custodial: credit lives in the database and the treasury holds the money; nodes rely on the operator to run payouts. Nothing has run on testnet yet.
-- A leaked node token lets anyone serve as that account's node until it is revoked. No stake.
-- Prompt tokens are counted over the request JSON, not the chat template the node renders, so they differ slightly from the model server's number.
-- No check that a node runs the model it names.
-- Routing state and the replay guard are in memory; no streaming.
-- Plain HTTP/WS; TLS comes from a reverse proxy.
-- Cancelled work is free to the caller: a caller can drop the connection just before a node finishes.
+Jett is custodial. Credit lives in our database, the treasury holds the money, and contributors depend on the operator running payouts. And none of this has run on testnet yet.
 
-## Planned
+A leaked node token lets anyone act as that account's node until its owner revokes it. Nodes don't put up any stake.
 
-- **Node in its own repository**, in a hardened container.
-- **Scheduled payouts.**
-- **Model honesty:** canary prompts at temperature 0 compared with known hashes; a spot check, not proof.
-- **Streaming.**
-- **Sharding** for models too large for one device, and hardware attestation tiers, later.
+We count prompt tokens as the caller wrote them, not over the chat template the model server builds around them, which we don't charge for. So our prompt count runs about 20 to 25 tokens below the model server's. Our count of the answer matched the model server's to within one token in our test with real models.
+
+Nothing checks that a node really runs the model it names.
+
+Answers aren't streamed. The coordinator speaks plain HTTP and WebSocket, so TLS has to come from a proxy in front of it (Caddy, in our Docker setup).
+
+A caller who hangs up just before the answer arrives pays nothing, even though the node did the work.
+
+## What's next
+
+- Move the node to its own repository and run it in a hardened container.
+- Run payouts on a schedule.
+- Spot-check nodes with known prompts at temperature 0 and compare the answers. That's a spot check, not a proof.
+- Stream answers.
+- Later: split models too big for one machine across several, and offer stronger guarantees on attested hardware.

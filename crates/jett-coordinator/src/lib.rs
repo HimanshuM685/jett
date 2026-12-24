@@ -338,13 +338,27 @@ async fn topup(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
             "amount must be a positive whole number of asset base units",
         );
     };
-    let p = &h.cfg.pay;
-    let reqs = x402::requirements(p, amount, 0);
-    let (payment, mut guard, payer) = match check_payment(&h, &headers, &reqs, &TOPUP).await {
+    let reqs = x402::requirements(&h.cfg.pay, amount, 0);
+    let checked = match check_payment(&h, &headers, &reqs, &TOPUP).await {
         Ok(x) => x,
         Err(r) => return r,
     };
-    guard.settled = true;
+    // Its own task: a caller hanging up mid-settlement must not lose the credit they paid for.
+    tokio::spawn(settle_topup(h.clone(), user, amount, reqs, checked))
+        .await
+        .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
+}
+
+/// Take a checked top-up payment and credit it to `user`.
+async fn settle_topup(
+    h: S,
+    user: String,
+    amount: u64,
+    reqs: Value,
+    (payment, mut guard, payer): (Value, PayGuard, String),
+) -> Response {
+    let p = &h.cfg.pay;
+    guard.settled = true; // keep the payment marked used once we try
     let paid = match x402::settle(&h, p, &payment, &reqs).await {
         Settlement::Paid(s) => s,
         Settlement::Rejected(why) => {

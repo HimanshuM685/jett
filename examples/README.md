@@ -1,12 +1,12 @@
-# Paying clients
+# Example clients
 
-- `pay.mjs` pays for one chat completion with x402 (no account) and prints the answer and the transaction link.
+These are small scripts that pay Jett the way an agent would. They need Node 22 or newer.
+
+- `pay.mjs` pays for one chat answer with x402, without an account, and prints the answer and a link to the payment.
 - `topup.mjs` buys credit for the account that owns an API key.
-- `verify_receipt.mjs` checks a saved answer's receipt.
+- `verify_receipt.mjs` checks the receipt on a saved answer.
 
-Needs Node 22+.
-
-The Stellar CLI has no x402 command, so the payment is built by `@x402/stellar`. The CLI is only used to create and fund the wallet.
+The Stellar CLI can't make x402 payments, so the scripts build them with `@x402/stellar`. You only use the CLI to create and fund a wallet, below.
 
 ## 1. Create and fund a wallet (testnet)
 

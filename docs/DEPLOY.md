@@ -1,6 +1,8 @@
 # Deploying Jett with Docker on an Oracle Cloud VPS
 
-You will end up with: the coordinator and the web app behind Caddy (automatic HTTPS) on one VM, reachable at `https://your-domain`, a Neon Postgres database, and contributor nodes connecting from anywhere.
+This guide takes you from an empty cloud account to Jett running on your own domain. We used Oracle Cloud because its free tier is enough for the coordinator, but any Ubuntu server works. Steps 1 and 2 are specific to Oracle: on another server, just make sure ports 80 and 443 are open, then follow the guide from step 3 on.
+
+When you're done, the coordinator and the web app run on one server behind Caddy, which gets and renews the HTTPS certificate for you. The database lives in Neon. Contributors anywhere can point their nodes at `wss://your-domain/node`.
 
 ## 0. What you need
 
@@ -190,4 +192,4 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 
 ## Not production-ready yet
 
-Credit is custodial, routing state lives in memory, and contributor payouts depend on the operator running the script. Treat this deployment as a testnet-grade service until the items in the [README](../README.md#whats-unfinished) are fixed.
+Credit is custodial, routing state lives in memory, and contributor payouts depend on the operator running the script. Treat this deployment as a testnet-grade service until the items in the [README](../README.md#what-isnt-finished) are fixed.

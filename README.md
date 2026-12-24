@@ -2,144 +2,257 @@
 
 [![CI](https://github.com/HimanshuM685/jett/actions/workflows/ci.yml/badge.svg)](https://github.com/HimanshuM685/jett/actions/workflows/ci.yml)
 
-**AI inference paid in USDC on Stellar, served by whoever has a spare model.** Top up credit with [x402](https://www.x402.org/), create an API key, and call an OpenAI-compatible API. You pay for the tokens you use. The nodes that answer are paid in plain Stellar USDC payments. Agents without an account can still pay per call with x402.
+Jett is an AI inference API that you pay for in USDC on Stellar. The answers come from small open models running on other people's computers, and those people get paid for every answer their machine gives.
 
-> **Status: hackathon MVP on Stellar testnet.** Several open models, each with its own price. Credit, API keys, top-ups and payouts are tested against Postgres and stand-ins for the facilitator and Horizon. Nothing has run on testnet yet. Read [What's unfinished](#whats-unfinished) before trusting anything.
+It works like any OpenAI-style chat API. You can top up credit and use an API key, or, if you're an agent with a wallet and no account, pay for each call as you make it.
 
-## Who it's for
+**Where we are:** this is a hackathon project on Stellar testnet. The whole flow works and is tested on our machines, against a real Postgres database and stand-ins for the payment service and the Stellar network. We haven't run it against the real testnet yet, so there are no transaction hashes to show you. The list of [what isn't finished](#what-isnt-finished) is honest; please read it before you rely on anything here.
 
-- **Developers** who want an OpenAI-compatible API paid from a Stellar wallet: sign in with Google, top up from a Stellar wallet, use an API key.
-- **AI agents** with a Stellar wallet: pay per call over x402, no signup.
-- **People with a spare GPU or laptop** who run an open model (1B to 2B class by default) and are paid in USDC. Nodes connect outbound, so NAT is not a problem.
+## Why we built it
 
-## How money moves
+AI agents are starting to call other services on their own. Most AI APIs want a human to sign up, add a card and paste an API key somewhere. An agent can't do that, but it can hold a Stellar wallet. So we wanted an API an agent can pay for with nothing but that wallet.
 
+The other half is supply. Plenty of laptops and desktops sit idle most of the day, and a 1 to 2 billion parameter model runs fine on them. Jett lets anyone with a spare machine serve those models and earn a little for it. Their machine connects out to Jett, so it works from behind a home router.
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph callers["Callers"]
+        dev["Developer or app<br/>(API key)"]
+        agent["Agent with a wallet<br/>(no account)"]
+    end
+    web["Web app<br/>sign-in, top-up, keys"]
+    coord["Coordinator<br/>prices, routes, counts tokens,<br/>charges, signs receipts"]
+    db[("Postgres<br/>balances, keys, jobs, payouts")]
+    subgraph nodes["Contributor machines"]
+        n1["jett-node + llama-server"]
+        n2["jett-node + llama-server"]
+    end
+    fac["x402 facilitator<br/>(OpenZeppelin)"]
+    stellar[("Stellar testnet<br/>USDC")]
+    payout["Payout script<br/>(run by the operator)"]
+
+    dev -->|chat request| coord
+    agent -->|chat request + payment| coord
+    web --> coord
+    web --> db
+    coord --> db
+    coord <-->|"jobs over WebSocket<br/>(the node dials out)"| n1
+    coord <--> n2
+    coord -->|verify and settle payments| fac
+    fac --> stellar
+    payout --> db
+    payout -->|plain USDC payments| stellar
 ```
- top-up:   wallet ──x402 (USDC transfer)──▶ treasury       credit += amount   (one tx per top-up)
- call:     API key ──▶ coordinator ──▶ node                credit -= tokens used (no tx)
- per call: wallet ──x402──▶ treasury, then the answer      (agents without an account)
- payout:   treasury ──plain USDC payments──▶ node owners   (one tx for up to 100 nodes)
+
+The **coordinator** is the centre of Jett. It's a Rust server that takes chat requests, works out the price, and sends each job to a node that serves the model asked for. It then counts the answer's tokens itself and charges for them.
+
+A **node** is a small program on a contributor's machine. It keeps a WebSocket connection open to the coordinator and passes each job to a local `llama-server`, the model server from llama.cpp.
+
+The **web app** is where people sign in with Google, top up, create API keys, and set up their node. **Postgres** holds the balances, keys and a record of every answered call.
+
+Payments go through an **x402 facilitator**. [x402](https://www.x402.org/) is a way to pay for a web request: the server answers `402 Payment Required` with a price, and the client sends the request again with a signed payment attached. The facilitator is a service, run here by OpenZeppelin, that checks those payments and submits them to Stellar.
+
+Here's a call with an API key, start to finish:
+
+1. Your request reaches the coordinator. It counts the prompt's tokens with the model's own tokenizer and works out the most the call could cost (the prompt plus `max_tokens`).
+2. It sets that amount aside from your balance. We call this a hold.
+3. It sends the job to the least busy node serving that model. If the node fails or goes quiet, it tries another, up to three in all.
+4. When the answer comes back, the coordinator counts its tokens. It never takes the node's word for that number.
+5. You're charged for the tokens actually used, and the rest of the hold goes back to your balance. If the call failed, you pay nothing.
+6. You get the answer with a receipt, signed by the coordinator, that you can check later.
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) goes through this in more detail, including what happens when things fail.
+
+## Where the money goes
+
+```mermaid
+flowchart LR
+    wallet["Your Stellar wallet"]
+    treasury["Jett treasury account"]
+    credit["Your credit in Jett"]
+    earned["Node owner's earnings"]
+    owner["Node owner's wallet"]
+
+    wallet ==>|"top-up: x402 payment<br/>(on Stellar)"| treasury
+    treasury -.->|same amount added| credit
+    credit -.->|"each call: tokens used<br/>(in Postgres)"| earned
+    treasury ==>|"payout: one transaction<br/>for up to 100 people (on Stellar)"| owner
 ```
 
-1. **Top-up.** The web app (Freighter) or `examples/topup.mjs` pays an x402 `exact` payment into the treasury account (`JETT_PAY_TO`). The coordinator settles it through the facilitator and credits the account once per transaction hash.
-2. **Call with an API key.** The coordinator holds the most the call can cost, runs it on a node serving that model, counts the answer's tokens with the model's own tokenizer, charges what was used and gives back the rest. A failed call costs nothing.
-3. **Call without a key.** The `402` / `PAYMENT-SIGNATURE` flow: verify before any work, settle only after a good answer. Here the price is fixed up front (prompt plus `max_tokens`).
-4. **Every answered call** is a row in Postgres: who paid, which node's owner earned what (80% by default), and a receipt signed with the coordinator's ed25519 key (`GET /pubkey`).
-5. **Payout.** [`web/scripts/payout.mjs`](web/scripts/payout.mjs) pays everyone owed more than `JETT_PAYOUT_MIN` from the treasury, as Stellar payment operations in one transaction. An address that cannot be paid is left out, so it does not block the others. It never pays twice: the transaction has a time limit and its hash is saved before it is sent. No smart contract is involved.
+Thick arrows are real Stellar transactions you can look up. Dotted arrows are bookkeeping in Postgres.
 
-The [contributors page](web/app/contributors/page.tsx) lists each node's earnings and payouts, and every top-up and payout links to its transaction.
+There are two ways to pay.
 
-## Pieces
+**With credit.** You top up once from your wallet, using Freighter in the web app or `examples/topup.mjs`. That one payment lands in Jett's treasury account and your balance goes up by the same amount. After that, each call with your API key costs only the tokens it used, and it doesn't need a Stellar transaction of its own.
 
-| Path | What |
-|---|---|
-| `crates/jett-coordinator` | API, x402, credit, routing, receipts (Rust). |
-| `crates/jett-node` | Contributor node: dials out, runs jobs on a local `llama-server`. |
-| `web/` | Next.js app: Google sign-in (Neon Auth), top-up, API keys, node tokens, payout address, contributor pages. Also the payout script. |
-| `db/migrations` | The Postgres schema, applied by the coordinator at start. |
-| `models.json` | The model catalog with prices. |
+**Per call, without an account.** This is for agents. Send the request with no key and you get a `402` with the price. Pay it, send the request again, and get the answer. The payment is checked before any work starts, and it's only taken after a good answer comes back. Here you pay for the full reservation (prompt plus `max_tokens`), because an x402 payment is a fixed amount signed in advance. So keep `max_tokens` low.
 
-## Run it
+Whichever way you pay, the node owner earns 80% of what the call cost and Jett keeps 20%. You can change the split with `JETT_NODE_SHARE`. Earnings build up in Postgres. The operator runs [`web/scripts/payout.mjs`](web/scripts/payout.mjs) to pay everyone who's owed more than `JETT_PAYOUT_MIN`, in plain USDC payments, with up to 100 people in one Stellar transaction. The script is careful never to pay anyone twice, even if it crashes halfway. There's no smart contract: paying people is a list of transfers, and Stellar already does that well.
 
-Prerequisites: Rust, Node 22+, `python3`, `jq`, [llama.cpp](https://github.com/ggml-org/llama.cpp) (`brew install llama.cpp`), the [Stellar CLI](https://developers.stellar.org/docs/tools/cli), Postgres (a [Neon](https://neon.com) project works), and about 3 GB of disk for the models. You need a facilitator API key and testnet wallets with USDC: see [examples/README.md](examples/README.md).
+The public contributors page shows what each node has earned and been paid, with links to every top-up and payout on Stellar.
+
+## Try it
+
+You'll need:
+
+- Rust, Node 22 or newer, `python3` and `jq`
+- [llama.cpp](https://github.com/ggml-org/llama.cpp), for `llama-server` (`brew install llama.cpp` on a Mac)
+- the [Stellar CLI](https://developers.stellar.org/docs/tools/cli)
+- a Postgres database (a free [Neon](https://neon.com) project is fine)
+- about 3 GB of disk for the models
+- a facilitator API key and testnet wallets holding some USDC. [examples/README.md](examples/README.md) shows how to make and fund them.
+
+Copy the settings file and fill it in. Each value has a comment saying what it is and how to make it.
 
 ```bash
-cp .env.example .env          # fill in the values (see the file)
+cp .env.example .env
 ```
+
+Then run everything on your machine with one command:
 
 ```bash
 ./scripts/demo.sh "Why does a blockchain need consensus?"
 ```
 
-The script downloads any missing model and checks its hash, starts `llama-server`, the coordinator and a node, creates a demo account, tops it up with x402, calls every model with its API key, makes one keyless x402 call, checks every receipt, and pays the node if the treasury's Stellar identity (`jett-admin`) is on the machine.
+The script does the whole flow:
 
-The web app:
+1. It downloads the models (checking each file's hash) and starts `llama-server`, the coordinator and a node.
+2. It creates a demo account and tops it up with 0.1 USDC over x402.
+3. It asks each model your question using the API key, then makes one call paid per call with x402.
+4. It checks every receipt.
+5. If the treasury's key is on this machine as the Stellar identity `jett-admin`, it pays the node.
+
+Each payment prints its transaction hash and a link to it on stellar.expert.
+
+To run the web app:
 
 ```bash
 cd web && npm install && node --env-file=../.env node_modules/.bin/next dev
 ```
 
-Sign-in needs a Neon project with Neon Auth and Google enabled ([docs/DEPLOY.md](docs/DEPLOY.md#neon)).
+Signing in needs a Neon project with Neon Auth and Google sign-in turned on. [docs/DEPLOY.md](docs/DEPLOY.md#6-neon) shows how.
 
-### Models
+## Use the API
 
-[`models.json`](models.json) is the catalog. The coordinator sells only what is listed there; `GET /v1/models` shows it with prices and whether a node is serving each model.
-
-| Model | Size (Q4_K_M) | Licence |
-|---|---|---|
-| `qwen2.5-1.5b-instruct` | 1.1 GB | Apache 2.0 |
-| `smollm2-1.7b-instruct` | 1.1 GB | Apache 2.0 |
-| `llama-3.2-1b-instruct` | 0.8 GB | Llama 3.2 Community |
-
-To add one, add an entry and run `./scripts/fetch-models.sh`. Downloads are pinned to a revision and SHA-256. `price_per_1k_tokens` is in asset base units (USDC has 7 decimals, so 1000 = 0.0001 USDC).
-
-### Prices and what a node earns
-
-| Model | USDC per 1M tokens | Node earns per busy hour (USDC) |
-|---|---|---|
-| `qwen2.5-1.5b-instruct` | 0.10 | 0.016 |
-| `smollm2-1.7b-instruct` | 0.10 | 0.015 |
-| `llama-3.2-1b-instruct` | 0.10 | 0.020 |
-
-Earnings are speed measured on an Apple M5 laptop ([numbers](docs/JUDGES.md)) x price x 80%, one request at a time, answer tokens only.
-
-Why 0.10: it is what [Fireworks](https://docs.fireworks.ai/serverless/pricing) charges for models under 4B parameters. On 21 Dec 2026 [OpenRouter's price list](https://openrouter.ai/api/v1/models) had LFM-3 1.7B at $0.08 in and $0.20 out per 1M tokens, Ministral 3B at $0.10 for both, and Gemma 3 4B at $0.05 in and $0.10 out. Jett is in that range, not below it: LFM-3 1.7B also has a free tier there. What Jett adds is paying per call from a wallet with no signup, and letting anyone serve.
-
-### Run a node
-
-Sign in, set a payout address and create a node token on the "Run a node" page. Then:
+With an API key from your dashboard:
 
 ```bash
-./scripts/fetch-models.sh && ./scripts/llama.sh      # or any OpenAI-compatible server with the same model ids
+curl -s https://<your-jett-host>/v1/chat/completions \
+  -H "authorization: Bearer $JETT_API_KEY" -H 'content-type: application/json' \
+  -d '{"model": "qwen2.5-1.5b-instruct", "max_tokens": 200, "messages": [{"role": "user", "content": "Hello"}]}'
 ```
+
+The answer is in `choices[0].message.content`, as with OpenAI. Jett adds `jett_receipt`, and `jett_receipt.fields.charged` tells you what the call cost.
+
+Without a key, send the same request and you'll get a `402` with a `PAYMENT-REQUIRED` header. A client like [`examples/pay.mjs`](examples/pay.mjs), built on `@x402/fetch` and `@x402/stellar`, pays it and sends the request again for you. `GET /v1/models` lists the models, their prices and how many nodes are serving each one right now.
+
+Everything else is in [docs/API.md](docs/API.md): top-ups, balances, receipts, every error code, and the protocol nodes speak. If you're an AI agent, [AGENTS.md](AGENTS.md) is the short version.
+
+## Run a node
+
+Sign in to the web app. On the "Run a node" page, set the Stellar address you want to be paid at and create a node token. If you don't have a wallet yet, the page can make a testnet one for you. Then download the models and start the model server:
 
 ```bash
-JETT_COORDINATOR=wss://<host>/node JETT_LOCAL=http://127.0.0.1:8080 JETT_NODE_TOKEN=<token> ./target/release/jett-node
+./scripts/fetch-models.sh && ./scripts/llama.sh
 ```
 
-`JETT_MODELS` (comma separated) narrows what it offers. `JETT_CAPACITY` is 1 to 64, default 1, over all models. Earnings go to the account that created the token.
+Any OpenAI-compatible server works, as long as it uses the same model names. Then start the node and point it at the coordinator:
 
-### Configuration
+```bash
+JETT_COORDINATOR=wss://<your-jett-host>/node JETT_LOCAL=http://127.0.0.1:8080 \
+  JETT_NODE_TOKEN=<your token> ./target/release/jett-node
+```
 
-Everything is in [.env.example](.env.example), grouped by who reads it. The coordinator also takes:
+The node only makes outgoing connections, so you don't need to open any ports. Set `JETT_MODELS` (a comma-separated list) to offer only some models. Set `JETT_CAPACITY` (1 to 64, default 1) to take more than one job at a time. Whatever the node earns goes to the account that created the token.
 
-| Variable | Default | Meaning |
+## Models, prices and what a node earns
+
+The coordinator only sells what's listed in [`models.json`](models.json). Each download there is pinned to an exact version and checked against its SHA-256. To add a model, add an entry and run `./scripts/fetch-models.sh`.
+
+| Model | Download size (Q4_K_M) | Licence | Price, USDC per 1M tokens | A busy node earns per hour |
+|---|---|---|---|---|
+| `qwen2.5-1.5b-instruct` | 1.1 GB | Apache 2.0 | 0.10 | 0.016 USDC |
+| `smollm2-1.7b-instruct` | 1.1 GB | Apache 2.0 | 0.10 | 0.015 USDC |
+| `llama-3.2-1b-instruct` | 0.8 GB | Llama 3.2 Community | 0.10 | 0.020 USDC |
+
+In `models.json`, prices are written in USDC's smallest unit per 1,000 tokens. USDC has 7 decimal places, so `1000` there means 0.0001 USDC per 1,000 tokens, or 0.10 per million.
+
+We picked 0.10 because that's what [Fireworks](https://docs.fireworks.ai/serverless/pricing) charges for models under 4 billion parameters. On 21 December 2026, [OpenRouter's price list](https://openrouter.ai/api/v1/models) had LFM-3 1.7B at $0.08 in and $0.20 out per million tokens, and Ministral 3B at $0.10 both ways. Gemma 3 4B was cheaper still, at $0.05 in and $0.10 out, and LFM-3 1.7B also has a free tier there. So Jett isn't cheaper than the hosted APIs, and we don't claim it is. What it offers is paying per call from a wallet, with no signup, and letting anyone serve.
+
+The earnings column is honest arithmetic. It's the speed we measured on an Apple M5 laptop ([details](docs/JUDGES.md)), times the price, times the node's 80% share, for one request at a time and counting answer tokens only. It's very little money. Running a node makes sense on a machine that's on anyway, and bigger models would pay more.
+
+## Configuration
+
+Every setting is in [.env.example](.env.example), grouped by which part of Jett reads it, with a comment on each. The coordinator also takes a few settings you'll rarely need to change:
+
+| Variable | Default | What it does |
 |---|---|---|
-| `JETT_CATALOG` / `JETT_MODELS_DIR` | `models.json` / `models` | Model catalog, and where the tokenizers are. |
-| `JETT_JOB_TIMEOUT_SECS` | `120` | Per-attempt job timeout, sent to nodes with each job. |
-| `JETT_ADDR` | `127.0.0.1:8787` | Bind address. Plain HTTP: put TLS in front of any public bind. |
+| `JETT_CATALOG` | `models.json` | The model catalog. |
+| `JETT_MODELS_DIR` | `models` | Where the tokenizer files are. |
+| `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. |
+| `JETT_ADDR` | `127.0.0.1:8787` | Where the coordinator listens. It speaks plain HTTP, so put a TLS proxy in front of it on any public address. |
 
-Deploying on a VPS with Docker and automatic HTTPS: [docs/DEPLOY.md](docs/DEPLOY.md).
+To run Jett on a server, with Docker and automatic HTTPS, follow [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## On-chain evidence
 
-Network: Stellar testnet. Asset: testnet USDC, contract `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`. Top-up, per-call and payout transactions: [docs/onchain.md](docs/onchain.md). *(Empty until the first real run is recorded.)*
+Everything runs on Stellar testnet, using testnet USDC (contract `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`). We'll list the treasury account and the hashes of real top-ups, calls and payouts in [docs/onchain.md](docs/onchain.md). That page is empty for now, because we haven't done the first real run yet.
 
-## What's unfinished
+## What isn't finished
 
-Not ready for real money:
+We'd rather you hear the gaps from us. Jett isn't ready for real money yet.
 
-- **Nothing has run on testnet yet**: no top-up, paid call or payout. See [docs/onchain.md](docs/onchain.md).
-- **Custodial pieces.** Credit balances live in Jett's database and the treasury holds the money until payouts run. Wallets the web app generates for contributors are custodial until exported. On mainnet that is a legal question as well as a technical one.
-- **Payouts are a script the operator runs**, not automatic.
-- **No proof a node ran the model it claims.** Receipts bind the request and response hashes, but nothing verifies inference. Canary checks are planned.
-- **Centralized coordinator.** It sees every prompt and answer, signs receipts and decides who is credited.
-- **Top-ups whose settlement outcome is unknown (424)** are not credited automatically; an operator checks the transaction and credits it by hand.
-- **Routing state and the x402 replay guard are in memory.** A restart forgets connected nodes (they reconnect).
-- **The node runs on the host**, not in a hardened container. Moving it to its own repository comes later.
-- **No streaming.**
+Nothing has run on Stellar testnet yet. Every payment path is tested, but against stand-ins, so there are no real transactions to show.
+
+Jett holds people's money. Credit balances live in our database, and the money sits in the treasury until payouts run. The testnet wallets the web app can create for contributors are also held by Jett until their owner exports the key. On mainnet that would be a legal question as well as a technical one.
+
+Payouts don't happen on their own. Someone has to run the payout script.
+
+We can't prove a node ran the model it says it did. Receipts record a hash of the request and of the answer's text (tool calls aren't covered), but nothing checks the inference itself. We plan to add spot checks with known prompts.
+
+The coordinator is central. It sees every prompt and answer, signs the receipts, and decides who gets credited.
+
+If a top-up's payment outcome is unknown (the API returns `424`), it isn't credited on its own. An operator has to check the transaction on Stellar and add the credit by hand.
+
+The list of connected nodes, and the record of payments already used, are kept in memory. After a restart, nodes reconnect on their own.
+
+The node runs straight on the contributor's machine, not in a locked-down container. We plan to move it to its own repository with a hardened setup.
+
+Answers aren't streamed. You get the whole answer at once.
 
 ## Development
 
 ```bash
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+```
+
+```bash
 cd web && npm run lint && npx next typegen && npx tsc --noEmit && npm test && npm run build
 ```
 
-The tests need a Postgres server they can create databases on: `JETT_TEST_DATABASE_URL` (default `postgres://postgres@127.0.0.1:54329/postgres`). A stand-in facilitator, a stand-in Horizon and test nodes, all only in test files, cover the paywall, credit, top-up, replay, retry, timeout, routing, billing and payout paths. To check every catalog model through a real node and `llama-server`, start `./scripts/llama.sh`, then:
+The tests need a Postgres server they're allowed to create databases on. Set `JETT_TEST_DATABASE_URL`, or leave it unset to use `postgres://postgres@127.0.0.1:54329/postgres`.
+
+The tests use a fake facilitator, a fake Stellar network and fake nodes, all defined in the test files. They cover payments, credit, top-ups, replayed payments, retries, timeouts, routing, billing and payouts.
+
+To check every model through a real node and `llama-server`, start `./scripts/llama.sh`, then run:
 
 ```bash
 cargo build && JETT_LOCAL=http://127.0.0.1:8080 cargo test real_models -- --ignored --nocapture
 ```
 
-Docs: [architecture](docs/ARCHITECTURE.md) · [API](docs/API.md) · [deploy](docs/DEPLOY.md) · [on-chain evidence](docs/onchain.md) · [judge Q&A](docs/JUDGES.md) · [for agents](AGENTS.md)
+## What's where
+
+| Path | What it is |
+|---|---|
+| `crates/jett-coordinator` | The coordinator (Rust): API, payments, credit, routing, receipts. |
+| `crates/jett-node` | The program contributors run next to `llama-server`. |
+| `crates/jett-proto` | The messages the coordinator and nodes send each other. |
+| `web/` | The web app (Next.js), and the payout script in `web/scripts`. |
+| `db/migrations` | The database schema. The coordinator applies it when it starts. |
+| `models.json` | The models for sale, with their prices. |
+| `scripts/` | Model downloads, the model server, and the demo. |
+| `examples/` | Small clients: pay per call, top up, check a receipt. |
+
+More reading: [architecture](docs/ARCHITECTURE.md), [API](docs/API.md), [deploying](docs/DEPLOY.md), [on-chain evidence](docs/onchain.md), [questions judges ask](docs/JUDGES.md) and [for agents](AGENTS.md).
