@@ -1,7 +1,9 @@
-// Settings the web app needs. All come from the environment (see ../.env.example); none are built in.
+// Settings the web app needs, from the environment (see ../.env.example) or the testnet defaults.
+import { setting } from "./defaults.mjs";
+
 function need(name: string): string {
-  const v = process.env[name];
-  if (!v) throw new Error(`set ${name} (see .env.example)`);
+  const v = setting(name);
+  if (!v) throw new Error(`set ${name} (see .env.example and README.md)`);
   return v;
 }
 

@@ -2,8 +2,8 @@
 //
 //   cd web && node --env-file=../.env scripts/payout.mjs [--dry-run]
 //
-// Needs DATABASE_URL, STELLAR_SECRET (the key of JETT_PAY_TO, the treasury), JETT_PAY_TO, JETT_NETWORK,
-// JETT_ASSET, JETT_PAYOUT_ASSET, STELLAR_HORIZON_URL and JETT_PAYOUT_MIN. The secret is read from the environment only.
+// Needs DATABASE_URL, JETT_PAY_TO (the treasury) and STELLAR_SECRET (its key, read from the environment only).
+// JETT_NETWORK, JETT_ASSET, JETT_PAYOUT_ASSET, STELLAR_HORIZON_URL and JETT_PAYOUT_MIN default to testnet values.
 //
 // Never pays twice: each transaction has a time limit and its hash is saved as `pending` before it
 // is sent. A later run marks a pending hash `sent` if it is on the network, or `failed` once its
@@ -12,6 +12,7 @@ import pg from "pg";
 import {
   Asset, BASE_FEE, Horizon, Keypair, Networks, NotFoundError, Operation, StrKey, TransactionBuilder,
 } from "@stellar/stellar-sdk";
+import { setting } from "../lib/defaults.mjs";
 
 const TX_SECONDS = 300;
 const MAX_PAYMENTS = 100; // Stellar's limit of operations per transaction
@@ -19,7 +20,7 @@ const MAX_PAYMENTS = 100; // Stellar's limit of operations per transaction
 const BAD_DESTINATION = new Set(["op_no_destination", "op_no_trust", "op_not_authorized", "op_line_full"]);
 const LOCK = 7_340_221; // pg advisory lock id for payout runs
 
-const env = (k) => process.env[k] || fail(`set ${k}`);
+const env = (k) => setting(k) || fail(`set ${k}`);
 function fail(msg) {
   console.error(`error: ${msg}`);
   process.exit(1);

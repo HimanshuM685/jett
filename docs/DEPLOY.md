@@ -86,7 +86,7 @@ cp .env.example .env && chmod 600 .env
 nano .env
 ```
 
-Fill in every empty value; `.env.example` says how to generate each. `JETT_PAY_TO` is the treasury's `G...` address.
+Fill in the eight blanks (the file says where each value comes from), then uncomment `JETT_DOMAIN` and set it to your hostname. `JETT_PAY_TO` is the treasury's `G...` address.
 
 Save `JETT_SIGNING_KEY` and `JETT_WALLET_KEY` somewhere safe. Losing the signing key means past receipts no longer verify; losing the wallet key loses any testnet wallets the web app generated for contributors.
 
@@ -124,7 +124,7 @@ docker compose --profile node up -d --build
 docker compose logs -f node
 ```
 
-Set `JETT_NODE_TOKEN` in `.env` first, and `JETT_CAPACITY` for more than 1 job at a time. `JETT_MODELS` limits which models this node offers.
+Uncomment and set `JETT_NODE_TOKEN` in `.env` first. Add `JETT_CAPACITY` for more than 1 job at a time. `JETT_MODELS` limits which models this node offers.
 
 ### B. On any other machine (the intended case)
 
@@ -174,7 +174,7 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 |---|---|
 | Caddy cannot get a certificate | DNS not pointing at the VM yet, or port 80/443 blocked. Re-check step 2 (both layers) and step 3. `docker compose logs caddy`. |
 | `curl` to the domain times out | Oracle security list or on-host iptables is missing the rule. |
-| Coordinator exits at start with `error: set JETT_...` | `.env` is missing that value. See the required block in `.env.example`. |
+| Coordinator exits at start with `error: set JETT_...` | `.env` is missing that value. See `.env.example`, or "Configuration" in the README if you changed `JETT_NETWORK`. |
 | Coordinator exits with `run scripts/fetch-models.sh` | A tokenizer from `models.json` is not in `models/`. |
 | Node logs `coordinator refused the node: HTTP 403` | The token's owner has no valid payout address. Set one on the contributor page. |
 | Node logs `coordinator refused the node: HTTP 401` | Token unknown or revoked. Create a new one. |

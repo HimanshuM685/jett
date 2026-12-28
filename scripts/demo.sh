@@ -13,13 +13,12 @@ cd "$(dirname "$0")/.."
 PROMPT="${1:?usage: ./scripts/demo.sh \"your question\"}"
 [ -f .env ] || { echo "no .env: copy .env.example and fill it in" >&2; exit 1; }
 set -a; . ./.env; set +a
-for v in DATABASE_URL JETT_SIGNING_KEY JETT_PAY_TO JETT_NETWORK JETT_ASSET JETT_PAYOUT_ASSET \
-         JETT_FACILITATOR_URL JETT_FACILITATOR_KEY STELLAR_HORIZON_URL JETT_PAYOUT_MIN; do
+for v in DATABASE_URL JETT_SIGNING_KEY JETT_PAY_TO JETT_FACILITATOR_KEY; do
   [ -n "${!v:-}" ] || { echo "set $v in .env (see .env.example)" >&2; exit 1; }
 done
 export JETT_ADDR="${JETT_ADDR:-127.0.0.1:8787}" LLAMA_PORT="${LLAMA_PORT:-8080}"
 export JETT_URL="http://${JETT_ADDR}" JETT_LOCAL="http://127.0.0.1:${LLAMA_PORT}"
-export JETT_PUBLIC_URL="${JETT_PUBLIC_URL:-$JETT_URL}"
+export JETT_PUBLIC_URL="${JETT_PUBLIC_URL:-$JETT_URL}" JETT_NETWORK="${JETT_NETWORK:-stellar:testnet}"
 PAYER="${STELLAR_IDENTITY:-agent-1}"
 SECRET="${STELLAR_SECRET:-$(stellar keys secret "$PAYER" 2>/dev/null || true)}"
 [ -n "$SECRET" ] || { echo "No STELLAR_SECRET and no stellar identity '$PAYER'. See examples/README.md" >&2; exit 1; }

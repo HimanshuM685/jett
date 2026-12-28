@@ -85,11 +85,13 @@ async function setup() {
   await new Promise((r) => h.server.listen(0, "127.0.0.1", r));
   const run = (...args) => new Promise((resolve) => {
     execFile(process.execPath, [new URL("./payout.mjs", import.meta.url).pathname, ...args], {
-      env: { ...process.env, DATABASE_URL: url, STELLAR_SECRET: treasury.secret(), JETT_PAY_TO: treasury.publicKey(), JETT_NETWORK: "stellar:testnet",
+      env: { ...process.env, DATABASE_URL: url, STELLAR_SECRET: treasury.secret(), JETT_PAY_TO: treasury.publicKey(), JETT_NETWORK: "",
         JETT_PAYOUT_ASSET: `USDC:${ISSUER}`, JETT_ASSET: new Asset("USDC", ISSUER).contractId(Networks.TESTNET), STELLAR_HORIZON_URL: `http://127.0.0.1:${h.server.address().port}`,
-        JETT_PAYOUT_MIN: "1000000",
+        JETT_PAYOUT_MIN: "", // unset, like the network: the testnet defaults apply
         ...(args.includes("--wrong-key") ? { STELLAR_SECRET: Keypair.random().secret() } : {}),
-        ...(args.includes("--wrong-asset") ? { JETT_ASSET: new Asset("EURC", ISSUER).contractId(Networks.TESTNET) } : {}) },
+        ...(args.includes("--wrong-asset") ? { JETT_ASSET: new Asset("EURC", ISSUER).contractId(Networks.TESTNET) } : {}),
+        ...(args.includes("--no-asset") ? { JETT_ASSET: "", JETT_PAYOUT_ASSET: "" } : {}),
+        ...(args.includes("--pubnet") ? { JETT_NETWORK: "stellar:pubnet" } : {}) },
     }, (err, stdout, stderr) => resolve({ code: err?.code ?? 0, out: stdout + stderr }));
   });
   const owed = async () => Object.fromEntries((await db.query(
@@ -162,6 +164,18 @@ test("refuses to pay in a token other than the one callers pay in", async () => 
     const r = await t.run("--wrong-asset");
     assert.notEqual(r.code, 0);
     assert.match(r.out, /not the token in JETT_ASSET/);
+    assert.equal(t.h.sent.length, 0);
+  } finally { await t.done(); }
+});
+
+test("the token defaults to USDC on testnet and must be given on any other network", async () => {
+  const t = await setup();
+  try {
+    const testnet = await t.run("--no-asset", "--dry-run");
+    assert.equal(testnet.code, 0, testnet.out);
+    const pubnet = await t.run("--no-asset", "--pubnet");
+    assert.notEqual(pubnet.code, 0);
+    assert.match(pubnet.out, /set JETT_PAYOUT_ASSET/);
     assert.equal(t.h.sent.length, 0);
   } finally { await t.done(); }
 });

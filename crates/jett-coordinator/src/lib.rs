@@ -60,6 +60,11 @@ const FORWARDED_FIELDS: [&str; 14] = [
     "tool_choice",
     "parallel_tool_calls",
 ];
+
+const TESTNET: &str = "stellar:testnet";
+/// USDC's own address on testnet, which x402 payment terms name.
+const TESTNET_USDC: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+
 #[derive(Clone)]
 pub struct PayCfg {
     /// Stellar account that receives payments (G...).
@@ -99,13 +104,32 @@ impl Config {
         let key = need("JETT_SIGNING_KEY", "64 hex chars, `openssl rand -hex 32`")?;
         let key =
             SigningKey::from_bytes(&unhex32(&key).ok_or("JETT_SIGNING_KEY must be 64 hex chars")?);
+        // On testnet the rest has defaults (web/lib/defaults.mjs has the same ones). On any other
+        // network it must be given, so real money never meets a testnet default.
+        let network = get("JETT_NETWORK").unwrap_or(TESTNET.into());
+        let or_testnet = |k: &str, what: &str, default: &str| match get(k) {
+            None if network == TESTNET => Ok(default.into()),
+            _ => need(k, what),
+        };
         let pay = PayCfg {
             pay_to: need("JETT_PAY_TO", "Stellar G... address that receives payments")?,
-            network: need("JETT_NETWORK", "for example stellar:testnet")?,
-            asset: need("JETT_ASSET", "C... contract of the token callers pay in")?,
-            facilitator_url: need("JETT_FACILITATOR_URL", "x402 facilitator")?,
+            asset: or_testnet(
+                "JETT_ASSET",
+                "C... address of the token callers pay in",
+                TESTNET_USDC,
+            )?,
+            facilitator_url: or_testnet(
+                "JETT_FACILITATOR_URL",
+                "x402 facilitator",
+                "https://channels.openzeppelin.com/x402/testnet",
+            )?,
             facilitator_key: need("JETT_FACILITATOR_KEY", "API key for the facilitator")?,
-            public_url: need("JETT_PUBLIC_URL", "base URL callers use")?,
+            public_url: or_testnet(
+                "JETT_PUBLIC_URL",
+                "base URL callers use",
+                "http://127.0.0.1:8787",
+            )?,
+            network,
         };
         if !matches!(pay.pay_to.parse(), Ok(ScAddress::Account(_))) {
             return Err("JETT_PAY_TO is not a Stellar G... address".into());
@@ -1108,34 +1132,45 @@ mod tests {
             ("DATABASE_URL", "postgres://localhost/jett"),
             ("JETT_SIGNING_KEY", &key),
             ("JETT_PAY_TO", g),
-            ("JETT_NETWORK", "stellar:testnet"),
-            ("JETT_ASSET", CONTRACT),
-            ("JETT_FACILITATOR_URL", "http://f"),
             ("JETT_FACILITATOR_KEY", "k"),
+            ("JETT_ASSET", TESTNET_USDC),
+            ("JETT_FACILITATOR_URL", "http://f"),
             ("JETT_PUBLIC_URL", "http://j"),
             ("JETT_CATALOG", "/no/such/catalog.json"),
         ];
-        let load = |skip: &str, empty: &str| {
+        let load = |network: &str, skip: &str, empty: &str| {
             let get = |k: &str| {
+                if k == "JETT_NETWORK" {
+                    return Some(network.to_string());
+                }
                 let (_, v) = all.iter().find(|(n, _)| *n == k && k != skip)?;
                 Some(if k == empty { "" } else { v }.to_string())
             };
             Config::from_lookup(get).err().unwrap()
         };
-        for (k, _) in &all[..8] {
-            assert!(load(k, "").contains(&format!("set {k}")), "{k}");
-            assert!(load("", k).contains(&format!("set {k}")), "{k} empty");
+        // once the settings are fine, the next thing it needs is the catalog
+        let fine = |e: String| e.contains("/no/such/catalog.json");
+        for (i, (k, _)) in all[..7].iter().enumerate() {
+            for (skip, empty) in [(*k, ""), ("", *k)] {
+                let missing = format!("set {k} ");
+                assert!(
+                    load("stellar:pubnet", skip, empty).contains(&missing),
+                    "{k}"
+                );
+                for testnet in ["stellar:testnet", ""] {
+                    let e = load(testnet, skip, empty);
+                    // the first four are always needed; the others have testnet defaults
+                    assert!(if i < 4 { e.contains(&missing) } else { fine(e) }, "{k}");
+                }
+            }
         }
-        // everything set: the next thing it needs is the catalog
-        assert!(load("", "").contains("/no/such/catalog.json"));
+        assert!(fine(load("stellar:pubnet", "", "")));
     }
-
-    const CONTRACT: &str = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 
     #[test]
     fn payout_address_needs_a_valid_checksum() {
         assert!(
-            !valid_payout(CONTRACT),
+            !valid_payout(TESTNET_USDC),
             "classic payments cannot reach a C... address"
         );
         assert!(valid_payout(

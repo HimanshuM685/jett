@@ -104,7 +104,7 @@ You'll need:
 - about 3 GB of disk for the models
 - a facilitator API key and testnet wallets holding some USDC. [examples/README.md](examples/README.md) shows how to make and fund them.
 
-Copy the settings file and fill it in. Each value has a comment saying what it is and how to make it.
+Copy the settings file and fill it in. There are eight blanks, each with a comment saying where the value comes from. The demo script needs only `DATABASE_URL`, `JETT_PAY_TO`, `JETT_FACILITATOR_KEY` and `JETT_SIGNING_KEY`; the web app needs the rest.
 
 ```bash
 cp .env.example .env
@@ -185,14 +185,23 @@ The earnings column is honest arithmetic. It's the speed we measured on an Apple
 
 ## Configuration
 
-Every setting is in [.env.example](.env.example), grouped by which part of Jett reads it, with a comment on each. The coordinator also takes a few settings you'll rarely need to change:
+[.env.example](.env.example) lists what you have to fill in. Everything else has a default, and you can set any of these in `.env` to change it:
 
 | Variable | Default | What it does |
 |---|---|---|
+| `JETT_NODE_SHARE` | `80` | Percent of each call's charge that goes to the node. Jett keeps the rest. |
+| `JETT_PAYOUT_MIN` | `1000000` | Pay a contributor once they're owed this much, in USDC's smallest unit (0.1 USDC). |
+| `JETT_CAPACITY` | `1` | How many requests a node takes at once. |
+| `JETT_MODELS` | everything the model server lists | Which models a node offers, separated by commas. |
+| `LLAMA_PORT` | `8080` | Port for `scripts/llama.sh`. |
+| `JETT_PUBLIC_URL` | `http://127.0.0.1:8787` | The coordinator's address as callers and nodes see it. Docker Compose sets it from `JETT_DOMAIN`. |
+| `JETT_COORDINATOR_URL` | `http://127.0.0.1:8787` | The coordinator's address as the web app reaches it. Docker Compose sets it. |
 | `JETT_CATALOG` | `models.json` | The model catalog. |
 | `JETT_MODELS_DIR` | `models` | Where the tokenizer files are. |
 | `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. |
 | `JETT_ADDR` | `127.0.0.1:8787` | Where the coordinator listens. It speaks plain HTTP, so put a TLS proxy in front of it on any public address. |
+
+Jett runs on Stellar testnet and takes testnet USDC unless you say otherwise. To use another network, set `JETT_NETWORK` (for example `stellar:pubnet`). The testnet defaults then switch off, so you also have to set `JETT_PAYOUT_ASSET` (the token as `CODE:ISSUER`), `JETT_ASSET` (the same token's `C...` address), `STELLAR_HORIZON_URL`, `JETT_FACILITATOR_URL`, `JETT_PUBLIC_URL`, `JETT_COORDINATOR_URL` and `JETT_PAYOUT_MIN`.
 
 To run Jett on a server, with Docker and automatic HTTPS, follow [docs/DEPLOY.md](docs/DEPLOY.md).
 
