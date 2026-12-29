@@ -102,7 +102,7 @@ Buys credit for the account that owns the API key: `Authorization: Bearer jett_s
 
 ## `WS /node`: node protocol
 
-For people writing their own node; `jett-node` implements it.
+For people writing their own node; [jett-node](https://github.com/HimanshuM685/jett-node) implements it.
 
 1. Connect with header `Authorization: Bearer <node token>` (from the contributor page). Unknown or revoked token: HTTP 401. Owner has no valid `G...` payout address: HTTP 403. Earnings go to that owner.
 2. Within 10 seconds send one text frame: `{"models":["qwen2.5-1.5b-instruct"],"capacity":2}` (`capacity` 1 to 64 over all models, at least one model from the coordinator's catalog, others are ignored). Otherwise the coordinator drops the socket.

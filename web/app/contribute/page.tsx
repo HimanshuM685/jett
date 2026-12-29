@@ -69,13 +69,17 @@ export default async function Contribute() {
 
       <section className="flex flex-col gap-2">
         <h2>3. Start the node</h2>
-        <p className="text-sm opacity-80">From a clone of the Jett repository, with Rust and llama.cpp installed:</p>
-        <pre className="overflow-x-auto rounded-md bg-black/5 p-4 text-sm dark:bg-white/10">{`./scripts/fetch-models.sh
+        <p className="text-sm opacity-80">
+          With Rust and llama.cpp installed. The{" "}
+          <a href="https://github.com/HimanshuM685/jett-node#readme">jett-node README</a> also covers Docker.
+        </p>
+        <pre className="overflow-x-auto rounded-md bg-black/5 p-4 text-sm dark:bg-white/10">{`git clone https://github.com/HimanshuM685/jett-node && cd jett-node
+./scripts/fetch-models.sh
 ./scripts/llama.sh &
 JETT_COORDINATOR=${ws} \\
 JETT_LOCAL=http://127.0.0.1:8080 \\
 JETT_NODE_TOKEN=<your node token> \\
-cargo run --release -p jett-node`}</pre>
+cargo run --release`}</pre>
       </section>
 
       <section className="flex flex-col gap-2">

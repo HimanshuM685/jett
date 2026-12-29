@@ -52,7 +52,8 @@ impl Catalog {
         let json = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
         Self::parse(&json, |id| {
             let p = models_dir.join(format!("{id}.tokenizer.json"));
-            fs::read(&p).map_err(|e| format!("{}: {e} (run scripts/fetch-models.sh)", p.display()))
+            fs::read(&p)
+                .map_err(|e| format!("{}: {e} (run scripts/fetch-tokenizers.sh)", p.display()))
         })
     }
 

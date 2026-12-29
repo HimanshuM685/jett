@@ -6,6 +6,7 @@
 #
 #   ./scripts/demo.sh "your question"     (needs .env, see .env.example, and funded wallets)
 #
+# The node is its own repository, jett-node: clone it next to this one, or set JETT_NODE_DIR.
 # Only starts and stops the processes it launches itself.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,6 +20,8 @@ done
 export JETT_ADDR="${JETT_ADDR:-127.0.0.1:8787}" LLAMA_PORT="${LLAMA_PORT:-8080}"
 export JETT_URL="http://${JETT_ADDR}" JETT_LOCAL="http://127.0.0.1:${LLAMA_PORT}"
 export JETT_PUBLIC_URL="${JETT_PUBLIC_URL:-$JETT_URL}" JETT_NETWORK="${JETT_NETWORK:-stellar:testnet}"
+NODE_DIR="${JETT_NODE_DIR:-../jett-node}"
+[ -x "$NODE_DIR/scripts/llama.sh" ] || { echo "no node in $NODE_DIR: git clone https://github.com/HimanshuM685/jett-node $NODE_DIR" >&2; exit 1; }
 PAYER="${STELLAR_IDENTITY:-agent-1}"
 SECRET="${STELLAR_SECRET:-$(stellar keys secret "$PAYER" 2>/dev/null || true)}"
 [ -n "$SECRET" ] || { echo "No STELLAR_SECRET and no stellar identity '$PAYER'. See examples/README.md" >&2; exit 1; }
@@ -40,12 +43,14 @@ ready() {
 }
 
 command -v cargo >/dev/null || { echo "cargo not found (install Rust)" >&2; exit 1; }
-./scripts/fetch-models.sh
+./scripts/fetch-tokenizers.sh
+"$NODE_DIR/scripts/fetch-models.sh"
 cargo build --release --quiet
+(cd "$NODE_DIR" && cargo build --release --quiet)
 (cd examples && npm ci --silent)
 (cd web && npm ci --silent)
 
-./scripts/llama.sh >"$LOGS/llama.log" 2>&1 & PIDS+=($!)
+"$NODE_DIR/scripts/llama.sh" >"$LOGS/llama.log" 2>&1 & PIDS+=($!)
 ready "llama-server (is port $LLAMA_PORT in use?)" $! "$LOGS/llama.log" curl -sf "$JETT_LOCAL/v1/models"
 ./target/release/jett-coordinator >"$LOGS/coordinator.log" 2>&1 & PIDS+=($!)
 ready coordinator $! "$LOGS/coordinator.log" curl -sf "$JETT_URL/pubkey"
@@ -63,7 +68,7 @@ read -r API_KEY NODE_TOKEN < <(cd web && node --input-type=module -e '
   await db.end(); console.log(key, tok);' "$PAYOUT")
 
 JETT_NODE_TOKEN="$NODE_TOKEN" JETT_COORDINATOR="ws://${JETT_ADDR}/node" \
-  ./target/release/jett-node >"$LOGS/node.log" 2>&1 & PIDS+=($!)
+  "$NODE_DIR/target/release/jett-node" >"$LOGS/node.log" 2>&1 & PIDS+=($!)
 ready node $! "$LOGS/node.log" grep -q joined "$LOGS/coordinator.log"
 echo "coordinator up, receipt pubkey: $(curl -s "$JETT_URL/pubkey")"
 

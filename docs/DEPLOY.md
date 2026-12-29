@@ -59,7 +59,7 @@ docker compose version      # confirm the compose plugin is present
 
 ```bash
 git clone <your jett repo url> jett && cd jett
-./scripts/fetch-models.sh tokenizers      # the coordinator counts tokens with them
+./scripts/fetch-tokenizers.sh             # the coordinator counts tokens with them
 ```
 
 Set your prices in `models.json` (`price_per_1k_tokens`, in USDC base units: `1000` is 0.0001 USDC per 1000 reserved tokens).
@@ -134,34 +134,22 @@ Open `https://jett.example.com`, sign in with Google, and check the dashboard lo
 
 Sign in, set a payout address (connect Freighter, paste one, or let Jett create a testnet wallet) and create a node token on the "Run a node" page. The node is refused until the payout address is set.
 
-### A. On the same VM (optional)
+The node is a separate repository, [jett-node](https://github.com/HimanshuM685/jett-node). It can run on any machine, which is the intended case, or on this same VM if there's room. It only makes outbound connections, so NAT and home routers need no changes. With Docker, the model server included:
 
 ```bash
-./scripts/fetch-models.sh                 # all models in models.json, about 3 GB
-docker compose --profile node up -d --build
+git clone https://github.com/HimanshuM685/jett-node && cd jett-node
+./scripts/fetch-models.sh                 # all models in its models.json, about 3 GB
+cp .env.example .env && chmod 600 .env
+nano .env                                 # JETT_COORDINATOR=wss://jett.example.com/node and JETT_NODE_TOKEN
+docker compose up -d --build
 docker compose logs -f node
 ```
 
-Uncomment and set `JETT_NODE_TOKEN` in `.env` first. Add `JETT_CAPACITY` for more than 1 job at a time. `JETT_MODELS` limits which models this node offers.
-
-### B. On any other machine (the intended case)
-
-On a machine that runs an OpenAI-compatible server whose model ids match the coordinator's `GET /v1/models`. From a clone, `./scripts/fetch-models.sh && ./scripts/llama.sh` serves them all on port 8080:
-
-```bash
-docker build --target node -t jett-node https://<your jett repo url>   # or build from a clone
-docker run -d --restart unless-stopped --name jett-node --network host \
-  -e JETT_COORDINATOR=wss://jett.example.com/node \
-  -e JETT_NODE_TOKEN=<node token> \
-  -e JETT_LOCAL=http://127.0.0.1:8080 \
-  jett-node
-```
-
-Without Docker: `cargo build --release` and run `target/release/jett-node` with the same environment variables. The node only makes outbound connections, so NAT and home routers need no changes.
+Its [README](https://github.com/HimanshuM685/jett-node#readme) covers running it without Docker, using your own model server, choosing models and taking more than one job at a time.
 
 A node token belongs to one account: its earnings go there. Anyone holding it can serve as that account's node and read the prompts routed to it, so revoke it on the contributor page if it leaks.
 
-Check it joined: `docker compose logs app | grep joined`, then repeat the chat request from step 8. A 200 response with a `jett_receipt` means the full path works.
+Check it joined: on the server, in the `jett` folder, `docker compose logs app | grep joined`, then repeat the chat request from step 8. A 200 response with a `jett_receipt` means the full path works.
 
 ## 11. Verify a receipt
 
@@ -177,7 +165,7 @@ See [API.md](API.md#receipt). The key to check against is whatever `GET /pubkey`
 | Stop | `docker compose down` (keeps certificates; data is in Neon) |
 | Pay nodes | From a machine with the treasury's Stellar identity and a clone with `.env`: `cd web && npm ci && STELLAR_SECRET="$(stellar keys secret jett-admin)" npm run payout -- --dry-run`, then without `--dry-run`. Safe to rerun at any time. |
 | Credit a top-up stuck at 424 | Find `TOP-UP OUTCOME UNKNOWN` in the `app` log, check the hash on stellar.expert, and if it landed insert it into `topups` and add it to `accounts.balance` in one transaction. |
-| Change prices or add a model | edit `models.json`, run `./scripts/fetch-models.sh` (add `tokenizers` on a coordinator-only host), then `docker compose restart app` |
+| Change prices or add a model | edit `models.json`, run `./scripts/fetch-tokenizers.sh`, then `docker compose restart app`. Nodes need a new model in jett-node's `models.json` too, with the same `id` and `context` |
 | Change payment account | edit `JETT_PAY_TO` in `.env`, then `docker compose up -d` |
 | Revoke a node or API key | the owner does it on their page; it takes effect on the next connection or call |
 | Rotate signing key | change `JETT_SIGNING_KEY`; receipts issued under the old key verify only against the old public key, so record it first |
@@ -194,7 +182,7 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 | NGINX returns 502 | The container isn't up, or a port in `.env` doesn't match the NGINX config. Check `docker compose ps` and `curl 127.0.0.1:8787/pubkey`. |
 | `curl` to the domain times out | Oracle security list or on-host iptables is missing the rule. |
 | Coordinator exits at start with `error: set JETT_...` | `.env` is missing that value. See `.env.example`, or "Configuration" in the README if you changed `JETT_NETWORK`. |
-| Coordinator exits with `run scripts/fetch-models.sh` | A tokenizer from `models.json` is not in `models/`. |
+| Coordinator exits with `run scripts/fetch-tokenizers.sh` | A tokenizer from `models.json` is not in `models/`. |
 | Node logs `coordinator refused the node: HTTP 403` | The token's owner has no valid payout address. Set one on the contributor page. |
 | Node logs `coordinator refused the node: HTTP 401` | Token unknown or revoked. Create a new one. |
 | Node logs `coordinator closed the connection` | The node serves no model the coordinator sells. The coordinator log says which. |

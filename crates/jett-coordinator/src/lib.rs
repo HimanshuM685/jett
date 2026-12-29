@@ -4,6 +4,7 @@
 //! ponytail: routing state and the replay guard are in memory.
 pub mod catalog;
 pub mod db;
+pub mod proto;
 pub mod x402;
 
 use axum::{
@@ -20,7 +21,7 @@ use axum::{
 use catalog::{Catalog, Model};
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
-use jett_proto::{Hello, Job, JobResult, ToNode, MAX_RESULT_BYTES};
+use proto::{Hello, Job, JobResult, ToNode, MAX_RESULT_BYTES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;

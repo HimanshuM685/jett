@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Download every model in models.json into models/ and check its SHA-256. Skips what is there.
-#   ./scripts/fetch-models.sh             models and tokenizers (a node, or everything on one machine)
-#   ./scripts/fetch-models.sh tokenizers  only the tokenizers (all a coordinator needs)
+# Download the tokenizer of every model in models.json into models/ and check its SHA-256.
+# Skips what is there. The coordinator counts tokens with them; the models themselves live on nodes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p models
@@ -22,11 +21,9 @@ PIDS=()
 while IFS=$'\t' read -r url sum file; do
   fetch "$url" "$sum" "$file" & PIDS+=($!)
 done < <(python3 -c '
-import json, sys
+import json
 for m in json.load(open("models.json")):
     print(m["tokenizer"]["url"], m["tokenizer"]["sha256"], "models/%s.tokenizer.json" % m["id"], sep="\t")
-    if sys.argv[1:] != ["tokenizers"]:
-        print(m["gguf"]["url"], m["gguf"]["sha256"], "models/%s.gguf" % m["id"], sep="\t")
-' "$@")
+')
 bad=0; for p in "${PIDS[@]}"; do wait "$p" || bad=1; done
 exit $bad

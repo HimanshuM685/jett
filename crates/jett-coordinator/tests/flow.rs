@@ -4,8 +4,12 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signature, SigningKey, Verifier};
 use futures_util::{SinkExt, StreamExt};
-use jett_coordinator::{catalog::Catalog, db::secret_hash, router, Config, Hub, PayCfg, S};
-use jett_proto::{Hello, JobResult, ToNode};
+use jett_coordinator::{
+    catalog::Catalog,
+    db::secret_hash,
+    proto::{Hello, JobResult, ToNode},
+    router, Config, Hub, PayCfg, S,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgPool};
@@ -1625,8 +1629,10 @@ fn bad_catalogs_are_refused() {
 }
 
 /// Every model in models.json answers through a real jett-node and llama-server.
-/// Only the facilitator is a stand-in. Start the models first (scripts/llama.sh), then:
-///   cargo build && JETT_LOCAL=http://127.0.0.1:8080 cargo test real_models -- --ignored --nocapture
+/// Only the facilitator is a stand-in. The node is its own repository, jett-node: clone it next to
+/// this one, run `cargo build` and start the models (scripts/llama.sh) there, then here:
+///   JETT_LOCAL=http://127.0.0.1:8080 cargo test real_models -- --ignored --nocapture
+/// JETT_NODE_BIN names the node program if it is somewhere else.
 #[tokio::test]
 #[ignore = "needs llama-server running with the models from models.json"]
 async fn real_models() {
@@ -1636,15 +1642,15 @@ async fn real_models() {
     let catalog = load();
     let (fu, _) = start_fac().await;
     let e = start_with(load(), &fu, 120_000).await;
-    let target = std::env::current_exe().unwrap();
-    let bin = target.ancestors().nth(2).unwrap().join("jett-node");
-    let mut node = std::process::Command::new(bin)
+    let bin = std::env::var_os("JETT_NODE_BIN")
+        .map_or(root.join("../jett-node/target/debug/jett-node"), Into::into);
+    let mut node = std::process::Command::new(&bin)
         .env("JETT_COORDINATOR", format!("ws://{}/node", e.addr))
         .env("JETT_LOCAL", &local)
         .env("JETT_NODE_TOKEN", TOKEN)
         .env_remove("JETT_MODELS")
         .spawn()
-        .expect("run `cargo build` first");
+        .unwrap_or_else(|e| panic!("{}: {e} (build jett-node first)", bin.display()));
     let check = async {
         while e.hub.node_count() == 0 {
             tokio::time::sleep(Duration::from_millis(100)).await;

@@ -40,9 +40,10 @@ The **coordinator** (`crates/jett-coordinator`) is a Rust server built on axum. 
 - `x402.rs`: the payment protocol
 - `catalog.rs`: the models, with their prices and tokenizers
 - `db.rs`: every Postgres query
+- `proto.rs`: the messages to and from nodes
 - `main.rs`: reads the settings, starts the server and the refund sweep
 
-A **node** (`crates/jett-node`) runs on a contributor's machine next to an OpenAI-compatible model server, usually `llama-server`. At start it asks that server which models it has. Then it opens a WebSocket to the coordinator, so it works behind NAT. From then on it passes each job it receives to the model server and sends back the result. It knows nothing about payments. The messages both sides send are defined in `crates/jett-proto`: JSON over WebSocket text frames.
+A **node** ([its own repository, jett-node](https://github.com/HimanshuM685/jett-node)) runs on a contributor's machine next to an OpenAI-compatible model server, usually `llama-server`. At start it asks that server which models it has. Then it opens a WebSocket to the coordinator, so it works behind NAT. From then on it passes each job it receives to the model server and sends back the result. It knows nothing about payments. The two sides send each other JSON over WebSocket text frames. [API.md](API.md#ws-node-node-protocol) describes the messages, and each repository has its own copy of the types in a `proto.rs`, with the same test pinning the JSON.
 
 The **web app** (`web/`) is a Next.js app. It handles Google sign-in through Neon Auth, top-ups with the Freighter wallet, API keys, node tokens, payout addresses and the public contributors page. For a top-up, the browser talks to a route in the web app, and that route forwards the payment to the coordinator. It proves which user is signed in with a password only the two of them share, `JETT_INTERNAL_TOKEN`. That's a plain secret, not a token on Stellar. In Docker the two run in one container, which makes a fresh one each time it starts.
 
@@ -199,7 +200,7 @@ A caller who hangs up just before the answer arrives pays nothing, even though t
 
 ## What's next
 
-- Move the node to its own repository and run it in a hardened container.
+- Run the node in a hardened container.
 - Run payouts on a schedule.
 - Spot-check nodes with known prompts at temperature 0 and compare the answers. That's a spot check, not a proof.
 - Stream answers.

@@ -1,4 +1,6 @@
 //! Wire messages between coordinator and node (JSON over WebSocket).
+//! The node has its own copy, `src/proto.rs` in the jett-node repository.
+//! Change both together; the `wire_format` test is the same in both and pins the JSON.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -43,20 +45,21 @@ pub struct JobResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[test]
-    fn roundtrip() {
-        let m = ToNode::Job(Job {
-            id: "a".into(),
-            body: serde_json::json!({"x":1}),
-            timeout_secs: Some(5),
-        });
-        let s = serde_json::to_string(&m).unwrap();
-        assert!(
-            matches!(serde_json::from_str::<ToNode>(&s).unwrap(), ToNode::Job(j) if j.id == "a")
-        );
-        let c = serde_json::to_string(&ToNode::Cancel { id: "b".into() }).unwrap();
-        assert!(
-            matches!(serde_json::from_str::<ToNode>(&c).unwrap(), ToNode::Cancel { id } if id == "b")
-        );
+    fn wire_format() {
+        fn same<T: Serialize + serde::de::DeserializeOwned>(wire: Value) {
+            let parsed: T = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+        }
+        same::<Hello>(json!({"models": ["m"], "capacity": 2}));
+        same::<ToNode>(json!({"t": "job", "id": "a", "body": {"x": 1}, "timeout_secs": 5}));
+        same::<ToNode>(json!({"t": "cancel", "id": "b"}));
+        same::<JobResult>(json!({"id": "a", "ok": true, "body": {"x": 1}}));
+        // older coordinators send no timeout
+        let old = json!({"t": "job", "id": "a", "body": {}});
+        let old = serde_json::from_value::<ToNode>(old).unwrap();
+        assert!(matches!(old, ToNode::Job(j) if j.timeout_secs.is_none()));
+        assert_eq!(MAX_RESULT_BYTES, 4 * 1024 * 1024);
     }
 }

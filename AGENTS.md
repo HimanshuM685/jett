@@ -8,4 +8,4 @@ Jett serves OpenAI-style chat completions, paid in testnet USDC on Stellar. Pay 
 4. A `424` (on a call or a top-up) means the payment may have gone through: check `x402_tx` before paying again.
 5. The answer is in `choices[0].message.content`. For x402 the settlement hash is in the `PAYMENT-RESPONSE` header. `jett_receipt` is a signed receipt, verifiable with `GET /pubkey`; `jett_receipt.fields.charged` is what the call cost.
 
-Run locally: `./scripts/demo.sh "your question"` (real models, needs `.env`, Postgres and a funded testnet wallet). Never commit a Stellar secret key, an API key or `.env`; pass the key through `STELLAR_SECRET`.
+Run locally: `./scripts/demo.sh "your question"` (real models, needs `.env`, Postgres, a funded testnet wallet and [jett-node](https://github.com/HimanshuM685/jett-node) cloned next to this repository). Never commit a Stellar secret key, an API key or `.env`; pass the key through `STELLAR_SECRET`.

@@ -11,37 +11,7 @@ services:
       JETT_PUBLIC_URL: ${JETT_PUBLIC_URL:-http://localhost:${JETT_API_PORT:-8787}}
     volumes:
       - ./models.json:/jett/models.json:ro
-      - ./models:/jett/models:ro # only the tokenizers are read: scripts/fetch-models.sh tokenizers
+      - ./models:/jett/models:ro # the tokenizers: scripts/fetch-tokenizers.sh
     ports:                      # this machine only; on a server, NGINX in front (deploy/nginx.conf) is the way in
       - 127.0.0.1:${JETT_WEB_PORT:-3000}:3000
       - 127.0.0.1:${JETT_API_PORT:-8787}:8787
-
-  # Optional: a node on the same machine, serving every model in models.json.
-  # Run scripts/fetch-models.sh first.
-  llama:
-    profiles: ["node"]
-    image: ghcr.io/ggml-org/llama.cpp:server
-    restart: unless-stopped
-    entrypoint: ["bash", "/jett/scripts/llama.sh"]
-    environment:
-      PATH: /app:/usr/local/bin:/usr/bin:/bin
-      LLAMA_HOST: 0.0.0.0
-      JETT_CAPACITY: ${JETT_CAPACITY:-1}
-    volumes:
-      - ./scripts/llama.sh:/jett/scripts/llama.sh:ro
-      - ./models.json:/jett/models.json:ro
-      - ./models:/jett/models:ro
-
-  node:
-    profiles: ["node"]
-    build: { context: ., target: node }
-    restart: unless-stopped
-    init: true
-    depends_on: [llama, app]
-    environment:                # only what a node needs: it never sees signing or facilitator keys
-      JETT_NODE_TOKEN: ${JETT_NODE_TOKEN:-}
-      JETT_MODELS: ${JETT_MODELS:-}
-      JETT_CAPACITY: ${JETT_CAPACITY:-1}
-      JETT_COORDINATOR: ws://app:8787/node
-      JETT_LOCAL: http://llama:8080
-
