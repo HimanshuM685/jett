@@ -2,39 +2,46 @@
 //
 //   cd web && node --env-file=../.env scripts/payout.mjs [--dry-run]
 //
-// Needs DATABASE_URL, JETT_PAY_TO (the treasury) and STELLAR_SECRET (its key, read from the environment only).
+// Needs DATABASE_URL, JETT_PAY_TO (the treasury) and JETT_TREASURY_SECRET (its key, read from the environment only;
+// STELLAR_SECRET works too). The web server runs the same payout every 5 minutes when it has the key.
 // JETT_NETWORK, JETT_ASSET, JETT_PAYOUT_ASSET, STELLAR_HORIZON_URL and JETT_PAYOUT_MIN default to testnet values.
 //
 // Never pays twice: each transaction has a time limit and its hash is saved as `pending` before it
 // is sent. A later run marks a pending hash `sent` if it is on the network, or `failed` once its
-// time limit has passed without it landing (it can no longer land). Only one run at a time.
+// time limit has passed without it landing (it can no longer land).
+// Two runs at once cannot pay the same earnings: see reserve().
 import pg from "pg";
 import {
   Asset, BASE_FEE, Horizon, Keypair, Networks, NotFoundError, Operation, StrKey, TransactionBuilder,
 } from "@stellar/stellar-sdk";
+import { pathToFileURL } from "node:url";
 import { setting } from "../lib/defaults.mjs";
 
 const TX_SECONDS = 300;
 const MAX_PAYMENTS = 100; // Stellar's limit of operations per transaction
 // Rejections that are the destination's fault: leave that one out and pay the others.
 const BAD_DESTINATION = new Set(["op_no_destination", "op_no_trust", "op_not_authorized", "op_line_full"]);
-const LOCK = 7_340_221; // pg advisory lock id for payout runs
 
-const env = (k) => setting(k) || fail(`set ${k}`);
+class PayoutError extends Error {}
 function fail(msg) {
-  console.error(`error: ${msg}`);
-  process.exit(1);
+  throw new PayoutError(msg);
 }
 
-const dry = process.argv.includes("--dry-run");
+/**
+ * One payout run. The web server calls it every few minutes; run as a script it is the same run.
+ * `secret` is the treasury's key (default: JETT_TREASURY_SECRET or STELLAR_SECRET from the environment).
+ */
+export async function payouts({ dry = false, secret = setting("JETT_TREASURY_SECRET") || setting("STELLAR_SECRET"), log = console.log } = {}) {
+const env = (k) => setting(k) || fail(`set ${k}`);
 const passphrase = { "stellar:testnet": Networks.TESTNET, "stellar:pubnet": Networks.PUBLIC }[env("JETT_NETWORK")]
   ?? fail("JETT_NETWORK must be stellar:testnet or stellar:pubnet");
 const [code, issuer] = env("JETT_PAYOUT_ASSET").split(":");
 const asset = new Asset(code, issuer);
 if (asset.contractId(passphrase) !== env("JETT_ASSET")) fail("JETT_PAYOUT_ASSET is not the token in JETT_ASSET");
 const min = BigInt(env("JETT_PAYOUT_MIN"));
-const treasury = Keypair.fromSecret(env("STELLAR_SECRET"));
-if (treasury.publicKey() !== env("JETT_PAY_TO")) fail("STELLAR_SECRET is not the key of JETT_PAY_TO");
+if (!secret) fail("set JETT_TREASURY_SECRET");
+const treasury = Keypair.fromSecret(secret);
+if (treasury.publicKey() !== env("JETT_PAY_TO")) fail("the treasury secret is not the key of JETT_PAY_TO");
 const horizonUrl = env("STELLAR_HORIZON_URL");
 const horizon = new Horizon.Server(horizonUrl, { allowHttp: horizonUrl.startsWith("http://") });
 const explorer = passphrase === Networks.PUBLIC ? "public" : "testnet";
@@ -47,8 +54,6 @@ const holds = (acct) =>
 const db = new pg.Client({ connectionString: env("DATABASE_URL") });
 await db.connect();
 try {
-  const { rows: [lock] } = await db.query("SELECT pg_try_advisory_lock($1) AS ok", [LOCK]);
-  if (!lock.ok) fail("another payout run is in progress");
   await resolvePending();
   await payOwed();
 } finally {
@@ -74,7 +79,7 @@ async function resolvePending() {
     const status = tx ? (tx.successful ? "sent" : "failed") : expired ? "failed" : null;
     if (!status) fail(`payout ${tx_hash} may still land; run again in a few minutes`);
     await db.query("UPDATE payouts SET status = $2 WHERE tx_hash = $1 AND status = 'pending'", [tx_hash, status]);
-    console.log(`earlier payout ${tx_hash}: ${status}`);
+    log(`earlier payout ${tx_hash}: ${status}`);
   }
 }
 
@@ -87,17 +92,17 @@ async function payOwed() {
   for (const r of rows) {
     // one payment that cannot arrive would fail the whole transaction
     const why = await problem(r.payout_address);
-    if (why) console.log(`skipped ${r.payout_address}: ${why}`);
+    if (why) log(`skipped ${r.payout_address}: ${why}`);
     else pay.push({ ...r, owed: BigInt(r.owed) });
   }
-  if (!pay.length) return console.log("nothing to pay");
+  if (!pay.length) return log("nothing to pay");
   // send() names the destinations that made the network reject the payment; try again without them
   for (let rest = pay; rest.length;) {
     const bad = await send(rest);
     if (!bad.size) return;
     rest = rest.filter((_, i) => !bad.has(i));
   }
-  console.log("nobody could be paid");
+  log("nobody could be paid");
 }
 
 /** Why `address` cannot be paid, or null. */
@@ -108,6 +113,27 @@ async function problem(address) {
   if (!holds(acct)) return `no ${code} trustline`;
   if (acct.data_attr["config.memo_required"] === "MQ==") return "it only accepts payments with a memo";
   return null;
+}
+
+/**
+ * Saves the payments as pending, if every one is still owed. The table lock ends with the
+ * transaction, so unlike a session lock it also works through a connection pooler (Neon's pooled URL).
+ */
+async function reserve(pay, hash) {
+  await db.query("BEGIN");
+  await db.query("LOCK TABLE payouts IN SHARE ROW EXCLUSIVE MODE");
+  for (const p of pay) {
+    const { rowCount } = await db.query(
+      `INSERT INTO payouts (user_id, address, amount, tx_hash)
+       SELECT user_id, $2, $3, $4 FROM contributor_totals WHERE user_id = $1 AND owed >= $3`,
+      [p.user_id, p.payout_address, p.owed.toString(), hash],
+    );
+    if (rowCount !== 1) {
+      await db.query("ROLLBACK");
+      fail("another payout run is in progress; nothing was sent by this one");
+    }
+  }
+  await db.query("COMMIT");
 }
 
 /** Pays everyone in one transaction. Returns the positions in `pay` that made it fail; empty if paid. */
@@ -123,19 +149,13 @@ async function send(pay) {
   const tx = b.build();
   tx.sign(treasury);
   const hash = Buffer.from(tx.hash()).toString("hex");
-  for (const p of pay) console.log(`${p.payout_address}  ${amount(p.owed)} ${code}`);
+  for (const p of pay) log(`${p.payout_address}  ${amount(p.owed)} ${code}`);
   if (dry) {
-    console.log(`dry run: would send ${amount(total)} ${code} in ${pay.length} payments`);
+    log(`dry run: would send ${amount(total)} ${code} in ${pay.length} payments`);
     return new Set();
   }
 
-  await db.query("BEGIN");
-  for (const p of pay) {
-    await db.query("INSERT INTO payouts (user_id, address, amount, tx_hash) VALUES ($1, $2, $3, $4)", [
-      p.user_id, p.payout_address, p.owed.toString(), hash,
-    ]);
-  }
-  await db.query("COMMIT");
+  await reserve(pay, hash);
 
   try {
     // problem() already checked for memos; the SDK's own check would throw before sending
@@ -147,13 +167,23 @@ async function send(pay) {
     const ops = codes.operations ?? [];
     const bad = new Set(ops.flatMap((c, i) => (BAD_DESTINATION.has(c) ? [i] : [])));
     if (bad.size && ops.every((c) => c === "op_success" || BAD_DESTINATION.has(c))) {
-      for (const i of bad) console.log(`skipped ${pay[i].payout_address}: ${ops[i]}`);
+      for (const i of bad) log(`skipped ${pay[i].payout_address}: ${ops[i]}`);
       return bad;
     }
     fail(`payout ${hash} was rejected: ${JSON.stringify(codes)}`);
   }
   await db.query("UPDATE payouts SET status = 'sent' WHERE tx_hash = $1 AND status = 'pending'", [hash]);
-  console.log(`paid ${amount(total)} ${code} to ${pay.length} accounts`);
-  console.log(`tx:   ${hash}\nlink: https://stellar.expert/explorer/${explorer}/tx/${hash}`);
+  log(`paid ${amount(total)} ${code} to ${pay.length} accounts`);
+  log(`tx:   ${hash}\nlink: https://stellar.expert/explorer/${explorer}/tx/${hash}`);
   return new Set();
+}
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  try {
+    await payouts({ dry: process.argv.includes("--dry-run") });
+  } catch (e) {
+    console.error(`error: ${e.message}`);
+    process.exit(1);
+  }
 }

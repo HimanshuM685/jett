@@ -1,0 +1,26 @@
+export const metadata = { title: "Node settings" };
+
+# Settings
+
+The node reads its settings from `.env`. Environment variables win over the file. Only the first
+two are required.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `JETT_COORDINATOR` | required | The coordinator's WebSocket address, ending in `/node`. |
+| `JETT_NODE_TOKEN` | required | Your node token. Earnings go to the account that created it. |
+| `JETT_LOCAL` | set by the scripts | Base URL of the model server. Required if you start the node some other way. |
+| `JETT_MODELS` | every model the server lists | Which models to offer, separated by commas. |
+| `JETT_CAPACITY` | `1` | How many jobs to take at once, from 1 to 64. |
+| `LLAMA_HOST` | `127.0.0.1` | Where `scripts/llama.sh` listens, when you start it yourself. |
+| `LLAMA_PORT` | `8080` | The model server's port. Docker Compose ignores it. |
+
+## Choosing models
+
+You only get jobs for models Jett sells, which [Models](/models) lists. To serve just one, set for
+example `JETT_MODELS=qwen2.5-1.5b-instruct`. A smaller set means less disk and memory.
+
+## Taking more than one job
+
+On a machine with memory to spare, raise `JETT_CAPACITY`. If you start `scripts/llama.sh` yourself,
+give it the same value, so the model server has a slot for each job.

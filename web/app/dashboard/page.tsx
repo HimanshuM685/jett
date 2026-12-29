@@ -1,91 +1,187 @@
+import type { Metadata } from "next";
+import Link from "next/link";
 import { config, explorerTx, units } from "@/lib/config";
 import { db } from "@/lib/db";
 import { requireUser } from "@/lib/session";
-import { passphrase, payoutAsset } from "@/lib/stellar";
-import { createApiKey, revokeApiKey } from "../actions";
-import { ActionButton, NewSecret, TopUp } from "../ui";
+import { balances, passphrase, payoutAsset } from "@/lib/stellar";
+import { createApiKey, retryWallet, revokeApiKey, sendFromWallet, topUpFromWallet, withdrawCredit } from "../actions";
+import { ActionButton, AmountForm, CopyButton, FreighterTopUp, NewSecret } from "../ui";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Dashboard" };
+
+const when = (d: Date) => new Date(d).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+const short = (h: string) => `${h.slice(0, 6)}…${h.slice(-4)}`;
 
 export default async function Dashboard() {
   const user = await requireUser();
-  const [acct, keys, jobs, topups] = await Promise.all([
-    db.query("SELECT balance FROM accounts WHERE user_id = $1", [user.id]),
+  const [acct, keys, jobs, moves] = await Promise.all([
+    db.query("SELECT payout_address, wallet_secret_enc IS NOT NULL AS held, balance FROM accounts WHERE user_id = $1", [user.id]),
+    db.query("SELECT id, prefix, name, created_at FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC", [user.id]),
+    db.query("SELECT model, tokens, charged, created_at FROM jobs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50", [user.id]),
     db.query(
-      "SELECT id, prefix, name, created_at FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC",
+      `SELECT 'Top-up' AS kind, amount, tx_hash, 'sent' AS status, created_at FROM topups WHERE user_id = $1
+       UNION ALL SELECT 'Withdrawal', amount, tx_hash, status, created_at FROM withdrawals WHERE user_id = $1
+       ORDER BY created_at DESC LIMIT 20`,
       [user.id],
     ),
-    db.query(
-      "SELECT model, tokens, charged, created_at FROM jobs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50",
-      [user.id],
-    ),
-    db.query("SELECT tx_hash, amount, created_at FROM topups WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20", [
-      user.id,
-    ]),
   ]);
+  const { payout_address: address, held, balance = 0 } = acct.rows[0] ?? {};
+  const wallet = address ? await balances(address) : null;
   const code = payoutAsset().getCode();
+  const explorer = explorerTx("");
+  const withdrawals = Boolean(process.env.JETT_TREASURY_SECRET);
+
   return (
-    <>
-      <section className="flex flex-col gap-3">
-        <h1>Dashboard</h1>
-        <p>
-          Balance: <strong>{units(acct.rows[0]?.balance ?? 0)} {code}</strong>
-        </p>
-        <TopUp network={config.network()} passphrase={passphrase()} asset={code} />
-        {topups.rows.length > 0 && (
-          <table>
-            <thead><tr><th>Top-up</th><th className="num">Amount</th><th>Transaction</th></tr></thead>
-            <tbody>
-              {topups.rows.map((t) => (
-                <tr key={t.tx_hash}>
-                  <td>{new Date(t.created_at).toLocaleString()}</td>
-                  <td className="num">{units(t.amount)}</td>
-                  <td><a className="tx" href={explorerTx(t.tx_hash)}>{t.tx_hash.slice(0, 12)}…</a></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+    <div className="flex flex-col gap-12">
+      <section className="flex flex-col gap-2">
+        <h1>{user.name ? `Hi, ${user.name.split(" ")[0]}` : "Your account"}</h1>
+        <p className="muted">Credit pays for your API calls. Your wallet is where money comes in and goes out.</p>
+      </section>
+
+      <section className="grid gap-5 lg:grid-cols-[1.1fr_1fr]">
+        <div className="panel flex flex-col gap-5">
+          <div className="flex items-baseline justify-between gap-4">
+            <h2>Credit</h2>
+            <span className="small muted">Spent first by every API call</span>
+          </div>
+          <p className="text-[2.6rem] leading-none font-semibold tracking-tight tabular-nums">
+            {units(balance)} <span className="text-xl font-medium text-muted">{code}</span>
+          </p>
+          <div className="flex flex-col gap-2">
+            <h3>Add credit</h3>
+            {held ? (
+              <AmountForm run={topUpFromWallet} label="Add credit" busyLabel="Paying…" done="Credit added." explorer={explorer} />
+            ) : (
+              <FreighterTopUp network={config.network()} passphrase={passphrase()} explorer={explorer} />
+            )}
+            <p className="small muted">Paid from your wallet over x402. The smallest top-up is 0.01 {code}.</p>
+          </div>
+          <div className="flex flex-col gap-2 border-t border-line pt-5">
+            <h3>Withdraw credit</h3>
+            {withdrawals ? (
+              <AmountForm run={withdrawCredit} label="Withdraw" busyLabel="Sending…" done="Sent to your wallet." explorer={explorer} max={units(balance)} />
+            ) : (
+              <p className="small muted">Withdrawals are off on this server.</p>
+            )}
+            <p className="small muted">Unspent credit goes back to your wallet. Credit held for a call that is still running stays put.</p>
+          </div>
+        </div>
+
+        <div className="panel flex flex-col gap-5">
+          <div className="flex items-baseline justify-between gap-4">
+            <h2>Wallet</h2>
+            <span className="small muted">{held ? "Held by Jett for you" : "Your Freighter wallet"}</span>
+          </div>
+          {address ? (
+            <>
+              <div className="flex items-center gap-2">
+                <code className="min-w-0 flex-1 truncate" title={address}>{address}</code>
+                <CopyButton text={address} />
+              </div>
+              <dl className="grid grid-cols-2 gap-4">
+                <div>
+                  <dt className="small muted">{code}</dt>
+                  <dd className="text-2xl font-semibold tabular-nums">{wallet ? units(wallet.asset) : "–"}</dd>
+                </div>
+                <div>
+                  <dt className="small muted">XLM, for network fees</dt>
+                  <dd className="text-2xl font-semibold tabular-nums">{wallet ? units(wallet.xlm) : "–"}</dd>
+                </div>
+              </dl>
+              {!wallet && <p className="small muted">This wallet isn&apos;t on the network yet. It needs some XLM before it can hold {code}.</p>}
+              {held && (
+                <div className="flex flex-col gap-2 border-t border-line pt-5">
+                  <h3>Send {code}</h3>
+                  <AmountForm run={sendFromWallet} withAddress label="Send" busyLabel="Sending…" done="Sent." explorer={explorer} />
+                  <p className="small muted">To any Stellar account that holds {code}. Check the address: payments can&apos;t be undone.</p>
+                </div>
+              )}
+              <p className="small muted">
+                Node earnings are paid here. <a className="link" href={`https://stellar.expert/explorer/${config.network() === "stellar:pubnet" ? "public" : "testnet"}/account/${address}`} target="_blank" rel="noreferrer">See it on Stellar Expert</a>
+              </p>
+            </>
+          ) : (
+            <div className="flex flex-col items-start gap-3">
+              <p>We&apos;re still setting up your wallet. It usually takes a few seconds.</p>
+              <ActionButton run={retryWallet} label="Try again" />
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section className="flex flex-col gap-4">
+        <div className="flex flex-col gap-1">
+          <h2>API keys</h2>
+          <p className="small muted">
+            Send one as <code>Authorization: Bearer …</code>. Calls with a key are paid from your credit, for the tokens used.{" "}
+            <Link className="link" href="/docs/api/keys">How keys work</Link>
+          </p>
+        </div>
+        <NewSecret create={createApiKey} what="API key" />
+        {keys.rows.length > 0 && (
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Key</th><th>Name</th><th>Created</th><th /></tr></thead>
+              <tbody>
+                {keys.rows.map((k) => (
+                  <tr key={k.id}>
+                    <td className="mono">{k.prefix}…</td>
+                    <td>{k.name || <span className="muted">Unnamed</span>}</td>
+                    <td>{new Date(k.created_at).toLocaleDateString()}</td>
+                    <td className="num"><ActionButton run={revokeApiKey.bind(null, k.id)} label="Revoke" confirm="Revoke this key? Calls that use it will stop working." /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
 
-      <section className="flex flex-col gap-3">
-        <h2>API keys</h2>
-        <NewSecret create={createApiKey} what="API key" />
-        <table>
-          <thead><tr><th>Key</th><th>Name</th><th>Created</th><th /></tr></thead>
-          <tbody>
-            {keys.rows.map((k) => (
-              <tr key={k.id}>
-                <td className="font-mono">{k.prefix}…</td>
-                <td>{k.name}</td>
-                <td>{new Date(k.created_at).toLocaleDateString()}</td>
-                <td><ActionButton run={revokeApiKey.bind(null, k.id)} label="Revoke" confirm="Revoke this key? Calls using it will stop working." /></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-
-      <section>
+      <section className="flex flex-col gap-4">
         <h2>Usage</h2>
         {jobs.rows.length === 0 ? (
-          <p className="text-sm opacity-70">No calls yet.</p>
+          <p className="muted">No calls yet. Create a key above, then try the example in <Link className="link" href="/docs/getting-started">Getting started</Link>.</p>
         ) : (
-          <table>
-            <thead><tr><th>When</th><th>Model</th><th className="num">Tokens</th><th className="num">Charged</th></tr></thead>
-            <tbody>
-              {jobs.rows.map((j, i) => (
-                <tr key={i}>
-                  <td>{new Date(j.created_at).toLocaleString()}</td>
-                  <td className="font-mono">{j.model}</td>
-                  <td className="num">{j.tokens}</td>
-                  <td className="num">{units(j.charged)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>When</th><th>Model</th><th className="num">Tokens</th><th className="num">Cost</th></tr></thead>
+              <tbody>
+                {jobs.rows.map((j, i) => (
+                  <tr key={i}>
+                    <td>{when(j.created_at)}</td>
+                    <td className="mono">{j.model}</td>
+                    <td className="num">{Number(j.tokens).toLocaleString()}</td>
+                    <td className="num">{units(j.charged)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
-    </>
+
+      {moves.rows.length > 0 && (
+        <section className="flex flex-col gap-4">
+          <h2>Top-ups and withdrawals</h2>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>When</th><th>What</th><th className="num">Amount</th><th>Status</th><th>Transaction</th></tr></thead>
+              <tbody>
+                {moves.rows.map((m) => (
+                  <tr key={m.tx_hash}>
+                    <td>{when(m.created_at)}</td>
+                    <td>{m.kind}</td>
+                    <td className="num">{units(m.amount)}</td>
+                    <td>{m.status === "sent" ? "Done" : m.status === "pending" ? "Confirming" : "Failed, credit returned"}</td>
+                    <td><a className="tx" href={explorerTx(m.tx_hash)} target="_blank" rel="noreferrer">{short(m.tx_hash)}</a></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+    </div>
   );
 }

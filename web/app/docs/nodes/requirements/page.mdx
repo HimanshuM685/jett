@@ -1,0 +1,30 @@
+export const metadata = { title: "What you need" };
+
+# What you need
+
+## A Jett account
+
+[Sign in](/signin) with Google or your wallet. Your account's wallet is where earnings go, so
+there's nothing else to set up. With Google, we create the wallet for you when you first sign in.
+
+## A computer
+
+| | Enough | Better |
+|---|---|---|
+| Memory | 4 GB free | 8 GB or more |
+| Disk | 3 GB for all three models | |
+| Processor | Any 64-bit CPU from the last few years | Apple silicon, or a GPU llama.cpp supports |
+| Network | Any connection that can reach the internet | A wired one, for a node that stays up |
+
+You don't need to open any ports. The node only makes outgoing connections.
+
+## Software
+
+Pick one of two ways to run it:
+
+- **Cargo** (fastest on a Mac, because it can use the GPU): [Rust](https://rustup.rs),
+  [llama.cpp](https://github.com/ggml-org/llama.cpp) (`brew install llama.cpp` on a Mac), `git`,
+  `python3` and `curl`.
+- **Docker**: Docker with Compose, plus `git`, `python3` and `curl`. It runs on the CPU only.
+
+Next: [Install and start](/docs/nodes/install).

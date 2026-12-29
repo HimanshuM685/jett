@@ -1,9 +1,14 @@
 "use server";
 import { revalidatePath } from "next/cache";
 import { db } from "@/lib/db";
-import { decrypt, encrypt, newSecret } from "@/lib/secrets";
+import { wrapFetchWithPaymentFromConfig } from "@x402/fetch";
+import { createEd25519Signer } from "@x402/stellar";
+import { ExactStellarScheme } from "@x402/stellar/exact/client";
+import { config } from "@/lib/config";
+import { newSecret } from "@/lib/secrets";
 import { requireUser } from "@/lib/session";
-import { createTestnetWallet, payoutProblem } from "@/lib/stellar";
+import { balances, ensureHeldWallet, heldKey, payment, payoutProblem, submit, toUnits } from "@/lib/stellar";
+import { withdraw } from "@/lib/withdraw";
 
 // Every action checks the session itself: Server Functions can be called by direct POST.
 
@@ -55,47 +60,92 @@ export async function revokeNodeToken(id: string): Promise<Result> {
   return { ok: true };
 }
 
-/** An address the user controls. Forgets any wallet Jett generated earlier. */
-export async function setPayoutAddress(address: string): Promise<Result> {
-  const user = await requireUser();
-  const a = address.trim();
-  const problem = await payoutProblem(a);
-  if (problem) return { ok: false, error: problem };
-  const { rows } = await db.query("SELECT wallet_secret_enc FROM accounts WHERE user_id = $1", [user.id]);
-  if (rows[0]?.wallet_secret_enc) {
-    return { ok: false, error: "export the generated wallet's secret key before replacing it" };
-  }
-  await db.query("UPDATE accounts SET payout_address = $2 WHERE user_id = $1", [user.id, a]);
-  revalidatePath("/contribute");
-  return { ok: true };
-}
-
-export async function createWallet(): Promise<Result> {
-  const user = await requireUser();
-  const { rows } = await db.query("SELECT payout_address FROM accounts WHERE user_id = $1", [user.id]);
-  if (rows[0]?.payout_address) return { ok: false, error: "you already have a payout address" };
+function amount(v: string): bigint | string {
   try {
-    const kp = await createTestnetWallet();
-    await db.query("UPDATE accounts SET payout_address = $2, wallet_secret_enc = $3 WHERE user_id = $1", [
-      user.id, kp.publicKey(), encrypt(kp.secret()),
-    ]);
-  } catch (e) {
-    return { ok: false, error: `could not create the wallet: ${(e as Error).message}` };
+    const n = toUnits(v);
+    return n > BigInt(0) ? n : "enter an amount above zero";
+  } catch {
+    return "enter an amount like 1.5";
   }
-  revalidatePath("/contribute");
+}
+
+const fail = (e: unknown): Result => ({ ok: false, error: (e as Error).message });
+
+/** Tries again to make the wallet Jett holds for a Google account. */
+export async function retryWallet(): Promise<Result> {
+  const user = await requireUser();
+  if (user.wallet) return { ok: true };
+  try {
+    await ensureHeldWallet(user.id);
+  } catch (e) {
+    return { ok: false, error: `could not create your wallet: ${(e as Error).message}` };
+  }
+  revalidatePath("/dashboard");
   return { ok: true };
 }
 
-/** Hands the generated wallet's secret key to its owner, then stops keeping it. */
-export async function exportWallet(): Promise<Result> {
+/** Moves unspent credit to the account wallet. */
+export async function withdrawCredit(value: string): Promise<Result> {
   const user = await requireUser();
-  const { rows } = await db.query("SELECT wallet_secret_enc FROM accounts WHERE user_id = $1", [user.id]);
-  const enc = rows[0]?.wallet_secret_enc;
-  if (!enc) return { ok: false, error: "Jett holds no wallet for you" };
-  const secret = decrypt(enc); // before forgetting it, so a bad key loses nothing
-  await db.query("UPDATE accounts SET wallet_secret_enc = NULL WHERE user_id = $1 AND wallet_secret_enc = $2", [
-    user.id, enc,
-  ]);
-  revalidatePath("/contribute");
-  return { ok: true, value: secret };
+  const n = amount(value);
+  if (typeof n === "string") return { ok: false, error: n };
+  try {
+    const r = await withdraw(user.id, n);
+    revalidatePath("/dashboard");
+    return { ok: true, value: r.hash };
+  } catch (e) {
+    revalidatePath("/dashboard");
+    return fail(e);
+  }
+}
+
+/** Buys credit with the USDC in the wallet Jett holds, paying over x402 like any other client. */
+export async function topUpFromWallet(value: string): Promise<Result> {
+  const user = await requireUser();
+  const n = amount(value);
+  if (typeof n === "string") return { ok: false, error: n };
+  if (n < BigInt(100_000)) return { ok: false, error: "the smallest top-up is 0.01" }; // MIN_PAYMENT in x402.rs
+  const kp = await heldKey(user.id);
+  if (!kp) return { ok: false, error: "top up from your own wallet with Freighter" };
+  const network = config.network() as `${string}:${string}`;
+  const pay = wrapFetchWithPaymentFromConfig(fetch, {
+    schemes: [{ network, client: new ExactStellarScheme(createEd25519Signer(kp.secret(), network)) }],
+  });
+  try {
+    const r = await pay(`${config.coordinator()}/v1/credits/topup`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-jett-internal": config.internalToken(), "x-jett-user": user.id },
+      body: JSON.stringify({ amount: n.toString() }),
+    });
+    const body = await r.json();
+    if (!r.ok) return { ok: false, error: body.error ?? `HTTP ${r.status}` };
+    revalidatePath("/dashboard");
+    return { ok: true, value: body.x402_tx };
+  } catch (e) {
+    return fail(e);
+  }
+}
+
+/** Sends USDC from the wallet Jett holds to any Stellar address. */
+export async function sendFromWallet(value: string, to: string): Promise<Result> {
+  const user = await requireUser();
+  const n = amount(value);
+  if (typeof n === "string") return { ok: false, error: n };
+  const kp = await heldKey(user.id);
+  if (!kp) return { ok: false, error: "send from your own wallet with Freighter" };
+  const dest = to.trim();
+  if (dest === kp.publicKey()) return { ok: false, error: "that is this wallet" };
+  const problem = await payoutProblem(dest);
+  if (problem) return { ok: false, error: problem };
+  const have = await balances(kp.publicKey());
+  if (!have || have.asset < n) return { ok: false, error: "that is more than the wallet holds" };
+  try {
+    const { tx, hash } = await payment(kp, dest, n);
+    const outcome = await submit(tx);
+    revalidatePath("/dashboard");
+    if (outcome === "rejected") return { ok: false, error: "the network refused the payment" };
+    return { ok: true, value: hash };
+  } catch (e) {
+    return fail(e);
+  }
 }

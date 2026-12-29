@@ -1,16 +1,28 @@
+import type { Metadata } from "next";
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { currentUser } from "@/lib/session";
-import { SignInButton } from "../ui";
+import { passphrase } from "@/lib/stellar";
+import { SignInOptions } from "../ui";
 
 export const dynamic = "force-dynamic";
+export const metadata: Metadata = { title: "Sign in" };
 
 export default async function SignIn() {
   if (await currentUser()) redirect("/dashboard");
   return (
-    <section className="flex max-w-sm flex-col gap-4">
-      <h1>Sign in</h1>
-      <p className="text-sm opacity-80">One account for buying credit and for running nodes.</p>
-      <SignInButton />
+    <section className="mx-auto flex max-w-md flex-col gap-8 py-6">
+      <div className="flex flex-col gap-3">
+        <h1 className="text-[2.25rem]">Sign in to Jett</h1>
+        <p className="muted">
+          One account for buying credit, creating API keys and running a node. Every account comes with a
+          Stellar wallet: yours, or one we make for you.
+        </p>
+      </div>
+      <SignInOptions passphrase={passphrase()} />
+      <p className="small muted">
+        New here? Signing in creates your account. <Link className="link" href="/docs/getting-started">How accounts and wallets work</Link>
+      </p>
     </section>
   );
 }

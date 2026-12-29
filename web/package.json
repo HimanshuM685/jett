@@ -7,11 +7,14 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test scripts/payout.test.mjs",
+    "test": "node --experimental-strip-types --no-warnings --test scripts/payout.test.mjs scripts/wallet-session.test.mjs",
     "payout": "node --env-file=../.env scripts/payout.mjs"
   },
   "dependencies": {
+    "@mdx-js/loader": "^3.1.1",
+    "@mdx-js/react": "^3.1.1",
     "@neon/auth": "^0.9.0",
+    "@next/mdx": "^16.5.3",
     "@stellar/freighter-api": "^6.0.2",
     "@stellar/stellar-sdk": "^17.5.0",
     "@x402/core": "^2.34.0",
@@ -24,6 +27,7 @@
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",
+    "@types/mdx": "^2.0.14",
     "@types/node": "^20",
     "@types/pg": "^8.23.1",
     "@types/react": "^19",

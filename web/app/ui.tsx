@@ -7,48 +7,130 @@ import { ExactStellarScheme } from "@x402/stellar/exact/client";
 import { authClient } from "@/lib/auth-client";
 import type { Result } from "./actions";
 
-const button =
-  "rounded-md bg-foreground px-3 py-1.5 text-sm font-medium text-background disabled:opacity-50";
-const quiet = "rounded-md border border-black/15 px-3 py-1.5 text-sm dark:border-white/20 disabled:opacity-50";
-const field = "rounded-md border border-black/15 bg-transparent px-2 py-1.5 text-sm dark:border-white/20";
-
-function Message({ r }: { r: Result | null }) {
+function Problem({ r }: { r: Result | null }) {
   if (!r || r.ok) return null;
-  return <p role="alert" className="text-sm text-red-600">{r.error}</p>;
+  return <p role="alert" className="error">{r.error}</p>;
 }
 
-export function SignInButton() {
-  const [busy, setBusy] = useState(false);
+/** A Freighter address on the expected network. */
+async function connectFreighter(passphrase: string): Promise<string> {
+  if (!(await freighter.isConnected()).isConnected) throw new Error("Freighter isn't installed in this browser.");
+  const access = await freighter.requestAccess();
+  if (access.error || !access.address) throw new Error(access.error?.message ?? "Freighter didn't share an account.");
+  const net = await freighter.getNetworkDetails();
+  if (net.networkPassphrase !== passphrase) {
+    throw new Error(`Switch Freighter to ${passphrase.includes("Test") ? "Testnet" : "Mainnet"}, then try again.`);
+  }
+  return access.address;
+}
+
+function base64(sig: string | Uint8Array): string {
+  if (typeof sig === "string") return sig;
+  let s = "";
+  for (const b of sig) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
+const GoogleIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true" className="shrink-0">
+    <path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z" />
+    <path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z" />
+    <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z" />
+    <path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z" />
+  </svg>
+);
+
+/** The two ways in: Google (Jett holds a wallet for you) or your own Stellar wallet. */
+export function SignInOptions({ passphrase }: { passphrase: string }) {
+  const router = useRouter();
+  const [busy, setBusy] = useState<"google" | "wallet" | null>(null);
   const [error, setError] = useState("");
+  const [noFreighter, setNoFreighter] = useState(false);
+
+  async function google() {
+    setBusy("google");
+    setError("");
+    const { error } = await authClient.signIn.social({ provider: "google", callbackURL: "/dashboard" });
+    if (error) {
+      setError(error.message ?? "Google sign-in didn't finish. Try again.");
+      setBusy(null);
+    }
+  }
+
+  async function wallet() {
+    setBusy("wallet");
+    setError("");
+    setNoFreighter(false);
+    try {
+      if (!(await freighter.isConnected()).isConnected) {
+        setNoFreighter(true);
+        return;
+      }
+      const address = await connectFreighter(passphrase);
+      const c = await fetch(`/api/wallet/challenge?address=${address}`).then((r) => r.json());
+      if (c.error) throw new Error(c.error);
+      const signed = await freighter.signMessage(c.message, { networkPassphrase: passphrase, address });
+      if (signed.error || !signed.signedMessage) throw new Error(signed.error?.message ?? "Freighter didn't sign.");
+      const r = await fetch("/api/wallet/signin", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ address, nonce: c.nonce, expires: c.expires, signature: base64(signed.signedMessage) }),
+      });
+      const body = await r.json();
+      if (!r.ok) throw new Error(body.error ?? "Sign-in failed.");
+      router.push("/dashboard");
+      router.refresh();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   return (
-    <div className="flex flex-col gap-2">
-      <button
-        className={button}
-        disabled={busy}
-        onClick={async () => {
-          setBusy(true);
-          setError("");
-          const { error } = await authClient.signIn.social({ provider: "google", callbackURL: "/dashboard" });
-          if (error) {
-            setError(error.message ?? "sign-in failed");
-            setBusy(false);
-          }
-        }}
-      >
-        {busy ? "Opening Google…" : "Continue with Google"}
+    <div className="flex flex-col gap-3">
+      <button className="btn-quiet justify-start px-4 py-3.5 text-base" disabled={busy !== null} onClick={google}>
+        <GoogleIcon />
+        <span className="flex min-w-0 flex-col items-start text-left whitespace-normal">
+          <span>{busy === "google" ? "Opening Google…" : "Continue with Google"}</span>
+          <span className="small font-normal text-muted">We create a Stellar wallet for you and keep it safe.</span>
+        </span>
       </button>
-      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+      <button className="btn-quiet justify-start px-4 py-3.5 text-base" disabled={busy !== null} onClick={wallet}>
+        <WalletIcon />
+        <span className="flex min-w-0 flex-col items-start text-left whitespace-normal">
+          <span>{busy === "wallet" ? "Waiting for Freighter…" : "Use wallet"}</span>
+          <span className="small font-normal text-muted">Sign in with Freighter. Your wallet stays yours.</span>
+        </span>
+      </button>
+      {noFreighter && (
+        <p className="notice">
+          Freighter isn&apos;t installed in this browser.{" "}
+          <a className="link" href="https://www.freighter.app" target="_blank" rel="noreferrer">Get Freighter</a>, then
+          come back and choose Use wallet.
+        </p>
+      )}
+      {error && <p role="alert" className="error">{error}</p>}
     </div>
   );
 }
+
+const WalletIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true" className="shrink-0">
+    <rect x="3" y="6" width="18" height="13" rx="2.5" />
+    <path d="M3 10h18M16 14.5h2" />
+    <path d="M6 6V5a1.5 1.5 0 0 1 1.8-1.5L17 5.5" />
+  </svg>
+);
 
 export function SignOutButton() {
   const router = useRouter();
   return (
     <button
-      className="text-sm underline"
+      className="text-[0.925rem] text-muted hover:text-ink"
       onClick={async () => {
-        await authClient.signOut();
+        await fetch("/api/wallet/signout", { method: "POST" });
+        await authClient.signOut().catch(() => {});
         router.push("/");
         router.refresh();
       }}
@@ -58,30 +140,63 @@ export function SignOutButton() {
   );
 }
 
+export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      type="button"
+      className="btn-quiet px-2.5 py-1 text-sm"
+      onClick={async () => {
+        await navigator.clipboard.writeText(text);
+        setDone(true);
+        setTimeout(() => setDone(false), 1500);
+      }}
+    >
+      {done ? "Copied" : label}
+    </button>
+  );
+}
+
+/** A code block with a copy button. */
+export function Code({ children }: { children: string }) {
+  return (
+    <div className="relative">
+      <pre className="pr-20">{children}</pre>
+      <span className="absolute top-2.5 right-2.5"><CopyButton text={children} /></span>
+    </div>
+  );
+}
+
 /** Creates a secret with `create` and shows it once. */
 export function NewSecret({ create, what }: { create: (label: string) => Promise<Result>; what: string }) {
   const [label, setLabel] = useState("");
   const [r, setR] = useState<Result | null>(null);
   const [pending, start] = useTransition();
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-3">
       <form
-        className="flex gap-2"
+        className="flex flex-wrap gap-2"
         onSubmit={(e) => {
           e.preventDefault();
-          start(async () => setR(await create(label)));
+          start(async () => {
+            setR(await create(label));
+            setLabel("");
+          });
         }}
       >
-        <input className={field} placeholder="Name (optional)" value={label} onChange={(e) => setLabel(e.target.value)} />
-        <button className={button} disabled={pending}>{pending ? "Creating…" : `Create ${what}`}</button>
+        <input className="field w-64 max-w-full" placeholder="Name it (optional)" aria-label={`Name for the new ${what}`} value={label} onChange={(e) => setLabel(e.target.value)} />
+        <button className="btn" disabled={pending}>{pending ? "Creating…" : `Create ${what}`}</button>
       </form>
       {r?.ok && r.value && (
-        <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
-          <p className="mb-1">Copy it now. It is not shown again.</p>
-          <code className="break-all select-all">{r.value}</code>
+        <div className="notice flex flex-col gap-2">
+          <p>Here&apos;s your new {what}. Copy it now: we only show it once.</p>
+          <div className="flex items-center gap-2">
+            <code className="min-w-0 flex-1 break-all select-all">{r.value}</code>
+            <CopyButton text={r.value} />
+          </div>
         </div>
       )}
-      <Message r={r} />
+      <Problem r={r} />
     </div>
   );
 }
@@ -90,81 +205,72 @@ export function ActionButton({ run, label, confirm }: { run: () => Promise<Resul
   const [r, setR] = useState<Result | null>(null);
   const [pending, start] = useTransition();
   return (
-    <span className="inline-flex flex-col gap-1">
+    <span className="inline-flex flex-col items-start gap-1">
       <button
-        className={quiet}
+        className="btn-quiet px-2.5 py-1 text-sm"
         disabled={pending}
         onClick={() => {
           if (confirm && !window.confirm(confirm)) return;
           start(async () => setR(await run()));
         }}
       >
-        {pending ? "…" : label}
+        {pending ? "Working…" : label}
       </button>
-      {r?.ok && r.value && <code className="break-all select-all text-sm">{r.value}</code>}
-      <Message r={r} />
+      <Problem r={r} />
     </span>
   );
 }
 
-/** A Freighter address on the expected network. */
-async function connectFreighter(passphrase: string): Promise<string> {
-  if (!(await freighter.isConnected()).isConnected) throw new Error("install the Freighter extension first");
-  const access = await freighter.requestAccess();
-  if (access.error || !access.address) throw new Error(access.error?.message ?? "Freighter refused access");
-  const net = await freighter.getNetworkDetails();
-  if (net.networkPassphrase !== passphrase) throw new Error(`switch Freighter to ${passphrase}`);
-  return access.address;
-}
-
-export function PayoutForm({
-  current,
-  passphrase,
-  save,
+/** An amount form for one money action. Shows the transaction when it is done. */
+export function AmountForm({
+  run, label, busyLabel, done, explorer, max, withAddress,
 }: {
-  current: string;
-  passphrase: string;
-  save: (a: string) => Promise<Result>;
+  run: (amount: string, to: string) => Promise<Result>;
+  label: string;
+  busyLabel: string;
+  done: string;
+  explorer: string;
+  max?: string;
+  withAddress?: boolean;
 }) {
-  const [address, setAddress] = useState(current);
+  const [amount, setAmount] = useState("");
+  const [to, setTo] = useState("");
   const [r, setR] = useState<Result | null>(null);
   const [pending, start] = useTransition();
   return (
-    <div className="flex flex-col gap-2">
-      <form
-        className="flex flex-wrap gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          start(async () => setR(await save(address)));
-        }}
-      >
-        <input className={`${field} w-[34rem] max-w-full font-mono`} placeholder="G..." value={address} onChange={(e) => setAddress(e.target.value)} />
-        <button
-          type="button"
-          className={quiet}
-          onClick={async () => {
-            try {
-              setAddress(await connectFreighter(passphrase));
-            } catch (e) {
-              setR({ ok: false, error: (e as Error).message });
-            }
-          }}
-        >
-          Use Freighter
-        </button>
-        <button className={button} disabled={pending}>{pending ? "Checking…" : "Save"}</button>
-      </form>
-      {r?.ok && <p className="text-sm text-green-700">Saved.</p>}
-      <Message r={r} />
-    </div>
+    <form
+      className="flex flex-col gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        start(async () => setR(await run(amount, to)));
+      }}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        {withAddress && (
+          <input className="field mono w-full sm:w-[25rem]" placeholder="Send to G…" aria-label="Destination address" value={to} onChange={(e) => setTo(e.target.value)} />
+        )}
+        <input className="field w-32" inputMode="decimal" placeholder="Amount" aria-label="Amount in USDC" value={amount} onChange={(e) => setAmount(e.target.value)} />
+        {max && (
+          <button type="button" className="small text-muted underline" onClick={() => setAmount(max)}>All of it</button>
+        )}
+        <button className="btn" disabled={pending}>{pending ? busyLabel : label}</button>
+      </div>
+      {r?.ok && (
+        <p role="status" className="small">
+          {done}{" "}
+          {r.value && <a className="tx" href={`${explorer}${r.value}`} target="_blank" rel="noreferrer">See the transaction</a>}
+        </p>
+      )}
+      <Problem r={r} />
+    </form>
   );
 }
 
-/** Pays for credit with x402 from the user's Freighter wallet. */
-export function TopUp({ network, passphrase, asset }: { network: string; passphrase: string; asset: string }) {
+/** Pays for credit with x402 from the user's own Freighter wallet. */
+export function FreighterTopUp({ network, passphrase, explorer }: { network: string; passphrase: string; explorer: string }) {
   const router = useRouter();
   const [amount, setAmount] = useState("1");
-  const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [status, setStatus] = useState<{ ok: boolean; text: string; tx?: string } | null>(null);
   const [busy, setBusy] = useState(false);
   return (
     <form
@@ -175,13 +281,13 @@ export function TopUp({ network, passphrase, asset }: { network: string; passphr
         setStatus(null);
         try {
           const base = Math.round(Number(amount) * 1e7);
-          if (!(base >= 100_000)) throw new Error("the smallest top-up is 0.01"); // MIN_PAYMENT in x402.rs
+          if (!(base >= 100_000)) throw new Error("The smallest top-up is 0.01 USDC."); // MIN_PAYMENT in x402.rs
           const address = await connectFreighter(passphrase);
           const signer = {
             address,
             signAuthEntry: async (xdr: string, opts?: { networkPassphrase?: string }) => {
               const r = await freighter.signAuthEntry(xdr, { networkPassphrase: opts?.networkPassphrase ?? passphrase, address });
-              if (r.error || !r.signedAuthEntry) throw new Error(r.error?.message ?? "Freighter did not sign the payment");
+              if (r.error || !r.signedAuthEntry) throw new Error(r.error?.message ?? "Freighter didn't sign the payment.");
               return { signedAuthEntry: r.signedAuthEntry, signerAddress: r.signerAddress };
             },
           };
@@ -195,8 +301,8 @@ export function TopUp({ network, passphrase, asset }: { network: string; passphr
             body: JSON.stringify({ amount: String(base) }),
           });
           const body = await res.json();
-          if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
-          setStatus({ ok: true, text: `Paid in transaction ${body.x402_tx}.` });
+          if (!res.ok) throw new Error(body.error ?? `The top-up failed (HTTP ${res.status}).`);
+          setStatus({ ok: true, text: "Credit added.", tx: body.x402_tx });
           router.refresh();
         } catch (err) {
           setStatus({ ok: false, text: (err as Error).message });
@@ -205,14 +311,14 @@ export function TopUp({ network, passphrase, asset }: { network: string; passphr
         }
       }}
     >
-      <div className="flex items-center gap-2">
-        <input className={`${field} w-28`} inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} aria-label="Amount" />
-        <span className="text-sm">{asset}</span>
-        <button className={button} disabled={busy}>{busy ? "Paying…" : "Top up with Freighter"}</button>
+      <div className="flex flex-wrap items-center gap-2">
+        <input className="field w-32" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} aria-label="Amount in USDC" />
+        <button className="btn" disabled={busy}>{busy ? "Paying…" : "Add credit with Freighter"}</button>
       </div>
       {status && (
-        <p role={status.ok ? "status" : "alert"} className={`text-sm ${status.ok ? "" : "text-red-600"}`}>
-          {status.text}
+        <p role={status.ok ? "status" : "alert"} className={status.ok ? "small" : "error"}>
+          {status.text}{" "}
+          {status.tx && <a className="tx" href={`${explorer}${status.tx}`} target="_blank" rel="noreferrer">See the transaction</a>}
         </p>
       )}
     </form>

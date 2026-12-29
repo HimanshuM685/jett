@@ -56,7 +56,7 @@ ready "llama-server (is port $LLAMA_PORT in use?)" $! "$LOGS/llama.log" curl -sf
 ready coordinator $! "$LOGS/coordinator.log" curl -sf "$JETT_URL/pubkey"
 
 # A demo account that owns the node (paid to the payer's own address) and an API key.
-PAYOUT="$(cd web && node -e 'import("@stellar/stellar-sdk").then(s => console.log(s.Keypair.fromSecret(process.argv[1]).publicKey()))' "$SECRET")"
+PAYOUT="$(cd web && STELLAR_SECRET="$SECRET" node -e 'import("@stellar/stellar-sdk").then(s => console.log(s.Keypair.fromSecret(process.env.STELLAR_SECRET).publicKey()))')"
 read -r API_KEY NODE_TOKEN < <(cd web && node --input-type=module -e '
   import pg from "pg"; import { createHash, randomBytes } from "node:crypto";
   const db = new pg.Client({ connectionString: process.env.DATABASE_URL }); await db.connect();

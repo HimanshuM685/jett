@@ -1,0 +1,20 @@
+export const metadata = { title: "Errors" };
+
+# Errors
+
+Errors come back as JSON, `{"error": "..."}`, with one of these statuses.
+
+| Status | What it means | What to do |
+|---|---|---|
+| `400` | The body isn't valid: `model` or `messages` is missing, a message isn't text, or the prompt plus `max_tokens` doesn't fit the model. | Fix the request. |
+| `401` | The API key is unknown or revoked. | Use a current key. |
+| `402` with `PAYMENT-REQUIRED` | The call needs paying, or the payment was refused. The `error` field says why. | Pay with x402, see [Pay per call](/docs/api/x402). |
+| `402` without it | Not enough credit for the hold. | [Add credit](/dashboard). |
+| `404` | The model isn't sold here. | Pick one from [Models](/models). |
+| `424` | The payment's outcome is unknown. You may have been charged. | Check `x402_tx` before paying again. |
+| `502` | Every node tried failed. Nothing was charged. | Try again. |
+| `503` | No node serves the model right now, or all are busy. Nothing was charged. | Try another model, or again in a minute. |
+| `504` | No node answered in time. Nothing was charged. | Try again, or ask for fewer tokens. |
+
+With x402, a payment is only taken after a node returned a good answer. If a call fails, you can
+retry with the same signed payment until it expires.

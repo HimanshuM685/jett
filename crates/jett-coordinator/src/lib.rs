@@ -44,7 +44,8 @@ const DEFAULT_MAX_TOKENS: u64 = 1024;
 const MAX_ATTEMPTS: usize = 3;
 /// The only request fields forwarded to a node. Anything else could make it work more than we
 /// priced (`n`, `grammar`, `response_format`, `logprobs`, `ignore_eos`, ...).
-/// `max_tokens` and `stream` are set by us.
+/// `max_tokens` and `stream` are set by us. jett-node drops any field missing from its own copy of
+/// this list (`ALLOWED_FIELDS`), so change both together.
 const FORWARDED_FIELDS: [&str; 14] = [
     "messages",
     "model",
@@ -61,6 +62,11 @@ const FORWARDED_FIELDS: [&str; 14] = [
     "tool_choice",
     "parallel_tool_calls",
 ];
+
+/// The only parts of a node's answer passed on to the caller. Anything else (`reasoning_content`,
+/// ...) would be text we never counted, so nobody would pay for it.
+const ANSWER_FIELDS: [&str; 6] = ["id", "object", "created", "model", "choices", "usage"];
+const CHOICE_FIELDS: [&str; 3] = ["index", "finish_reason", "message"];
 
 const TESTNET: &str = "stellar:testnet";
 /// USDC's own address on testnet, which x402 payment terms name.
@@ -715,8 +721,14 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
     let Some(model) = catalog.get(id) else {
         return err(StatusCode::NOT_FOUND, "unknown model, see GET /v1/models");
     };
-    if !obj.get("messages").is_some_and(Value::is_array) {
+    let Some(messages) = obj.get("messages").and_then(Value::as_array) else {
         return err(StatusCode::BAD_REQUEST, "messages must be an array");
+    };
+    if !messages.iter().all(text_only) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "message content must be text: a string, or parts of type \"text\"",
+        );
     }
     // We set the cost ceiling; callers cannot widen it. Streaming isn't supported yet.
     let max = ["max_tokens", "max_completion_tokens"]
@@ -865,6 +877,16 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
     all_failed(timed_out, node_error)
 }
 
+/// Whether a message carries only text. A model server may fetch the URL in an `image_url` part, which
+/// would let callers reach a node's local network, and we cannot price media anyway.
+fn text_only(message: &Value) -> bool {
+    match message.get("content") {
+        None | Some(Value::Null | Value::String(_)) => true, // null: an assistant's tool calls
+        Some(Value::Array(parts)) => parts.iter().all(|p| p["type"] == "text"),
+        Some(_) => false,
+    }
+}
+
 /// Every node we tried failed. Nothing was settled.
 fn all_failed(timed_out: bool, node_error: Option<Value>) -> Response {
     if timed_out {
@@ -881,6 +903,31 @@ fn prompt_tokens(model: &Model, body: &serde_json::Map<String, Value>) -> Result
     Ok(model.count_tokens(&part("messages"))? + model.count_tokens(&part("tools"))?)
 }
 
+/// Drop what `finish` does not count from a node's answer.
+fn keep_counted(out: &mut Value) {
+    let keep = |v: &mut Value, fields: &[&str]| {
+        if let Some(o) = v.as_object_mut() {
+            o.retain(|k, _| fields.contains(&k.as_str()));
+        }
+    };
+    keep(out, &ANSWER_FIELDS);
+    let Some(choices) = out.get_mut("choices").and_then(Value::as_array_mut) else {
+        return;
+    };
+    choices.retain(|ch| ch["message"].is_object());
+    for ch in choices {
+        keep(ch, &CHOICE_FIELDS);
+        if let Some(m) = ch["message"].as_object_mut() {
+            m.retain(|k, v| match k.as_str() {
+                "role" => v.is_string(),
+                "content" => v.is_string() || v.is_null(),
+                "tool_calls" => v.is_array(),
+                _ => false,
+            });
+        }
+    }
+}
+
 /// Count tokens ourselves, take the payment, sign the receipt, record the job.
 async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String) -> Response {
     let Served {
@@ -888,6 +935,7 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
         owner,
         payout,
     } = served;
+    keep_counted(&mut out);
     let Some(choices) = out.get("choices").and_then(Value::as_array) else {
         return err(StatusCode::BAD_GATEWAY, "node returned an invalid response");
     };
@@ -1021,8 +1069,17 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
     };
     let saved = db::record_job(&h.db, &row).await;
     match (saved, &mut c.pay) {
-        (Ok(()), Pay::Credit { hold }) => hold.open = false,
-        (Ok(()), Pay::X402 { .. }) => {}
+        (Ok(true), Pay::Credit { hold }) => hold.open = false,
+        (Ok(true), Pay::X402 { .. }) => {}
+        // only after a restart, if the facilitator accepts a payment that is already spent
+        (Ok(false), Pay::X402 { reqs, .. }) => {
+            eprintln!("job {job_id}: x402 tx {tx} was already used");
+            return x402::payment_required(p, &CHAT, reqs, "payment already used");
+        }
+        (Ok(false), Pay::Credit { .. }) => {
+            eprintln!("job {job_id} not recorded, caller not charged");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
         // the hold is given back in full when it drops
         (Err(e), Pay::Credit { .. }) => {
             eprintln!("job {job_id} not recorded, caller not charged: {e}");
@@ -1085,6 +1142,29 @@ mod tests {
                 tx,
             },
         );
+    }
+
+    #[test]
+    fn only_text_content_is_accepted() {
+        let text = json!({"type": "text", "text": "hi"});
+        let image = json!({"type": "image_url", "image_url": {"url": "http://192.168.0.1/"}});
+        for ok in [
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "user", "content": [text]}),
+            json!({"role": "assistant", "content": null, "tool_calls": []}),
+            json!({"role": "assistant", "tool_calls": []}),
+        ] {
+            assert!(text_only(&ok), "{ok}");
+        }
+        for bad in [
+            json!({"role": "user", "content": [text, image]}),
+            json!({"role": "user", "content": [{"type": "input_audio"}]}),
+            json!({"role": "user", "content": [{"text": "no type"}]}),
+            json!({"role": "user", "content": ["hi"]}),
+            json!({"role": "user", "content": image}),
+        ] {
+            assert!(!text_only(&bad), "{bad}");
+        }
     }
 
     #[tokio::test]

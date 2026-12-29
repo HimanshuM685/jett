@@ -1,0 +1,35 @@
+export const metadata = { title: "Pay per call with x402" };
+
+# Pay per call with x402
+
+[x402](https://www.x402.org) is a way to pay for a web request. The server answers
+`402 Payment Required` with a price, and the client sends the same request again with a signed
+payment. With it, a program that has a Stellar wallet can use Jett without an account.
+
+## The flow
+
+1. Send a chat request with no API key.
+2. You get `402` and a `PAYMENT-REQUIRED` header. Its `accepts[0]` says what to pay: scheme `exact`,
+   network `stellar:testnet`, the USDC contract, the amount and the address.
+3. Sign that payment and send the same request again with a `PAYMENT-SIGNATURE` header.
+4. Jett checks the payment, runs the job, and only takes the payment once a good answer came back.
+   The settlement hash is in the `PAYMENT-RESPONSE` header.
+
+[`@x402/fetch`](https://www.npmjs.com/package/@x402/fetch) with `@x402/stellar` does all of this
+for you. [`examples/pay.mjs`](https://github.com/HimanshuM685/jett/blob/main/examples/pay.mjs) is a
+working client, for Node 22 or later.
+
+## What it costs
+
+An x402 payment is a fixed amount signed in advance, so you pay for the full reservation, the
+prompt plus `max_tokens`, not just the tokens used. The payment service doesn't take payments under
+0.01 USDC, so that's the least a call costs. With today's small models, nearly every call comes to
+less, and is charged 0.01.
+
+For more than a few calls, [credit](/docs/api/keys) is far cheaper.
+
+## If the outcome is unknown
+
+A `424` means the payment may have gone through but Jett couldn't confirm it. The body has
+`x402_tx`. Look it up on [Stellar Expert](https://stellar.expert/explorer/testnet) before you pay
+again.

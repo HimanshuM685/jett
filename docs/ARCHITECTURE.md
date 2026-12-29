@@ -19,7 +19,7 @@ flowchart LR
     end
     fac["x402 facilitator<br/>(stellar.007575.xyz)"]
     stellar[("Stellar testnet<br/>USDC")]
-    payout["Payout script<br/>(run by the operator)"]
+    payout["Payouts, every 5 minutes<br/>(web app, or the script)"]
 
     dev -->|chat request| coord
     agent -->|chat request + payment| coord
@@ -45,13 +45,13 @@ The **coordinator** (`crates/jett-coordinator`) is a Rust server built on axum. 
 
 A **node** ([its own repository, jett-node](https://github.com/HimanshuM685/jett-node)) runs on a contributor's machine next to an OpenAI-compatible model server, usually `llama-server`. At start it asks that server which models it has. Then it opens a WebSocket to the coordinator, so it works behind NAT. From then on it passes each job it receives to the model server and sends back the result. It knows nothing about payments. The two sides send each other JSON over WebSocket text frames. [API.md](API.md#ws-node-node-protocol) describes the messages, and each repository has its own copy of the types in a `proto.rs`, with the same test pinning the JSON.
 
-The **web app** (`web/`) is a Next.js app. It handles Google sign-in through Neon Auth, top-ups with the Freighter wallet, API keys, node tokens, payout addresses and the public contributors page. For a top-up, the browser talks to a route in the web app, and that route forwards the payment to the coordinator. It proves which user is signed in with a password only the two of them share, `JETT_INTERNAL_TOKEN`. That's a plain secret, not a token on Stellar. In Docker the two run in one container, which makes a fresh one each time it starts.
+The **web app** (`web/`) is a Next.js app. It handles sign-in (Google through Neon Auth, or a Stellar wallet through Freighter), each account's wallet, top-ups, withdrawals, API keys, node tokens, the public contributors page and the docs at `/docs`. For a top-up, the browser talks to a route in the web app, and that route forwards the payment to the coordinator. It proves which user is signed in with a password only the two of them share, `JETT_INTERNAL_TOKEN`. That's a plain secret, not a token on Stellar. In Docker the two run in one container, which makes a fresh one each time it starts.
 
 **Postgres** holds everything that has to survive a restart. The schema is in `db/migrations`, and the coordinator applies it when it starts. The web app and the payout script read and write the same tables.
 
 The **facilitator** is an x402 service for Stellar at [stellar.007575.xyz](https://stellar.007575.xyz/docs). Its address is a constant in `x402.rs`, and it needs no key. The coordinator sends it the signed payment to verify, and later to settle. Settling means the facilitator submits the transfer to Stellar and pays the network fee. The coordinator never builds a Stellar transaction for a call.
 
-The **payout script** (`web/scripts/payout.mjs`) is the only part that holds the treasury's secret key. The operator runs it by hand, and it reads the key from the environment for that run only.
+The **payouts** (`web/scripts/payout.mjs`) are the only part that spends from the treasury. If the web app has the treasury's key in `JETT_TREASURY_SECRET`, it runs them every 5 minutes (`web/instrumentation.ts`) and lets people withdraw credit. Without the key, the operator runs the script by hand, with the key in the environment for that run only, and withdrawals are off.
 
 ## Following one call
 
@@ -141,15 +141,24 @@ On a normal shutdown (SIGTERM), the coordinator stops taking new requests and fi
 
 If it crashes in the middle of a call, the caller's hold is still in the `holds` table. A sweep runs at start and then every minute. It refunds any hold older than the longest a call can take: three times `JETT_JOB_TIMEOUT_SECS`, plus two minutes. If the call somehow finishes after its hold was refunded, it charges nothing and returns a 503.
 
-The list of connected nodes and the record of used payments live in memory, so a restart forgets them. Nodes reconnect on their own.
+The list of connected nodes and the record of used payments live in memory, so a restart forgets them. Nodes reconnect on their own. A payment that was already spent still can't be used again: the database accepts each Stellar transaction once, for one call or one top-up.
 
 ## Accounts and nodes
 
-People sign in with Google, and the web app creates their account. API keys and node tokens are shown once. We store only their SHA-256 hash.
+People sign in one of two ways, and every account has exactly one wallet, kept in `accounts.payout_address`:
 
-A node connects with a node token. The coordinator looks up who owns it, and refuses the node with a 403 until the owner has set a valid Stellar `G...` address. The web app checks more when the owner saves the address: the account must exist, hold a USDC trustline, and not insist on a memo. The payout script checks all of that again before it pays.
+- **Wallet.** The browser asks for a challenge (`GET /api/wallet/challenge`), Freighter signs it (SEP-53), and `POST /api/wallet/signin` checks the signature and sets an HTTP-only cookie for 30 days. The challenge names the host and expires after 5 minutes. Nothing is stored: the nonce and the cookie are HMACs under a key derived from `NEON_AUTH_COOKIE_SECRET`. The account id is `stellar:<address>`, and that address is the account's wallet.
+- **Google**, through Neon Auth. The first time, the web app creates a wallet and stores its key encrypted with `JETT_WALLET_KEY` (`wallet_secret_enc`). On testnet it is funded by friendbot and given a USDC trustline. The dashboard can top up (x402, signed by the server), withdraw and send from it.
+
+API keys and node tokens are shown once. We store only their SHA-256 hash.
+
+A node connects with a node token. The coordinator looks up who owns it, and refuses the node with a 403 until the owner's account has a wallet. The payouts check more before they pay: the account must exist, hold a USDC trustline, and not insist on a memo.
 
 We never keep a separate "amount owed" number that could drift. What a contributor is owed is always worked out from the records: everything they earned in `jobs`, minus every payout that wasn't marked failed. That's the `contributor_totals` view.
+
+## Withdrawals
+
+Unspent credit can go back to the account's wallet (`web/lib/withdraw.ts`). In one transaction, the amount comes off `accounts.balance` (it can't go below zero, and credit held for a running call isn't in the balance) and a `pending` row with the payment's hash goes into `withdrawals`. Then the treasury sends the payment. If Stellar rejects it, the row becomes `failed` and the credit comes back, once. If the outcome is unknown, the 5-minute loop looks the hash up: found means `sent`; not found after the payment's time limit means `failed` and the credit comes back. Withdrawals have their own table, so they never change what a node owner is owed.
 
 ## Paying nodes
 
@@ -163,13 +172,12 @@ stateDiagram-v2
     failed --> [*]: still owed, paid again next run
 ```
 
-The operator runs `web/scripts/payout.mjs` with the treasury's secret key in `STELLAR_SECRET`. It refuses to start if that key doesn't belong to `JETT_PAY_TO`, or if the payout asset isn't the token callers pay in. Here's what it does:
+The web app runs the payout every 5 minutes with the key in `JETT_TREASURY_SECRET`, or the operator runs `web/scripts/payout.mjs` with it in `JETT_TREASURY_SECRET` or `STELLAR_SECRET`. It refuses to start if that key doesn't belong to `JETT_PAY_TO`, or if the payout asset isn't the token callers pay in. Here's what it does:
 
-1. It takes a Postgres lock, so two runs can't overlap.
-2. It settles earlier payouts still marked `pending`. If the transaction is on Stellar, they become `sent` (or `failed`, if it failed there). If it isn't there and its 5-minute time limit has passed, it can never land, so they become `failed`. If it could still land, the script stops and asks you to run it again in a few minutes.
-3. It builds one transaction with a payment for each person owed at least `JETT_PAYOUT_MIN`, up to 100 people. It skips addresses that can't receive USDC, and checks that the treasury holds enough.
-4. It saves the rows as `pending`, with the transaction's hash, before sending anything. Then it sends.
-5. If Stellar rejects the transaction because of some of the addresses, those people are left out and everyone else is paid in a fresh transaction straight away. If it's rejected for any other reason, the run stops. If the outcome is unknown, the rows stay `pending` for the next run.
+1. It settles earlier payouts still marked `pending`. If the transaction is on Stellar, they become `sent` (or `failed`, if it failed there). If it isn't there and its 5-minute time limit has passed, it can never land, so they become `failed`. If it could still land, the script stops and asks you to run it again in a few minutes.
+2. It builds one transaction with a payment for each person owed at least `JETT_PAYOUT_MIN`, up to 100 people. It skips addresses that can't receive USDC, and checks that the treasury holds enough.
+3. It saves the rows as `pending`, with the transaction's hash, before sending anything. It does this under a table lock and only if everyone is still owed that much, so two runs at once can't pay the same earnings. Then it sends.
+4. If Stellar rejects the transaction because of some of the addresses, those people are left out and everyone else is paid in a fresh transaction straight away. If it's rejected for any other reason, the run stops. If the outcome is unknown, the rows stay `pending` for the next run.
 
 So a crash at any point can't pay anyone twice. A `pending` row already counts as paid. And the transaction's time limit means that, sooner or later, we know for certain whether it landed.
 

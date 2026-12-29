@@ -1,0 +1,29 @@
+export const metadata = { title: "Receipts" };
+
+# Receipts
+
+Every answer comes with `jett_receipt`, a record of the call that Jett signed with its ed25519 key.
+You can check it later, without trusting the database.
+
+```json
+"jett_receipt": {
+  "msg": "jett-receipt-v3|<job>|<payer>|<node wallet>|<model>|<tokens>|<sha256 request>|<sha256 answer>|<x402 tx>|<unix time>",
+  "sig": "<128 hex characters>",
+  "pubkey": "<64 hex characters>",
+  "fields": { "model": "...", "tokens": 46, "charged": "46", "x402_tx": "...", "ts": 1797716103 }
+}
+```
+
+## What it proves
+
+- Jett charged this payer for this many tokens of this model, at this time.
+- The request and the answer hash to these values. Change one character and the hash changes.
+- This node's wallet was credited for the work.
+
+It doesn't prove the node ran the model it claims. Nothing checks the inference itself yet.
+
+## Checking one
+
+Get Jett's public key from `GET $JETT_URL/pubkey`, then verify the signature over `msg`.
+[`examples/verify_receipt.mjs`](https://github.com/HimanshuM685/jett/blob/main/examples/verify_receipt.mjs)
+does it in a few lines. `charged` is in `fields` but not in the signed message.

@@ -1,0 +1,26 @@
+export const metadata = { title: "Top up, withdraw, send" };
+
+# Top up, withdraw, send
+
+Your dashboard has two balances. **Credit** is money inside Jett that pays for API calls. **Wallet** is
+what's on Stellar, in your account's wallet.
+
+## Add credit
+
+Moves USDC from your wallet to Jett's treasury, and adds the same amount to your credit. It's an x402
+payment, so it shows on Stellar. The smallest is 0.01 USDC.
+
+## Withdraw credit
+
+Moves unspent credit back to your wallet. The credit leaves your balance first, then the treasury
+pays you. If the network refuses the payment, the credit comes back. If we can't tell at first, the
+row shows **Confirming** until it settles, usually within ten minutes.
+
+Credit held for a call that's still running can't be withdrawn until the call ends.
+
+Some servers turn withdrawals off. The dashboard says so when they're off.
+
+## Send (Google accounts)
+
+Sends USDC from the wallet we hold to any Stellar address that holds USDC. Check the address: like any
+Stellar payment, it can't be undone. With your own wallet, send from Freighter instead.

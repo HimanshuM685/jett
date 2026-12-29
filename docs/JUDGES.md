@@ -34,6 +34,10 @@ Paying contributors is a list of transfers. Stellar does that natively, with up 
 
 The test that shows a payout isn't sent twice is "an unknown outcome that later lands is not paid again", in [payout.test.mjs](../web/scripts/payout.test.mjs).
 
+## Why does Jett hold wallets for Google users?
+
+So that someone with no Stellar wallet can still top up, get paid for a node and withdraw, in one click each. Their wallet's key is encrypted with `JETT_WALLET_KEY` and never leaves the server. Anyone who wants to hold their own key signs in with Freighter instead: Jett then only learns the address, and every top-up is approved in the extension. On mainnet, holding keys for people would need much more than encryption, and we say so in the docs.
+
 ## Why would an agent use this instead of OpenRouter? Who's the first user?
 
 Because it doesn't need an account. Any agent with a Stellar wallet can pay per call. Our first users are our own agents and the demo clients in `examples/`. We haven't measured demand beyond that.

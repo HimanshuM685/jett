@@ -1,0 +1,25 @@
+export const metadata = { title: "Troubleshooting a node" };
+
+# Troubleshooting
+
+Find the message your node printed, then the fix.
+
+| Message | What's wrong and how to fix it |
+|---|---|
+| `coordinator refused the node: HTTP 401` | The token is wrong or was revoked. Create a new one on [Run a node](/contribute). Check there are no quotes around it in `.env`. |
+| `coordinator refused the node: HTTP 403` | Your account's wallet isn't ready. Open the [dashboard](/dashboard) and click **Try again** under Wallet. |
+| `coordinator closed the connection` | Jett sells none of the models you offer. Compare `JETT_MODELS` with [Models](/models). |
+| `port 8080 is in use` | Another program has the port. Set `LLAMA_PORT` to a free one in `.env`. |
+| `JETT_MODELS names ..., but ... does not list it` | The model server doesn't have that model. Check the spelling, and run `curl $JETT_LOCAL/v1/models`. |
+| `disconnected: error sending request for url` | The model server isn't running, or `JETT_LOCAL` is wrong. |
+| `disconnected` again and again | Jett is down, or `JETT_COORDINATOR` is missing the `/node` at the end. |
+
+## My node is online but earns nothing
+
+Calls go to the least busy node for a model. If several nodes serve the same model, yours waits its
+turn. Serving a model fewer nodes offer helps; [Models](/models) shows how many serve each.
+
+## My earnings aren't paid
+
+Payouts start at 0.1 USDC owed. Below that, earnings wait. If you're owed more and nothing arrives,
+make sure your wallet holds USDC as an asset. See [Earnings and payouts](/docs/nodes/earnings).

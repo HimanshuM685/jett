@@ -8,6 +8,8 @@ It works like any OpenAI-style chat API. You can top up credit and use an API ke
 
 **Where we are:** this is a hackathon project on Stellar testnet. The whole flow works and is tested on our machines, against a real Postgres database and stand-ins for the payment service and the Stellar network. We haven't run it against the real testnet yet, so there are no transaction hashes to show you. The list of [what isn't finished](#what-isnt-finished) is honest; please read it before you rely on anything here.
 
+The web app has its own docs at `/docs`: getting started, running a node, the API, and running your own Jett. This README is the overview for people reading the code.
+
 ## Why we built it
 
 AI agents are starting to call other services on their own. Most AI APIs want a human to sign up, add a card and paste an API key somewhere. An agent can't do that, but it can hold a Stellar wallet. So we wanted an API an agent can pay for with nothing but that wallet.
@@ -31,7 +33,7 @@ flowchart LR
     end
     fac["x402 facilitator<br/>(stellar.007575.xyz)"]
     stellar[("Stellar testnet<br/>USDC")]
-    payout["Payout script<br/>(run by the operator)"]
+    payout["Payouts, every 5 minutes<br/>(web app, or the script)"]
 
     dev -->|chat request| coord
     agent -->|chat request + payment| coord
@@ -50,7 +52,7 @@ The **coordinator** is the centre of Jett. It's a Rust server that takes chat re
 
 A **node** is a small program on a contributor's machine. It keeps a WebSocket connection open to the coordinator and passes each job to a local `llama-server`, the model server from llama.cpp. It has its own repository, [jett-node](https://github.com/HimanshuM685/jett-node); this one holds the coordinator and the web app.
 
-The **web app** is where people sign in with Google, top up, create API keys, and set up their node. **Postgres** holds the balances, keys and a record of every answered call. API keys (`jett_sk_...`) and node tokens (`jett_nt_...`) are passwords kept in Postgres, not tokens on Stellar: the only asset Jett moves is USDC, and XLM only pays network fees.
+The **web app** is where people sign in, with Google or a Stellar wallet, top up, withdraw, create API keys, and set up their node. **Postgres** holds the balances, keys and a record of every answered call. API keys (`jett_sk_...`) and node tokens (`jett_nt_...`) are passwords kept in Postgres, not tokens on Stellar: the only asset Jett moves is USDC, and XLM only pays network fees.
 
 Payments go through an **x402 facilitator**. [x402](https://www.x402.org/) is a way to pay for a web request: the server answers `402 Payment Required` with a price, and the client sends the request again with a signed payment attached. The facilitator is a service that checks those payments and submits them to Stellar. Jett uses [stellar.007575.xyz](https://stellar.007575.xyz/docs), which needs no account or key.
 
@@ -89,7 +91,7 @@ There are two ways to pay.
 
 **Per call, without an account.** This is for agents. Send the request with no key and you get a `402` with the price. Pay it, send the request again, and get the answer. The payment is checked before any work starts, and it's only taken after a good answer comes back. Here you pay for the full reservation (prompt plus `max_tokens`), because an x402 payment is a fixed amount signed in advance. The facilitator doesn't take payments under 0.01 USDC, so that's the least a call costs this way. With today's small models, every call comes to less than that and is charged 0.01. For many calls, credit is much cheaper.
 
-Whichever way you pay, the node owner earns 80% of what the call cost and Jett keeps 20%. You can change the split with `JETT_NODE_SHARE`. Earnings build up in Postgres. The operator runs [`web/scripts/payout.mjs`](web/scripts/payout.mjs) to pay everyone who's owed more than `JETT_PAYOUT_MIN`, in plain USDC payments, with up to 100 people in one Stellar transaction. The script is careful never to pay anyone twice, even if it crashes halfway. There's no smart contract: paying people is a list of transfers, and Stellar already does that well.
+Whichever way you pay, the node owner earns 80% of what the call cost and Jett keeps 20%. You can change the split with `JETT_NODE_SHARE`. Earnings build up in Postgres. Every 5 minutes the web app pays everyone who's owed more than `JETT_PAYOUT_MIN` (when it has the treasury's key; otherwise the operator runs [`web/scripts/payout.mjs`](web/scripts/payout.mjs)), in plain USDC payments, with up to 100 people in one Stellar transaction. The script is careful never to pay anyone twice, even if it crashes halfway. There's no smart contract: paying people is a list of transfers, and Stellar already does that well.
 
 The public contributors page shows what each node has earned and been paid, with links to every top-up and payout on Stellar.
 
@@ -163,19 +165,20 @@ Everything else is in [docs/API.md](docs/API.md): top-ups, balances, receipts, e
 
 ## Run a node
 
-Sign in to the web app. On the "Run a node" page, set the Stellar address you want to be paid at and create a node token. If you don't have a wallet yet, the page can make a testnet one for you. Then, with Rust and llama.cpp installed:
+Sign in to the web app and create a node token on the "Run a node" page. Earnings go to your account's wallet, so there's no address to enter. The full guide is at `/docs/nodes` in the web app. With Rust and llama.cpp installed:
 
 ```bash
-git clone https://github.com/HimanshuM685/jett-node && cd jett-node
-./scripts/fetch-models.sh && ./scripts/llama.sh
+cd ~ && git clone https://github.com/HimanshuM685/jett-node && cd jett-node
+cp .env.example .env && chmod 600 .env
 ```
 
-That downloads the models and starts the model server. In a second terminal, start the node and point it at the coordinator:
+In `.env`, set `JETT_COORDINATOR` to `wss://<your-jett-host>/node` and `JETT_NODE_TOKEN` to your token. Then start it:
 
 ```bash
-JETT_COORDINATOR=wss://<your-jett-host>/node JETT_LOCAL=http://127.0.0.1:8080 \
-  JETT_NODE_TOKEN=<your token> cargo run --release
+./scripts/run.sh
 ```
+
+That downloads the models the first time (about 3 GB), then starts the model server and the node together.
 
 The node only makes outgoing connections, so you don't need to open any ports. Whatever it earns goes to the account that created the token. The [jett-node README](https://github.com/HimanshuM685/jett-node#readme) covers Docker, choosing models and taking more than one job at a time.
 
@@ -226,9 +229,9 @@ We'd rather you hear the gaps from us. Jett isn't ready for real money yet.
 
 Nothing has run on Stellar testnet yet. Every payment path is tested, but against stand-ins, so there are no real transactions to show.
 
-Jett holds people's money. Credit balances live in our database, and the money sits in the treasury until payouts run. The testnet wallets the web app can create for contributors are also held by Jett until their owner exports the key. On mainnet that would be a legal question as well as a technical one.
+Jett holds people's money. Credit balances live in our database, and the money sits in the treasury until payouts run. People who sign in with Google get a wallet whose key Jett holds, encrypted. People who sign in with Freighter keep their own key. On mainnet that would be a legal question as well as a technical one.
 
-Payouts don't happen on their own. Someone has to run the payout script.
+Payouts and withdrawals run on their own only when the server holds the treasury's key (`JETT_TREASURY_SECRET`), which makes it a hot wallet. Without it, someone has to run the payout script, and withdrawals are off.
 
 We can't prove a node ran the model it says it did. Receipts record a hash of the request and of the answer's text (tool calls aren't covered), but nothing checks the inference itself. We plan to add spot checks with known prompts.
 
@@ -236,7 +239,7 @@ The coordinator is central. It sees every prompt and answer, signs the receipts,
 
 If a top-up's payment outcome is unknown (the API returns `424`), it isn't credited on its own. An operator has to check the transaction on Stellar and add the credit by hand.
 
-The list of connected nodes, and the record of payments already used, are kept in memory. After a restart, nodes reconnect on their own.
+The list of connected nodes, and the record of payments already used, are kept in memory. After a restart, nodes reconnect on their own, and the database still refuses a Stellar transaction that already paid for something.
 
 The node runs straight on the contributor's machine, not in a locked-down container. We plan to add a hardened setup to jett-node.
 
@@ -267,7 +270,7 @@ JETT_LOCAL=http://127.0.0.1:8080 cargo test real_models -- --ignored --nocapture
 | Path | What it is |
 |---|---|
 | `crates/jett-coordinator` | The coordinator (Rust): API, payments, credit, routing, receipts. |
-| `web/` | The web app (Next.js), and the payout script in `web/scripts`. |
+| `web/` | The web app (Next.js), its docs at `/docs` (`web/app/docs`), and the payout script in `web/scripts`. |
 | `db/migrations` | The database schema. The coordinator applies it when it starts. |
 | `models.json` | The models for sale, with their prices. |
 | `scripts/` | Tokenizer downloads, the container's start script, and the demo. |

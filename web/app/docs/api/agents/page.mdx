@@ -1,0 +1,19 @@
+export const metadata = { title: "For agents" };
+
+# For agents
+
+Jett is built to be used by programs, not just people. An agent with a Stellar wallet can find the
+models, pay and get an answer with no account and no human in the loop.
+
+1. `GET $JETT_URL/v1/models` lists the models, their prices and how many nodes serve each.
+2. `POST $JETT_URL/v1/chat/completions` with `model`, `messages` and `max_tokens`.
+3. Pay the `402` with x402 as described in [Pay per call](/docs/api/x402), and retry.
+4. Read `choices[0].message.content`. Keep `jett_receipt` if you need proof of what you paid for.
+
+For an agent that makes many calls, give it an API key and credit instead: each call then costs only
+the tokens it used.
+
+The repository's [`AGENTS.md`](https://github.com/HimanshuM685/jett/blob/main/AGENTS.md) has the same
+steps in a form you can hand to an agent.
+
+Never give an agent your main wallet's secret key. Make a separate wallet with only what it needs.

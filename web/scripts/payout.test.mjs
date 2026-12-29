@@ -15,7 +15,7 @@ const [alice, bob, broke, exchange] = [0, 1, 2, 3].map(() => Keypair.random().pu
 
 /** Horizon stand-in. `submit` decides what POST /transactions does; landed hashes are found later. */
 function horizon() {
-  const h = { submit: "ok", noTrust: null, landed: new Map(), sent: [] };
+  const h = { submit: "ok", noTrust: null, meet: null, landed: new Map(), sent: [] };
   const account = (id, usdc) => ({
     id, account_id: id, sequence: "100", subentry_count: 0, last_modified_ledger: 1, paging_token: id,
     thresholds: { low_threshold: 0, med_threshold: 0, high_threshold: 0 }, flags: {}, signers: [], data: id === exchange ? { "config.memo_required": "MQ==" } : {},
@@ -31,6 +31,12 @@ function horizon() {
     req.on("end", () => {
       const send = (status, v) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(v));
       const [, kind, id] = req.url.split("?")[0].split("/");
+      if (h.meet && id === treasury.publicKey()) {
+        // hold both runs here, after they read what is owed and before they save a payment
+        h.meet.push(() => send(200, account(id, accounts[id])));
+        if (h.meet.length === 2) h.meet.splice(0).forEach((go) => go());
+        return;
+      }
       if (req.method === "GET" && kind === "accounts") return id in accounts ? send(200, account(id, accounts[id])) : send(404, {});
       if (req.method === "GET" && kind === "transactions") {
         return h.landed.has(id) ? send(200, { hash: id, successful: h.landed.get(id) }) : send(404, {});
@@ -117,6 +123,19 @@ test("pays everyone owed above the minimum, once, in one transaction", async () 
     const again = await t.run();
     assert.match(again.out, /nothing to pay/);
     assert.equal(t.h.sent.length, 1, "a second run sends nothing");
+  } finally { await t.done(); }
+});
+
+test("two runs at once pay everyone only once", async () => {
+  const t = await setup();
+  try {
+    t.h.meet = [];
+    const runs = await Promise.all([t.run(), t.run()]);
+    assert.deepEqual(runs.map((r) => r.code).sort(), [0, 1], runs.map((r) => r.out).join("\n"));
+    assert.ok(runs.some((r) => r.out.includes("another payout run is in progress")));
+    assert.equal(t.h.sent.length, 1);
+    assert.equal((await t.db.query("SELECT count(*)::int AS n FROM payouts")).rows[0].n, 2);
+    assert.deepEqual(await t.owed(), { alice: 0, bob: 0, broke: 5_000_000, carol: 1_000 });
   } finally { await t.done(); }
 });
 

@@ -1,0 +1,59 @@
+export const metadata = { title: "Install and start" };
+
+# Install and start
+
+## 1. Create a node token
+
+Open [Run a node](/contribute) and click **Create node token**. Copy it now: we show it once. The
+same page shows the coordinator address for this site, which ends in `/node`.
+
+## 2. Get the code
+
+Clone jett-node in your home folder and make its settings file:
+
+```bash
+cd ~ && git clone https://github.com/HimanshuM685/jett-node && cd jett-node
+cp .env.example .env && chmod 600 .env
+```
+
+Open `.env` and fill in the two blanks:
+
+```bash
+JETT_COORDINATOR=wss://jett.example.com/node
+JETT_NODE_TOKEN=jett_nt_...
+```
+
+Don't put quotes around the values. Docker would send the quotes as part of your token, and the
+coordinator would refuse it.
+
+## 3a. Start it with Cargo
+
+```bash
+./scripts/run.sh
+```
+
+It builds the node, downloads the models the first time, and starts the model server and the node
+together. When it's in, it prints `connected to ..., offering ...`. If the connection drops, it
+tries again every 3 seconds. Press Ctrl-C to stop both.
+
+Already running a model server? Set `JETT_LOCAL` in `.env` to its address, for example
+`http://127.0.0.1:8080`, and the script starts only the node.
+
+## 3b. Or start it with Docker
+
+```bash
+./scripts/fetch-models.sh
+docker compose up -d --build
+docker compose logs -f node
+```
+
+This runs the model server and the node in containers, and they restart with Docker. Inside a
+container, `localhost` is the container itself, so to reach a Jett on the same computer use
+`ws://host.docker.internal:8787/node`.
+
+## Keep the token safe
+
+Anyone with your token can serve as your node and read the prompts sent to it. If it leaks, revoke
+it on [Run a node](/contribute) and create a new one.
+
+Next: [Settings](/docs/nodes/settings).

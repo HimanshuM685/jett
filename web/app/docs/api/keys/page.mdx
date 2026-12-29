@@ -1,0 +1,41 @@
+export const metadata = { title: "API keys and credit" };
+
+# API keys and credit
+
+An API key lets you pay for calls from your credit. It's the cheapest way to use Jett for more than
+a few calls.
+
+## How a call is charged
+
+Before a call runs, Jett sets aside enough credit for the prompt plus `max_tokens`. When the answer
+comes back, you pay for the tokens actually used, and the rest is returned. A call that fails costs
+nothing. `jett_receipt.fields.charged` in the response is what the call cost, in USDC's smallest
+unit (seven decimal places).
+
+If your credit can't cover the hold, you get a `402` with no `PAYMENT-REQUIRED` header. Add credit
+and try again.
+
+## Keys
+
+Create keys on the [dashboard](/dashboard). We show a key once and keep only a hash of it. Send it
+as a bearer token:
+
+```bash
+curl $JETT_URL/v1/chat/completions \
+  -H "authorization: Bearer $JETT_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"model": "llama-3.2-1b-instruct", "max_tokens": 100,
+       "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+Revoke a key on the dashboard and it stops working on the next call.
+
+## Credit from code
+
+```bash
+curl $JETT_URL/v1/credits -H "authorization: Bearer $JETT_API_KEY"
+```
+
+To top up from a script, `POST /v1/credits/topup` with `{"amount": "<base units>"}` and pay the `402`
+with x402, as in [`examples/topup.mjs`](https://github.com/HimanshuM685/jett/blob/main/examples/topup.mjs).
+The smallest top-up is `100000`, which is 0.01 USDC.

@@ -1,8 +1,9 @@
 target
 .git
-.env
+**/.env*
 docs
 models
 examples/node_modules
 web/node_modules
 web/.next
+jett-node

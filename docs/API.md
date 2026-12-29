@@ -37,7 +37,8 @@ The amount depends on the request: `price = max(100000, ceil(reserve * price_per
 |---|---|
 | `stream` | Forced to `false`. |
 | `max_tokens` | Falls back to `max_completion_tokens`, then 1024. Capped at the model's `max_output_tokens`. |
-| `messages`, `temperature`, `top_p`, `top_k`, `min_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `tools`, `tool_choice`, `parallel_tool_calls` | Forwarded. |
+| `messages` | Required, forwarded. Text only: `content` is a string, `null` or missing, or an array of `{"type": "text", ...}` parts. Images, audio and other media are refused with `400`. |
+| `temperature`, `top_p`, `top_k`, `min_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `tools`, `tool_choice`, `parallel_tool_calls` | Forwarded. |
 | `model` | Required. An id from `GET /v1/models`. |
 | Anything else (`n`, `grammar`, `response_format`, `logprobs`, ...) | Removed. |
 
@@ -52,7 +53,7 @@ The amount depends on the request: `price = max(100000, ceil(reserve * price_per
 }
 ```
 
-`request_sha256` is over the normalised JSON forwarded to the node (keys sorted). `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is the prompt tokens plus the coordinator's own count of the answer (its text, and any `tool_calls` as JSON), capped at the reservation. The node's reported usage is not billed. Tool calls are counted but not covered by `response_sha256`. `model` is the catalog id the caller asked for. `charged` is what the call cost in asset base units (not part of the signed message). For a credit call, `payer` is `account:<user id>` and `x402_tx` is empty.
+`request_sha256` is over the normalised JSON forwarded to the node (keys sorted). `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is the prompt tokens plus the coordinator's own count of the answer (its text, and any `tool_calls` as JSON), capped at the reservation. The node's reported usage is not billed. Only what is counted is returned: each message has `role`, `content` and `tool_calls`, and anything else a node sends (such as `reasoning_content`) is dropped. Tool calls are counted but not covered by `response_sha256`. `model` is the catalog id the caller asked for. `charged` is what the call cost in asset base units (not part of the signed message). For a credit call, `payer` is `account:<user id>` and `x402_tx` is empty.
 
 ### Errors
 
@@ -61,7 +62,7 @@ JSON `{"error": "..."}` unless noted.
 | Status | Meaning |
 |---|---|
 | 401 | API key unknown or revoked. |
-| 400 | Body is not a JSON object, `model` or `messages` is missing, the prompt plus `max_tokens` does not fit the model's context, or `PAYMENT-SIGNATURE` is malformed or carries no signed auth entry. |
+| 400 | Body is not a JSON object, `model` or `messages` is missing, a message holds anything but text, the prompt plus `max_tokens` does not fit the model's context, or `PAYMENT-SIGNATURE` is malformed or carries no signed auth entry. |
 | 402 | Payment required or rejected (with a fresh `PAYMENT-REQUIRED` header): missing, does not match the requirements, already used, rejected by the facilitator, or settlement failed. The node did no work unless the message says settlement failed. |
 | 404 | `model` is not in the catalog. Checked before any payment. |
 | 413 / 415 | Body too large (over 2 MB): plain text from the HTTP layer. |
@@ -104,7 +105,7 @@ Buys credit for the account that owns the API key: `Authorization: Bearer jett_s
 
 For people writing their own node; [jett-node](https://github.com/HimanshuM685/jett-node) implements it.
 
-1. Connect with header `Authorization: Bearer <node token>` (from the contributor page). Unknown or revoked token: HTTP 401. Owner has no valid `G...` payout address: HTTP 403. Earnings go to that owner.
+1. Connect with header `Authorization: Bearer <node token>` (from the contributor page). Unknown or revoked token: HTTP 401. Owner's account has no wallet yet: HTTP 403. Earnings go to that owner.
 2. Within 10 seconds send one text frame: `{"models":["qwen2.5-1.5b-instruct"],"capacity":2}` (`capacity` 1 to 64 over all models, at least one model from the coordinator's catalog, others are ignored). Otherwise the coordinator drops the socket.
 3. Receive:
    - `{"t":"job","id":"<uuid>","body":{...},"timeout_secs":120}`: run the OpenAI chat body against your local server; `body.model` is one of the ids you sent. The coordinator stops waiting after `timeout_secs`.

@@ -118,7 +118,8 @@ pub struct JobRow<'a> {
     pub receipt: &'a str,
 }
 
-pub async fn record_job(db: &PgPool, j: &JobRow<'_>) -> sqlx::Result<()> {
+/// false: its x402 transaction already paid for another call or a top-up, so nothing is recorded.
+pub async fn record_job(db: &PgPool, j: &JobRow<'_>) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
     if let Some((hold, user)) = j.held {
         let ended = sqlx::query("DELETE FROM holds WHERE id = $1::uuid")
@@ -134,9 +135,11 @@ pub async fn record_job(db: &PgPool, j: &JobRow<'_>) -> sqlx::Result<()> {
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query(
+    let new = sqlx::query(
         "INSERT INTO jobs (id, user_id, payer, x402_tx, node_owner, model, tokens, charged, node_share, fee, receipt)
-         VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+         SELECT $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+         WHERE NOT EXISTS (SELECT 1 FROM topups WHERE tx_hash = $4)
+         ON CONFLICT (x402_tx) DO NOTHING",
     )
     .bind(j.id)
     .bind(j.held.map(|(_, user)| user))
@@ -150,11 +153,16 @@ pub async fn record_job(db: &PgPool, j: &JobRow<'_>) -> sqlx::Result<()> {
     .bind(big(j.charged - j.node_share))
     .bind(j.receipt)
     .execute(&mut *tx)
-    .await?;
-    tx.commit().await
+    .await?
+    .rows_affected()
+        == 1;
+    if new {
+        tx.commit().await?;
+    }
+    Ok(new)
 }
 
-/// Credit a settled top-up once. false: this transaction was already credited.
+/// Credit a settled top-up once. false: this transaction was already credited, or paid for a call.
 pub async fn credit_topup(
     db: &PgPool,
     tx_hash: &str,
@@ -168,7 +176,8 @@ pub async fn credit_topup(
         .execute(&mut *tx)
         .await?;
     let new = sqlx::query(
-        "INSERT INTO topups (tx_hash, user_id, payer, amount) VALUES ($1, $2, $3, $4)
+        "INSERT INTO topups (tx_hash, user_id, payer, amount) SELECT $1, $2, $3, $4
+         WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE x402_tx = $1)
          ON CONFLICT DO NOTHING",
     )
     .bind(tx_hash)

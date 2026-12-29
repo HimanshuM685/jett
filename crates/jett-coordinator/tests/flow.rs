@@ -71,6 +71,10 @@ struct Fac {
     settle_delay_ms: AtomicUsize,
 }
 
+fn settled(tx: &str) -> Value {
+    json!({"success": true, "transaction": tx, "network": "stellar:testnet", "payer": "GPAYER"})
+}
+
 async fn start_fac() -> (String, Arc<Fac>) {
     use axum::{
         extract::State,
@@ -102,7 +106,7 @@ async fn start_fac() -> (String, Arc<Fac>) {
             }
         }))
         .route("/settle", post(move |State(f): State<Arc<Fac>>, h: HeaderMap| async move {
-            f.settle.fetch_add(1, SeqCst);
+            let n = f.settle.fetch_add(1, SeqCst);
             assert!(!h.contains_key("authorization"));
             tokio::time::sleep(Duration::from_millis(f.settle_delay_ms.load(SeqCst) as u64)).await;
             if let Some((s, b)) = f.settle_next.lock().unwrap().take() {
@@ -111,7 +115,9 @@ async fn start_fac() -> (String, Arc<Fac>) {
             if let Some(r) = canned(&f.settle_as) {
                 return r;
             }
-            Json(json!({"success": true, "transaction": "abc123", "network": "stellar:testnet", "payer": "GPAYER"})).into_response()
+            // every settlement is its own transaction, the first one "abc123"
+            let tx = if n == 0 { "abc123".to_string() } else { format!("abc123-{n}") };
+            Json(settled(&tx)).into_response()
         }))
         .with_state(fac.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -529,6 +535,31 @@ async fn payment_cannot_be_replayed() {
     assert_eq!(fac.settle.load(SeqCst), 1);
 }
 
+/// The replay guard is in memory. After a restart the database still refuses a spent transaction.
+#[tokio::test]
+async fn a_transaction_pays_once_even_without_the_replay_guard() {
+    let (fu, fac) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    fake_node(&e, "m", reply("hello")).await;
+    let key = format!("Bearer {KEY}");
+    let auth = [("authorization", key.as_str())];
+    // new nonces stand for a guard that has forgotten the payment
+    *fac.settle_as.lock().unwrap() = Some((200, settled("call")));
+    assert_eq!(pay(&e, "a").await.status(), 200);
+    let again = pay(&e, "b").await;
+    assert_eq!(again.status(), 402);
+    assert!(!again.text().await.unwrap().contains("hello"));
+    let v: Value = topup(&e, &auth, "c").await.json().await.unwrap();
+    assert_eq!(v["credited"], false, "a call's payment is not credit too");
+    assert_eq!(balance(&e, "buyer").await, 0);
+
+    *fac.settle_as.lock().unwrap() = Some((200, settled("topup")));
+    let v: Value = topup(&e, &auth, "d").await.json().await.unwrap();
+    assert_eq!(v["credited"], true);
+    assert_eq!(pay(&e, "e").await.status(), 402);
+    assert_eq!(count(&e, "SELECT count(*) FROM jobs").await, 1);
+}
+
 #[tokio::test]
 async fn failed_job_is_never_settled_and_payment_can_be_retried() {
     let (fu, fac) = start_fac().await;
@@ -647,6 +678,37 @@ async fn tool_calls_are_counted_without_the_nodes_report() {
     let body: Value = credit_call(&e, KEY, &ask).await.json().await.unwrap();
     let want = ask["messages"].to_string().len() + calls.to_string().len();
     assert_eq!(body["jett_receipt"]["fields"]["tokens"], want);
+}
+
+#[tokio::test]
+async fn text_that_is_not_billed_is_not_returned() {
+    let (fu, _fac) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    let answer = json!({
+        "id": "x", "timings": "FREE",
+        "choices": [
+            {"index": 0, "finish_reason": "stop", "logprobs": "FREE",
+             "message": {"role": "assistant", "content": "ok", "reasoning_content": "FREE"}},
+            {"message": {"content": [{"type": "text", "text": "FREE"}], "tool_calls": "FREE"}},
+            {"message": "FREE"},
+            "FREE",
+        ],
+    });
+    fake_node(&e, "m", Mode::Raw(answer)).await;
+    sql(
+        &e,
+        "UPDATE accounts SET balance = 10000 WHERE user_id = 'buyer'",
+    )
+    .await;
+    let r = credit_call(&e, KEY, &chat_body()).await;
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert!(!body.to_string().contains("FREE"), "{body}");
+    assert_eq!(body["id"], "x");
+    assert_eq!(
+        body["choices"][0],
+        json!({"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}})
+    );
 }
 
 #[tokio::test]
@@ -784,7 +846,7 @@ async fn caller_cannot_widen_the_work_a_node_does() {
                 let res = JobResult {
                     id: j.id,
                     ok: true,
-                    body: json!({"choices": [{"message": {"content": "ok"}}], "seen": j.body}),
+                    body: json!({"choices": [{"message": {"content": j.body.to_string()}}]}),
                 };
                 tx.send(Message::text(serde_json::to_string(&res).unwrap()))
                     .await
@@ -797,7 +859,8 @@ async fn caller_cannot_widen_the_work_a_node_does() {
     }
     let evil = json!({"model": "m", "stream": true, "max_tokens": 99999, "n": 8, "n_predict": 99999, "grammar": "x", "logit_bias": {"1": 5}, "response_format": {"type": "json_object"}, "json_schema": {}, "logprobs": true, "top_logprobs": 200, "n_probs": 9, "ignore_eos": true, "min_tokens": 9, "max_completion_tokens": 9, "temperature": 0.5, "messages": []});
     let body: Value = pay_for(&e, "evil", &evil).await.json().await.unwrap();
-    let seen = &body["seen"];
+    let seen: Value =
+        serde_json::from_str(body["choices"][0]["message"]["content"].as_str().unwrap()).unwrap();
     assert_eq!(seen["stream"], false);
     assert_eq!(seen["max_tokens"], 2048, "the model's own limit");
     let keys: Vec<_> = seen.as_object().unwrap().keys().collect();
@@ -1151,7 +1214,7 @@ async fn paid_calls_are_recorded_and_credit_the_node_owner() {
         (jobs, earned, owed),
         (3, 3 * (price * 80 / 100), 3 * (price * 80 / 100))
     );
-    let n = "SELECT count(*) FROM jobs WHERE x402_tx = 'abc123' AND user_id IS NULL AND charged = node_share + fee";
+    let n = "SELECT count(*) FROM jobs WHERE x402_tx LIKE 'abc123%' AND user_id IS NULL AND charged = node_share + fee";
     assert_eq!(count(&e, n).await, 3);
 }
 
@@ -1481,7 +1544,8 @@ async fn topup_is_credited_once_per_transaction() {
         (&v["credited"], &v["balance"]),
         (&json!(true), &json!("100000"))
     );
-    // the stub settles every payment as transaction "abc123": the second must not count
+    // a facilitator that answers with a transaction already credited: the second must not count
+    *fac.settle_as.lock().unwrap() = Some((200, settled("abc123")));
     let v: Value = topup(&e, &auth, "t2").await.json().await.unwrap();
     assert_eq!(
         (&v["credited"], &v["balance"]),
@@ -1589,10 +1653,12 @@ async fn bad_model_or_oversized_prompt_is_refused_before_payment() {
     let (fu, fac) = start_fac().await;
     let e = start(&fu, 2000).await;
     let long = json!([{"role": "user", "content": "x".repeat(4000)}]);
+    let image = json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://192.168.0.1/"}}]}]);
     for (body, want) in [
         (json!({"messages": []}), 400),
         (json!({"model": "nope", "messages": []}), 404),
         (json!({"model": "m"}), 400),
+        (json!({"model": "m", "messages": image}), 400),
         (
             json!({"model": "m", "max_tokens": 100, "messages": long}),
             400,

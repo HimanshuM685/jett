@@ -1,7 +1,9 @@
 import type { NextConfig } from "next";
+import createMDX from "@next/mdx";
 
 const nextConfig: NextConfig = {
   output: "standalone", // web/Dockerfile runs .next/standalone/server.js
+  pageExtensions: ["ts", "tsx", "mdx"], // the docs at /docs are .mdx pages
   turbopack: {
     rules: {
       "*.css": {
@@ -12,4 +14,4 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+export default createMDX()(nextConfig);

@@ -1,0 +1,45 @@
+export const metadata = { title: "Deploy" };
+
+# Run your own Jett
+
+Jett is one Docker container, holding the coordinator and this web app, behind NGINX. The full,
+step-by-step guide for a fresh Linux server is
+[docs/DEPLOY.md](https://github.com/HimanshuM685/jett/blob/main/docs/DEPLOY.md). Here's the shape of it.
+
+## What you need
+
+- A Linux server with Docker, and a domain pointing at it.
+- A Postgres database. We use [Neon](https://neon.tech), with Neon Auth for Google sign-in.
+- A Stellar account to be the treasury, able to hold USDC.
+
+## Set it up
+
+```bash
+git clone https://github.com/HimanshuM685/jett && cd jett
+cp .env.example .env && chmod 600 .env
+```
+
+Fill in the blanks in `.env`. The file says where each value comes from. Then start it:
+
+```bash
+docker compose up -d --build
+```
+
+The container listens on `127.0.0.1:3000` (the web app) and `127.0.0.1:8787` (the API and node
+WebSocket). [`deploy/nginx.conf`](https://github.com/HimanshuM685/jett/blob/main/deploy/nginx.conf)
+serves both on one domain with HTTPS.
+
+## Automatic payouts and withdrawals
+
+Set `JETT_TREASURY_SECRET` to the treasury's secret key and the web app pays node earnings every 5
+minutes, and lets people withdraw credit. Leave it blank and both are off: you run
+`web/scripts/payout.mjs` yourself, with the key in the environment, from a machine you trust more.
+Read [Security](/docs/self-host/security) before you choose.
+
+## Check it
+
+```bash
+curl -s https://jett.example.com/pubkey
+```
+
+That prints 64 hex characters. Then sign in, add a node, and make a call.

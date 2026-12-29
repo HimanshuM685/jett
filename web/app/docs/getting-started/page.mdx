@@ -1,0 +1,58 @@
+export const metadata = { title: "Getting started" };
+
+# Getting started
+
+This takes you from nothing to your first answer. You need a browser, and either a Google account
+or the [Freighter](https://www.freighter.app) wallet extension.
+
+## 1. Sign in
+
+Open [Sign in](/signin) and pick one:
+
+- **Continue with Google.** We create a Stellar wallet for you and keep its key, encrypted, on our
+  server. On testnet it comes funded with test XLM and ready to hold USDC.
+- **Use wallet.** Freighter asks you to sign a short message that proves the address is yours. It
+  moves no money. Your own wallet becomes your account's wallet, and we never see its key.
+
+Either way, your account has one wallet. It's where top-ups come from, where withdrawals go, and
+where node earnings are paid. [Sign-in and wallets](/docs/accounts) explains the difference.
+
+## 2. Get some test USDC
+
+On testnet, get free USDC from [Circle's faucet](https://faucet.circle.com): choose Stellar and
+paste your wallet address from the dashboard.
+
+## 3. Add credit
+
+On the [dashboard](/dashboard), enter an amount under **Add credit**. With a Google account we pay
+from the wallet we hold for you. With Freighter, you approve the payment in the extension. The
+smallest top-up is 0.01 USDC, and a few cents of credit buys thousands of calls.
+
+## 4. Create an API key
+
+Under **API keys**, click **Create API key**. Copy it straight away: we show it once and only keep a
+hash of it.
+
+## 5. Make a call
+
+Set two variables in your terminal, then send a request. `JETT_URL` is the address of this site.
+
+```bash
+export JETT_URL=https://jett.example.com
+export JETT_API_KEY=jett_sk_...
+curl $JETT_URL/v1/chat/completions \
+  -H "authorization: Bearer $JETT_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"model": "qwen2.5-1.5b-instruct", "max_tokens": 200,
+       "messages": [{"role": "user", "content": "Write a haiku about ledgers."}]}'
+```
+
+The answer is in `choices[0].message.content`. Next to it is `jett_receipt`, a signed record of what
+the call cost. Your dashboard shows the call under **Usage**.
+
+Any OpenAI client works too. Point its base URL at `$JETT_URL/v1` and use your key as the API key.
+
+## Next
+
+- See which models are online on [Models](/models).
+- Learn what a call costs in [API keys and credit](/docs/api/keys).

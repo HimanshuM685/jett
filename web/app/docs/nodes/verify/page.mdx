@@ -1,0 +1,34 @@
+export const metadata = { title: "Check it's working" };
+
+# Check it's working
+
+## In the node's output
+
+A healthy node prints one line when it connects:
+
+```
+connected to wss://jett.example.com/node, offering qwen2.5-1.5b-instruct, smollm2-1.7b-instruct, llama-3.2-1b-instruct
+```
+
+With Docker, see it with `docker compose logs -f node`.
+
+## On this site
+
+Open [Models](/models). The **Nodes online** column counts your node within a few seconds of it
+connecting.
+
+## Send it a call
+
+Make a call to a model your node serves, as in [Getting started](/docs/getting-started). If yours is
+the only node, it answers. A minute later, [Run a node](/contribute) shows the call under **Calls
+answered**, and what it earned.
+
+## Check the model server on its own
+
+If the node connects but calls fail, ask the model server directly:
+
+```bash
+curl http://127.0.0.1:8080/v1/models
+```
+
+It should list the models by the same names Jett uses.
