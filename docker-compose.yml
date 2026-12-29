@@ -21,10 +21,11 @@ services:
     profiles: ["public"]
     image: caddy:2
     restart: unless-stopped
+    entrypoint: ["sh", "-c", '[ -n "$$JETT_DOMAIN" ] || { echo "set JETT_DOMAIN in .env"; exit 1; }; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile']
     depends_on: [app]
     ports: ["80:80", "443:443"]
     environment:
-      JETT_DOMAIN: ${JETT_DOMAIN:-}       # Caddy refuses to start without it
+      JETT_DOMAIN: ${JETT_DOMAIN:-}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
