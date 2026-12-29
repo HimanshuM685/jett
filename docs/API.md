@@ -4,7 +4,7 @@ This page lists every endpoint Jett has, what it returns, and every error you ca
 
 All paths are relative to your coordinator, for example `https://jett.example.com`. Payments use x402 version 2 with the `exact` scheme on Stellar ([spec](https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_stellar.md)). An `exact` payment is for a fixed amount, signed by the payer before the call runs.
 
-There are two ways to pay. With credit, you send an API key from your dashboard as `Authorization: Bearer jett_sk_...`, after topping up with `POST /v1/credits/topup`. You pay for the tokens each call actually uses. Per call, you send no key and attach an x402 payment to each request instead. You pay for the tokens reserved (the prompt plus `max_tokens`), because the amount is fixed before the call runs.
+There are two ways to pay. With credit, you send an API key from your dashboard as `Authorization: Bearer jett_sk_...`, after topping up with `POST /v1/credits/topup`. You pay for the tokens each call actually uses. Per call, you send no key and attach an x402 payment to each request instead. You pay for the tokens reserved (the prompt plus `max_tokens`), because the amount is fixed before the call runs, and at least 0.01 USDC.
 
 ## `POST /v1/chat/completions`
 
@@ -12,7 +12,7 @@ OpenAI-compatible chat completion.
 
 ### With an API key
 
-The coordinator holds the most the call can cost (the per-call price below) from your credit, runs it, charges `ceil(tokens * price_per_1k / 1000)` for the tokens billed and returns the rest. A failed call costs nothing. Not enough credit: `402` with `{"error": "insufficient credit: ..."}` and no `PAYMENT-REQUIRED` header. Unknown or revoked key: `401`.
+The coordinator holds the most the call can cost (`ceil(reserve * price_per_1k_tokens / 1000)`, with `reserve` as below) from your credit, runs it, charges `ceil(tokens * price_per_1k / 1000)` for the tokens billed and returns the rest. A failed call costs nothing. Not enough credit: `402` with `{"error": "insufficient credit: ..."}` and no `PAYMENT-REQUIRED` header. Unknown or revoked key: `401`.
 
 ### Without a key (x402)
 
@@ -21,15 +21,15 @@ The coordinator holds the most the call can cost (the per-call price below) from
 ```json
 {"x402Version": 2, "error": "PAYMENT-SIGNATURE header is required",
  "resource": {"url": "https://jett.example.com/v1/chat/completions", "mimeType": "application/json"},
- "accepts": [{"scheme": "exact", "network": "stellar:testnet", "amount": "1051",
+ "accepts": [{"scheme": "exact", "network": "stellar:testnet", "amount": "100000",
    "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
-   "payTo": "G...", "maxTimeoutSeconds": 480, "extra": {"areFeesSponsored": true}}]}
+   "payTo": "G...", "maxTimeoutSeconds": 300, "extra": {"areFeesSponsored": true}}]}
 ```
 
 2. Build and sign the payment for `accepts[0]` and send the **same body** again with `PAYMENT-SIGNATURE` (base64 JSON `PaymentPayload`: `x402Version`, `resource`, `accepted`, `payload.transaction`). The `@x402/fetch` client does both steps ([examples/pay.mjs](../examples/pay.mjs)).
 3. On success: `200`, the completion JSON, header `PAYMENT-RESPONSE` (base64 JSON `{success, transaction, network, payer}`), and `jett_receipt` in the body.
 
-The amount depends on the request: `price = ceil(reserve * price_per_1k_tokens / 1000)`, where `reserve = prompt tokens + max_tokens`. The price per 1000 tokens is set per model, and prompt tokens are counted with that model's tokenizer over the JSON of `messages` and `tools`. Changing the body changes the price, so a signed payment is only valid for the body it was priced from. You pay for the reservation, not tokens used. `maxTimeoutSeconds` covers three job attempts (`3 * JETT_JOB_TIMEOUT_SECS`) plus 120 seconds to verify and settle.
+The amount depends on the request: `price = max(100000, ceil(reserve * price_per_1k_tokens / 1000))`, where `reserve = prompt tokens + max_tokens`. The price per 1000 tokens is set per model, and prompt tokens are counted with that model's tokenizer over the JSON of `messages` and `tools`. `100000` base units is 0.01 USDC, the smallest payment the facilitator takes. If changing the body changes the price, you have to sign a new payment. You pay for the reservation, not tokens used. `maxTimeoutSeconds` covers up to three job attempts (`3 * JETT_JOB_TIMEOUT_SECS`, but at most 180 seconds in all) plus 120 seconds to verify and settle. The facilitator takes 300 at most.
 
 ### Request normalisation
 
@@ -68,7 +68,7 @@ JSON `{"error": "..."}` unless noted.
 | 424 | Settlement outcome unknown: you **may have been charged**. Body has `"settlement": "unknown"` and `x402_tx` (the hash, or `null` if not known). The answer is withheld. Check the transaction or your balance before paying again. |
 | 502 | Every node tried failed (`error` holds the last node's error, if it sent one), invalid or empty node response, or the facilitator is unreachable or refusing requests. Nothing is settled. |
 | 503 | No node serves the model, or all matching nodes are busy, or the database is unreachable. Nothing is settled or charged. |
-| 504 | No node answered within `JETT_JOB_TIMEOUT_SECS`. Nothing is settled. |
+| 504 | No node answered within `JETT_JOB_TIMEOUT_SECS`, or within 180 seconds in all for a call without a key. Nothing is settled. |
 
 For x402, a payment is only settled after a node returned a valid answer. If the job fails, the same signed payment can be retried until it expires. A payment the facilitator tried to settle can never be reused, even re-wrapped in another transaction: it is identified by the address and nonce of its signed auth entry.
 
@@ -90,7 +90,7 @@ Receipt-signing public key, 64 hex characters (plain text). Verify with [example
 
 ## `POST /v1/credits/topup`
 
-Buys credit for the account that owns the API key: `Authorization: Bearer jett_sk_...`, body `{"amount": "1000000"}` (asset base units, a positive integer as a number or string). Paid with x402 exactly like a keyless chat call: the first request gets `402` and `PAYMENT-REQUIRED` for that amount, the retry carries `PAYMENT-SIGNATURE`. The payment is settled at once.
+Buys credit for the account that owns the API key: `Authorization: Bearer jett_sk_...`, body `{"amount": "1000000"}` (asset base units, an integer as a number or string, at least `100000`, which is 0.01 USDC). Paid with x402 exactly like a keyless chat call: the first request gets `402` and `PAYMENT-REQUIRED` for that amount, the retry carries `PAYMENT-SIGNATURE`. The payment is settled at once.
 
 `200`: `{"credited": true, "amount": "1000000", "balance": "1000000", "x402_tx": "<hash>"}` and `PAYMENT-RESPONSE`. `credited` is `false` if that transaction was already credited. `400` bad amount, `401` no or unknown key, `402` payment missing or rejected, `424` outcome unknown (you may have paid: check `x402_tx` before paying again; an operator credits it), `502` facilitator unreachable (not paid).
 

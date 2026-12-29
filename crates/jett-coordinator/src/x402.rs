@@ -9,12 +9,24 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use std::time::Duration;
 use stellar_xdr::{
     Limits, OperationBody, ReadXdr, ScAddress, SorobanCredentials, TransactionEnvelope,
 };
 
+/// The x402 facilitator (docs at /docs there). It needs no API key and serves every network from
+/// this one address.
+pub const FACILITATOR: &str = "https://stellar.007575.xyz";
+/// The smallest payment it takes: 0.01 USDC, in base units.
+pub const MIN_PAYMENT: u64 = 100_000;
+/// The longest `maxTimeoutSeconds` it takes.
+const MAX_TIMEOUT_SECS: u64 = 300;
 /// Slack in the signature lifetime for verifying before the job and settling after it.
 pub const SETTLE_MARGIN_SECS: u64 = 120;
+/// The longest a job may take, all tries together, when the caller pays for it with x402.
+pub const MAX_JOB_SECS: u64 = MAX_TIMEOUT_SECS - SETTLE_MARGIN_SECS;
+/// How long the facilitator asks us to wait before sending a payment to `/settle` again.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 pub fn b64(v: &Value) -> String {
     STANDARD.encode(v.to_string())
@@ -29,8 +41,9 @@ pub fn price(reserve_tokens: u64, per_1k: u64) -> u64 {
     reserve_tokens.saturating_mul(per_1k).div_ceil(1000).max(1)
 }
 
-/// `job_budget_secs` is the longest the job can take across all attempts. The client derives the
-/// signature's expiry from `maxTimeoutSeconds`, so it must outlive the job and the settlement.
+/// `job_budget_secs` is the longest the job can take across all attempts (at most `MAX_JOB_SECS`).
+/// The client derives the signature's expiry from `maxTimeoutSeconds`, so it must outlive the job
+/// and the settlement.
 pub fn requirements(p: &PayCfg, amount: u64, job_budget_secs: u64) -> Value {
     json!({
         "scheme": "exact",
@@ -136,11 +149,18 @@ async fn call(
     let resp = h
         .http
         .post(format!("{}/{op}", p.facilitator_url.trim_end_matches('/')))
-        .bearer_auth(&p.facilitator_key)
         .json(&json!({"x402Version": 2, "paymentPayload": payload, "paymentRequirements": reqs}))
         .send()
         .await?;
     Ok((resp.status(), resp.json().await.unwrap_or(Value::Null)))
+}
+
+/// What went wrong when the answer is not an x402 one, e.g. `HTTP 503 Service Unavailable settle_busy`.
+fn http_error(op: &str, status: StatusCode, r: &Value) -> String {
+    let code = r["error"].as_str().unwrap_or("");
+    format!("facilitator {op}: HTTP {status} {code}")
+        .trim_end()
+        .to_string()
 }
 
 /// Ok(payer address) if the facilitator accepts the payment against OUR requirements.
@@ -156,10 +176,8 @@ pub async fn verify(h: &Hub, p: &PayCfg, payload: &Value, reqs: &Value) -> Resul
                 .unwrap_or("payment invalid")
                 .to_string(),
         )),
-        // rate limit, bad key, outage...: says nothing about the payment
-        None => Err(Fail::Unreachable(format!(
-            "facilitator verify: HTTP {status}"
-        ))),
+        // rate limit, outage...: says nothing about the payment
+        None => Err(Fail::Unreachable(http_error("verify", status, &r))),
     }
 }
 
@@ -174,40 +192,80 @@ pub enum Settlement {
     Unknown { tx: Option<String>, why: String },
 }
 
+/// Settle, asking once more if the facilitator says to: it was busy, or it sent the transfer and
+/// lost sight of it. It never sends one payment twice, and reports a late success only once.
 pub async fn settle(h: &Hub, p: &PayCfg, payload: &Value, reqs: &Value) -> Settlement {
+    let (first, ask_again) = settle_once(h, p, payload, reqs).await;
+    if !ask_again {
+        return first;
+    }
+    tokio::time::sleep(RETRY_AFTER).await;
+    let (second, _) = settle_once(h, p, payload, reqs).await;
+    match (first, second) {
+        // the first transfer may still land, whatever the second answer says
+        (Settlement::Unknown { tx, why }, s) if !matches!(s, Settlement::Paid(_)) => {
+            let later = match s {
+                Settlement::Unknown { tx, .. } => tx,
+                _ => None,
+            };
+            Settlement::Unknown {
+                tx: tx.or(later),
+                why,
+            }
+        }
+        (_, second) => second,
+    }
+}
+
+/// The outcome, and whether the same payment should be sent again.
+async fn settle_once(h: &Hub, p: &PayCfg, payload: &Value, reqs: &Value) -> (Settlement, bool) {
     let (status, r) = match call(h, p, "settle", payload, reqs).await {
         Ok(x) => x,
         Err(e) if e.is_connect() => {
-            return Settlement::NotAttempted(format!("facilitator settle: {e}"))
+            return (
+                Settlement::NotAttempted(format!("facilitator settle: {e}")),
+                false,
+            )
         }
         Err(e) => {
-            return Settlement::Unknown {
-                tx: None,
-                why: format!("facilitator settle: {e}"),
-            }
+            return (
+                Settlement::Unknown {
+                    tx: None,
+                    why: format!("facilitator settle: {e}"),
+                },
+                false,
+            )
         }
     };
     let tx = r["transaction"].as_str().filter(|t| !t.is_empty());
     let reason = r["errorReason"].as_str();
-    match (r["success"].as_bool(), tx) {
-        (Some(true), Some(_)) => Settlement::Paid(r),
+    let unconfirmed = reason == Some("settlement_unconfirmed");
+    // Its own 503 (`error` is a code) means nothing was sent. A proxy's 503 says nothing.
+    let refused = status == StatusCode::SERVICE_UNAVAILABLE && r["error"].is_string();
+    let outcome = match (r["success"].as_bool(), tx) {
+        (Some(true), Some(_)) => return (Settlement::Paid(r), false),
         // submitted, but the facilitator did not see it confirmed
         (_, Some(tx)) => Settlement::Unknown {
             tx: Some(tx.to_string()),
             why: reason.unwrap_or("not confirmed").to_string(),
         },
+        _ if unconfirmed => Settlement::Unknown {
+            tx: None,
+            why: "settlement_unconfirmed".to_string(),
+        },
         // `errorReason` tells an x402 answer from a generic {"success": false} API error
         (Some(false), None) if status.is_success() || reason.is_some() => {
             Settlement::Rejected(reason.unwrap_or("settlement failed").to_string())
         }
-        _ if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT => {
-            Settlement::NotAttempted(format!("facilitator settle: HTTP {status}"))
+        _ if refused || status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT => {
+            Settlement::NotAttempted(http_error("settle", status, &r))
         }
         _ => Settlement::Unknown {
             tx: None,
-            why: format!("facilitator settle: HTTP {status}"),
+            why: http_error("settle", status, &r),
         },
-    }
+    };
+    (outcome, unconfirmed || refused)
 }
 
 #[cfg(test)]

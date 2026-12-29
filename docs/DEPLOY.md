@@ -75,18 +75,17 @@ The coordinator creates Jett's tables on start. Neon Auth keeps its users in its
 
 ## 7. Configure secrets
 
-You need a Stellar treasury account and a facilitator API key.
+You need a Stellar treasury account.
 
 1. Create the treasury (testnet) on any machine with the Stellar CLI: `stellar keys generate jett-admin --network testnet --fund`, then `stellar keys address jett-admin`. Keep its secret key off this server: the coordinator and web app only need the public `G...` address; the payout script gets the secret when you run it.
 2. Open the account to USDC once: `stellar tx new change-trust --source-account jett-admin --line USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5 --network testnet`.
-3. Generate a facilitator API key at https://channels.openzeppelin.com/testnet/gen (it cannot be shown again).
 
 ```bash
 cp .env.example .env && chmod 600 .env
 nano .env
 ```
 
-Fill in the eight blanks (the file says where each value comes from), then uncomment `JETT_DOMAIN` and set it to your hostname. `JETT_PAY_TO` is the treasury's `G...` address.
+Fill in the seven blanks (the file says where each value comes from), then uncomment `JETT_DOMAIN` and set it to your hostname. `JETT_PAY_TO` is the treasury's `G...` address.
 
 Save `JETT_SIGNING_KEY` and `JETT_WALLET_KEY` somewhere safe. Losing the signing key means past receipts no longer verify; losing the wallet key loses any testnet wallets the web app generated for contributors.
 
@@ -185,7 +184,8 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 | 503 `no node available for this model` | No connected node serves it: check `nodes` in `GET /v1/models`. |
 | 503 `all nodes busy` | Every matching node is at `JETT_CAPACITY`. Add nodes or raise capacity. |
 | 402 on every request | Normal for an unpaid call. If a paying client still gets 402, read the `error` field (`payment does not match the requirements`, `payment already used`, or the facilitator's reason). |
-| 502 `facilitator ...: HTTP 401` | `JETT_FACILITATOR_KEY` is wrong or missing. |
+| 502 `facilitator ...: HTTP 503 ...` | The payment service is busy or paused; nobody was charged. Try again, and check https://stellar.007575.xyz/health. |
+| 502 `facilitator ...: HTTP 429 ...` | Too many payments. It settles at most 1,000 a day for one treasury (`daily_limit_reached`); its [limits page](https://stellar.007575.xyz/docs/limits) says how to get more. |
 | 502 from the API | Node's local server failed. Check `curl $JETT_LOCAL/v1/models`. |
 | Build is killed or very slow on A1 | Out of memory during `cargo build`. Add swap (`sudo fallocate -l 4G /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile`) or build with `docker build --platform linux/arm64` on a bigger machine and push the image to a registry. |
 | `exec format error` | Image architecture does not match the VM. Build on the VM itself, or pass the right `--platform`. |

@@ -62,12 +62,18 @@ struct Fac {
     /// When set, every call answers with this status and body.
     verify_as: Mutex<Option<(u16, Value)>>,
     settle_as: Mutex<Option<(u16, Value)>>,
+    /// Like `settle_as`, but for the next call only.
+    settle_next: Mutex<Option<(u16, Value)>>,
     settle_delay_ms: AtomicUsize,
 }
 
 async fn start_fac() -> (String, Arc<Fac>) {
     use axum::{
-        extract::State, http::StatusCode, response::IntoResponse, routing::post, Json, Router,
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
     };
     let canned = |m: &Mutex<Option<(u16, Value)>>| {
         m.lock()
@@ -77,8 +83,9 @@ async fn start_fac() -> (String, Arc<Fac>) {
     };
     let fac = Arc::new(Fac::default());
     let app = Router::new()
-        .route("/verify", post(move |State(f): State<Arc<Fac>>, Json(b): Json<Value>| async move {
+        .route("/verify", post(move |State(f): State<Arc<Fac>>, h: HeaderMap, Json(b): Json<Value>| async move {
             f.verify.fetch_add(1, SeqCst);
+            assert!(!h.contains_key("authorization"));
             assert_eq!(b["x402Version"], 2);
             assert!(b["paymentPayload"].is_object() && b["paymentRequirements"].is_object());
             if let Some(r) = canned(&f.verify_as) {
@@ -90,9 +97,13 @@ async fn start_fac() -> (String, Arc<Fac>) {
                 Json(json!({"isValid": true, "payer": "GPAYER"})).into_response()
             }
         }))
-        .route("/settle", post(move |State(f): State<Arc<Fac>>| async move {
+        .route("/settle", post(move |State(f): State<Arc<Fac>>, h: HeaderMap| async move {
             f.settle.fetch_add(1, SeqCst);
+            assert!(!h.contains_key("authorization"));
             tokio::time::sleep(Duration::from_millis(f.settle_delay_ms.load(SeqCst) as u64)).await;
+            if let Some((s, b)) = f.settle_next.lock().unwrap().take() {
+                return (StatusCode::from_u16(s).unwrap(), Json(b)).into_response();
+            }
             if let Some(r) = canned(&f.settle_as) {
                 return r;
             }
@@ -165,7 +176,6 @@ async fn start_with(catalog: Catalog, fac_url: &str, timeout_ms: u64) -> Env {
             network: "stellar:testnet".into(),
             asset: ASSET.into(),
             facilitator_url: fac_url.into(),
-            facilitator_key: "test-key".into(),
             public_url: "http://localhost".into(),
         },
         catalog: Arc::new(catalog),
@@ -309,6 +319,11 @@ fn url(e: &Env) -> String {
 
 fn chat_body() -> Value {
     json!({"model": "m", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}]})
+}
+
+/// What a credit call with `chat_body` holds: the prompt plus `max_tokens`, at one base unit per token.
+fn chat_body_reserve() -> i64 {
+    chat_body()["messages"].to_string().len() as i64 + 50
 }
 
 fn decode(h: &str) -> Value {
@@ -593,6 +608,7 @@ async fn a_node_reporting_too_many_tokens_changes_no_bill() {
 
     let body: Value = pay(&e, "inflated").await.json().await.unwrap();
     assert_eq!(body["jett_receipt"]["fields"]["tokens"], want);
+    assert_eq!(body["jett_receipt"]["fields"]["charged"], "100000");
 
     sql(
         &e,
@@ -864,11 +880,61 @@ async fn payment_without_a_parsable_transaction_is_rejected() {
 }
 
 #[tokio::test]
-async fn signature_lifetime_covers_every_attempt_plus_settlement() {
+async fn terms_stay_within_the_facilitators_limits() {
     let (fu, _) = start_fac().await;
-    let e = start(&fu, 100_000).await;
-    let pr = payment_required(&e).await;
-    assert!(pr["accepts"][0]["maxTimeoutSeconds"].as_u64().unwrap() > 3 * 100);
+    // (seconds per try, signature lifetime): every try plus 120 to verify and settle, at most 300
+    for (job, lifetime) in [(20, 180), (60, 300), (120, 300), (900, 300)] {
+        let e = start(&fu, job * 1000).await;
+        let a = payment_required(&e).await["accepts"][0].clone();
+        assert_eq!(a["maxTimeoutSeconds"], lifetime, "{job}");
+        assert_eq!(a["amount"], "100000", "a small call costs the minimum");
+    }
+    // above the minimum, the price is the reservation: 1000 tokens and the prompt "[]"
+    let catalog = parse_catalog(json!([model("m", 1_000_000)])).unwrap();
+    let e = start_with(catalog, &fu, 2000).await;
+    let body = json!({"model": "m", "max_tokens": 1000, "messages": []});
+    let r = e.http.post(url(&e)).json(&body).send().await.unwrap();
+    let pr = decode(r.headers()["payment-required"].to_str().unwrap());
+    assert_eq!(pr["accepts"][0]["amount"], "1002000");
+}
+
+#[tokio::test]
+async fn x402_calls_stop_at_their_deadline_and_credit_calls_get_every_try() {
+    let (fu, fac) = start_fac().await;
+    // (paid with credit, how long each try lasts)
+    for (credit, tries) in [(false, vec![120, 60]), (true, vec![120, 120, 120])] {
+        let e = Arc::new(start(&fu, 120_000).await);
+        sql(&e, "UPDATE accounts SET balance = 10000").await;
+        let mut nodes = vec![];
+        for _ in 0..3 {
+            nodes.push(fake_node(&e, "m", Mode::Hang).await);
+        }
+        let jobs = || nodes.iter().map(|n| n.jobs.load(SeqCst)).sum::<usize>();
+        let e2 = e.clone();
+        let call = tokio::spawn(async move {
+            match credit {
+                true => credit_call(&e2, KEY, &chat_body()).await,
+                false => pay(&e2, "deadline").await,
+            }
+        });
+        for (i, secs) in tries.iter().enumerate() {
+            while jobs() < i + 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // skip ahead to just before this try ends: it must still be running
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(secs - 5)).await;
+            tokio::time::resume();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!call.is_finished() && jobs() == i + 1, "try {i}");
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(6)).await;
+            tokio::time::resume();
+        }
+        assert_eq!(call.await.unwrap().status(), 504);
+        assert_eq!(jobs(), tries.len());
+    }
+    assert_eq!(fac.settle.load(SeqCst), 0);
 }
 
 #[tokio::test]
@@ -882,6 +948,15 @@ async fn settle_failures_are_told_apart() {
         (200, refused.clone(), 402, Value::Null, false),
         (400, refused, 402, Value::Null, false),
         (429, json!({"error": "slow down"}), 502, Value::Null, true),
+        // a proxy's 503, not the facilitator's own
+        (503, Value::Null, 424, Value::Null, false),
+        (
+            503,
+            json!({"error": {"code": "503"}}),
+            424,
+            Value::Null,
+            false,
+        ),
         (401, json!({"success": false}), 502, Value::Null, true),
     ];
     for (fac_status, fac_body, want, tx, reusable) in cases {
@@ -901,6 +976,72 @@ async fn settle_failures_are_told_apart() {
             "{fac_status} {fac_body}"
         );
     }
+}
+
+/// The facilitator's answers that mean "send the same payment again".
+#[tokio::test]
+async fn settlement_is_asked_for_once_more_when_the_facilitator_says_so() {
+    let busy = || (503, json!({"error": "settle_busy"}));
+    let lost = |tx: &str| {
+        (
+            200,
+            json!({"success": false, "transaction": tx, "errorReason": "settlement_unconfirmed"}),
+        )
+    };
+    let refused = || {
+        (
+            200,
+            json!({"success": false, "transaction": "", "errorReason": "duplicate_settlement"}),
+        )
+    };
+    let h1 = json!("h1");
+    // (first answer, second answer or None for success, status, tx hash, payment reusable)
+    let cases = [
+        (busy(), None, 200, Value::Null, false),
+        (busy(), Some(busy()), 502, Value::Null, true),
+        (busy(), Some(lost("h1")), 424, h1.clone(), false),
+        (lost("h1"), None, 200, Value::Null, false),
+        (lost(""), None, 200, Value::Null, false),
+        (lost("h1"), Some(refused()), 424, h1.clone(), false),
+        (lost("h1"), Some(busy()), 424, h1.clone(), false),
+        (lost(""), Some(lost("h1")), 424, h1.clone(), false),
+        (lost(""), Some(refused()), 424, Value::Null, false),
+    ];
+    let run = |(first, second, want, tx, reusable): (_, Option<(u16, Value)>, u16, Value, bool)| async move {
+        let case = format!("{first:?} then {second:?}");
+        let (fu, fac) = start_fac().await;
+        let e = start(&fu, 2000).await;
+        fake_node(&e, "m", reply("hello")).await;
+        *fac.settle_next.lock().unwrap() = Some(first);
+        *fac.settle_as.lock().unwrap() = second;
+        let r = pay(&e, "s").await;
+        assert_eq!(r.status(), want, "{case}");
+        assert_eq!(r.json::<Value>().await.unwrap()["x402_tx"], tx, "{case}");
+        assert_eq!(fac.settle.load(SeqCst), 2, "{case}");
+        let jobs = count(&e, "SELECT count(*) FROM jobs").await;
+        assert_eq!(jobs, i64::from(want == 200), "{case}");
+        *fac.settle_as.lock().unwrap() = None;
+        let again = if reusable { 200 } else { 402 };
+        assert_eq!(pay(&e, "s").await.status(), again, "{case}");
+    };
+    futures_util::future::join_all(cases.map(run)).await;
+}
+
+#[tokio::test]
+async fn unconfirmed_topup_is_credited_once_the_facilitator_confirms_it() {
+    let (fu, fac) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    let lost =
+        json!({"success": false, "transaction": "", "errorReason": "settlement_unconfirmed"});
+    *fac.settle_next.lock().unwrap() = Some((200, lost.clone()));
+    let key = format!("Bearer {KEY}");
+    let auth = [("authorization", key.as_str())];
+    assert_eq!(topup(&e, &auth, "t1").await.status(), 200);
+    assert_eq!(fac.settle.load(SeqCst), 2);
+    assert_eq!(balance(&e, "buyer").await, 100_000);
+    *fac.settle_as.lock().unwrap() = Some((200, lost));
+    assert_eq!(topup(&e, &auth, "t2").await.status(), 424);
+    assert_eq!(balance(&e, "buyer").await, 100_000);
 }
 
 #[tokio::test]
@@ -973,16 +1114,14 @@ async fn slot_is_free_while_the_payment_settles() {
 #[tokio::test]
 async fn max_completion_tokens_sets_the_price_and_the_limit() {
     let (fu, _) = start_fac().await;
-    let e = start(&fu, 2000).await;
-    let body = json!({"model": "m", "max_completion_tokens": 50, "messages": []});
+    // dear enough that the price is above the 0.01 USDC minimum
+    let catalog = parse_catalog(json!([model("m", 1_000_000)])).unwrap();
+    let e = start_with(catalog, &fu, 2000).await;
+    let body = json!({"model": "m", "max_completion_tokens": 500, "messages": []});
     let r = e.http.post(url(&e)).json(&body).send().await.unwrap();
     let pr = decode(r.headers()["payment-required"].to_str().unwrap());
-    let amount: u64 = pr["accepts"][0]["amount"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!((50..150).contains(&amount), "{amount}");
+    // prompt "[]" is 2 tokens
+    assert_eq!(pr["accepts"][0]["amount"], "502000");
 }
 
 // ---- node earnings ----
@@ -1126,11 +1265,7 @@ async fn credit_call_charges_the_tokens_used_and_refunds_the_rest() {
         "UPDATE accounts SET balance = 10000 WHERE user_id = 'buyer'",
     )
     .await;
-    let held: i64 = payment_required(&e).await["accepts"][0]["amount"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let held = chat_body_reserve();
     let r = credit_call(&e, KEY, &chat_body()).await;
     assert_eq!(r.status(), 200);
     assert!(!r.headers().contains_key("payment-response"));
@@ -1280,11 +1415,7 @@ async fn concurrent_calls_never_overdraw() {
     let (fu, _) = start_fac().await;
     let e = start(&fu, 500).await;
     fake_node(&e, "m", Mode::Hang).await; // every hold stays taken until the timeout
-    let held: i64 = payment_required(&e).await["accepts"][0]["amount"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let held = chat_body_reserve();
     let start_balance = 2 * held + held / 2;
     sql(
         &e,
@@ -1311,7 +1442,7 @@ fn topup_url(e: &Env) -> String {
 /// Ask for the terms of a top-up, then pay them.
 async fn topup(e: &Env, auth: &[(&str, &str)], nonce: &str) -> reqwest::Response {
     let send = |sig: Option<String>| {
-        let mut r = e.http.post(topup_url(e)).json(&json!({"amount": "5000"}));
+        let mut r = e.http.post(topup_url(e)).json(&json!({"amount": "100000"}));
         for (k, v) in auth {
             r = r.header(*k, *v);
         }
@@ -1323,7 +1454,7 @@ async fn topup(e: &Env, auth: &[(&str, &str)], nonce: &str) -> reqwest::Response
     let r = send(None).await.unwrap();
     assert_eq!(r.status(), 402);
     let pr = decode(r.headers()["payment-required"].to_str().unwrap());
-    assert_eq!(pr["accepts"][0]["amount"], "5000");
+    assert_eq!(pr["accepts"][0]["amount"], "100000");
     assert_eq!(pr["accepts"][0]["payTo"], PAY_TO);
     assert!(pr["resource"]["url"]
         .as_str()
@@ -1344,22 +1475,25 @@ async fn topup_is_credited_once_per_transaction() {
     let v: Value = r.json().await.unwrap();
     assert_eq!(
         (&v["credited"], &v["balance"]),
-        (&json!(true), &json!("5000"))
+        (&json!(true), &json!("100000"))
     );
     // the stub settles every payment as transaction "abc123": the second must not count
     let v: Value = topup(&e, &auth, "t2").await.json().await.unwrap();
     assert_eq!(
         (&v["credited"], &v["balance"]),
-        (&json!(false), &json!("5000"))
+        (&json!(false), &json!("100000"))
     );
     assert_eq!(fac.settle.load(SeqCst), 2);
-    assert_eq!(balance(&e, "buyer").await, 5000);
-    let bad = e
-        .http
-        .post(topup_url(&e))
-        .bearer_auth(KEY)
-        .json(&json!({"amount": "0"}));
-    assert_eq!(bad.send().await.unwrap().status(), 400);
+    assert_eq!(balance(&e, "buyer").await, 100_000);
+    // zero, and just under the facilitator's minimum: refused before any payment is asked for
+    for amount in ["0", "99999"] {
+        let bad = e
+            .http
+            .post(topup_url(&e))
+            .bearer_auth(KEY)
+            .json(&json!({"amount": amount}));
+        assert_eq!(bad.send().await.unwrap().status(), 400, "{amount}");
+    }
     let anon = e.http.post(topup_url(&e)).json(&json!({"amount": "5"}));
     assert_eq!(anon.send().await.unwrap().status(), 401);
 }
@@ -1377,7 +1511,7 @@ async fn topup_is_credited_even_if_the_caller_hangs_up_during_settlement() {
         }
     };
     tokio::select! { _ = topup(&e, &auth, "hangup") => panic!("answered before hanging up"), _ = settling => {} }
-    wait_for_balance(&e, "buyer", 5000).await;
+    wait_for_balance(&e, "buyer", 100_000).await;
 }
 
 #[tokio::test]
@@ -1387,7 +1521,7 @@ async fn web_app_can_top_up_and_call_for_a_signed_in_user() {
     fake_node(&e, "m", reply("hello")).await;
     let auth = [("x-jett-internal", INTERNAL), ("x-jett-user", "new-user")];
     assert_eq!(topup(&e, &auth, "w1").await.status(), 200);
-    assert_eq!(balance(&e, "new-user").await, 5000);
+    assert_eq!(balance(&e, "new-user").await, 100_000);
     let r = e
         .http
         .post(url(&e))
@@ -1411,7 +1545,9 @@ async fn web_app_can_top_up_and_call_for_a_signed_in_user() {
 #[tokio::test]
 async fn requests_go_to_a_node_serving_the_model_at_its_own_price() {
     let (fu, _) = start_fac().await;
-    let e = start(&fu, 2000).await;
+    // dear enough that both prices are above the 0.01 USDC minimum
+    let catalog = parse_catalog(json!([model("m", 1_000_000), model("m2", 3_000_000)])).unwrap();
+    let e = start_with(catalog, &fu, 2000).await;
     let one = fake_node(&e, "m", reply("from one")).await;
     // also lists a model the coordinator does not sell, which is ignored
     let two = fake_node(&e, "m2,unlisted", reply("from two")).await;
@@ -1434,14 +1570,14 @@ async fn requests_go_to_a_node_serving_the_model_at_its_own_price() {
         amounts.push(amount.parse::<u64>().unwrap());
     }
     // prompt "[]" is 2 tokens
-    assert_eq!(amounts, [1002, 3006]);
+    assert_eq!(amounts, [1_002_000, 3_006_000]);
 
     let list = format!("http://{}/v1/models", e.addr);
     let list: Value = e.http.get(list).send().await.unwrap().json().await.unwrap();
     let got: Vec<_> = list["data"].as_array().unwrap().iter().collect();
     assert_eq!(got.len(), 2);
     assert_eq!((&got[1]["id"], &got[1]["nodes"]), (&json!("m2"), &json!(1)));
-    assert_eq!(got[1]["pricing"]["per_1k_tokens"], "3000");
+    assert_eq!(got[1]["pricing"]["per_1k_tokens"], "3000000");
 }
 
 #[tokio::test]

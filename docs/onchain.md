@@ -9,7 +9,7 @@ The tables are empty because we haven't done the first real run yet. We'll only 
 | Asset | testnet USDC, `USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5` |
 | Asset contract (SAC) | `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` |
 | Treasury account (`JETT_PAY_TO`) | _not recorded yet_ |
-| Facilitator | OpenZeppelin "Built on Stellar" testnet, `https://channels.openzeppelin.com/x402/testnet` |
+| Facilitator | `https://stellar.007575.xyz` |
 
 ## Top-ups: a wallet pays the treasury and the account gets credit
 

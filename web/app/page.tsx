@@ -76,7 +76,7 @@ export default async function Home() {
        "messages": [{"role": "user", "content": "Hello"}]}'`}</pre>
         <p className="mt-2 text-sm opacity-80">
           Agents without an account can pay per call instead: send the same request without a key and
-          pay the <code>402</code> with x402.
+          pay the <code>402</code> with x402. Each call costs at least 0.01 USDC this way.
         </p>
       </section>
     </>

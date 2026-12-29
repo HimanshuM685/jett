@@ -17,7 +17,7 @@ flowchart LR
         n1["jett-node + llama-server"]
         n2["jett-node + llama-server"]
     end
-    fac["x402 facilitator<br/>(OpenZeppelin)"]
+    fac["x402 facilitator<br/>(stellar.007575.xyz)"]
     stellar[("Stellar testnet<br/>USDC")]
     payout["Payout script<br/>(run by the operator)"]
 
@@ -48,7 +48,7 @@ The **web app** (`web/`) is a Next.js app. It handles Google sign-in through Neo
 
 **Postgres** holds everything that has to survive a restart. The schema is in `db/migrations`, and the coordinator applies it when it starts. The web app and the payout script read and write the same tables.
 
-The **facilitator** is OpenZeppelin's x402 service for Stellar. The coordinator sends it the signed payment to verify, and later to settle. Settling means the facilitator submits the transfer to Stellar and pays the network fee. The coordinator never builds a Stellar transaction for a call.
+The **facilitator** is an x402 service for Stellar at [stellar.007575.xyz](https://stellar.007575.xyz/docs). Its address is a constant in `x402.rs`, and it needs no key. The coordinator sends it the signed payment to verify, and later to settle. Settling means the facilitator submits the transfer to Stellar and pays the network fee. The coordinator never builds a Stellar transaction for a call.
 
 The **payout script** (`web/scripts/payout.mjs`) is the only part that holds the treasury's secret key. The operator runs it by hand, and it reads the key from the environment for that run only.
 
@@ -88,7 +88,7 @@ Here's the same thing in words.
 
 1. **The request arrives.** The model has to be in the catalog, or the caller gets a 404. The coordinator cleans up the request. It turns streaming off, sets `max_tokens` to 1024 if it's missing, caps it at the model's limit, and forwards only a fixed list of fields. That way a caller can't make a node do more work than they're paying for.
 
-2. **It works out the price.** The coordinator counts the prompt with the model's own tokenizer. It adds `max_tokens` to get the most the call could use, which we call the reservation. If that's more than the model's context, the caller gets a 400. The price of the reservation is `ceil(reservation × price per 1,000 tokens / 1000)`, in USDC's smallest unit.
+2. **It works out the price.** The coordinator counts the prompt with the model's own tokenizer. It adds `max_tokens` to get the most the call could use, which we call the reservation. If that's more than the model's context, the caller gets a 400. The price of the reservation is `ceil(reservation × price per 1,000 tokens / 1000)`, in USDC's smallest unit. Without an API key it's at least 0.01 USDC, the smallest payment the facilitator takes.
 
 3. **It makes sure it will be paid.** This step depends on how the caller pays.
    - With an API key, one SQL statement takes the full price from the balance and writes a row in `holds`. If the balance is too low, the caller gets a 402 that says "insufficient credit".
@@ -98,7 +98,7 @@ Here's the same thing in words.
 
 4. **It picks a node.** It looks for a node that serves the model and has a free slot, and takes the one with the fewest jobs running. Ties go round-robin.
 
-5. **It sends the job.** If the node returns an error, drops its connection or doesn't answer within `JETT_JOB_TIMEOUT_SECS`, the coordinator tries another node, up to three in all. Nothing has been charged yet, so trying again is safe.
+5. **It sends the job.** If the node returns an error, drops its connection or doesn't answer within `JETT_JOB_TIMEOUT_SECS`, the coordinator tries another node, up to three in all. Without an API key, all the tries together get 180 seconds, because the facilitator only takes payments signed for 300 seconds or less, and 120 of those are kept for verifying and settling. Nothing has been charged yet, so trying again is safe.
 
 6. **It counts the answer.** An answer with no text and no tool calls counts as a failure. Otherwise the coordinator counts the answer's tokens with the model's tokenizer: the text plus any tool calls. That count, plus the prompt, is what gets billed, capped at the reservation. The node reports its own count too. We only compare it and log the node if the two differ by more than 20%; it never changes the bill. If counting fails for some reason, the caller gets a 500 and pays nothing.
 
@@ -128,9 +128,9 @@ When a caller hangs up or a job times out, the coordinator sends the node a canc
 
 Sometimes the facilitator refuses to settle after a good answer. Then the answer is withheld, the caller gets a 402, and that payment stays marked as used.
 
-Sometimes it never got the settlement at all: the connection was refused, it hit a rate limit, or our key was wrong. Then the caller gets a 502 and can use the same payment again.
+Sometimes it never got the settlement at all: the connection was refused, it hit a rate limit, or the facilitator was busy. When it's busy, the coordinator waits 5 seconds and asks once more. If that doesn't work, the caller gets a 502 and can use the same payment again.
 
-Sometimes we can't tell whether the transfer went through, for example after a timeout. Then the caller gets a 424 with the transaction hash if we have one, and no new price, because the transfer may still land. The caller should check that transaction before paying again. A top-up in this state isn't credited automatically. The coordinator logs `TOP-UP OUTCOME UNKNOWN` with the payer, and the operator checks Stellar and adds the credit by hand.
+Sometimes we can't tell whether the transfer went through, for example after a timeout. If the facilitator says it sent the transfer but lost sight of it, the coordinator waits 5 seconds and asks once more. If we still don't know, the caller gets a 424 with the transaction hash if we have one, and no new price, because the transfer may still land. The caller should check that transaction before paying again. A top-up in this state isn't credited automatically. The coordinator logs `TOP-UP OUTCOME UNKNOWN` with the payer, and the operator checks Stellar and adds the credit by hand.
 
 Each signed payment is identified by the address and nonce of its signed Stellar authorization. It can't buy two answers.
 
@@ -181,7 +181,7 @@ This is the honest picture today.
 | The coordinator's operator | Read every prompt and answer, withhold answers, sign false receipts (they hold the signing key), change balances and earnings in the database, and keep the treasury's money until payouts run. |
 | A node's operator | Read the prompts sent to their node and return wrong answers. They can't earn more than the caller reserved, and lying about token counts changes nothing. |
 | A caller | Spend only what they sign or hold in credit. They can't make a node do more work than they paid for, reuse a payment, or get an answer without paying. |
-| The facilitator | See payments before the network does, and refuse to settle them. |
+| The facilitator | See payments before the network does, and refuse to settle them. It also lists every settled payment (payer, treasury, amount) in its [public log](https://stellar.007575.xyz/logs). |
 
 ## Known gaps
 

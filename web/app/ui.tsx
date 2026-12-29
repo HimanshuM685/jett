@@ -175,7 +175,7 @@ export function TopUp({ network, passphrase, asset }: { network: string; passphr
         setStatus(null);
         try {
           const base = Math.round(Number(amount) * 1e7);
-          if (!(base > 0)) throw new Error("enter an amount above 0");
+          if (!(base >= 100_000)) throw new Error("the smallest top-up is 0.01"); // MIN_PAYMENT in x402.rs
           const address = await connectFreighter(passphrase);
           const signer = {
             address,

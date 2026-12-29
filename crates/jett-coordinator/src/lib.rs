@@ -73,8 +73,8 @@ pub struct PayCfg {
     pub network: String,
     /// SEP-41 token contract (C...).
     pub asset: String,
+    /// Always `x402::FACILITATOR`, except in tests.
     pub facilitator_url: String,
-    pub facilitator_key: String,
     /// Public base URL, only used for the `resource.url` field of the 402.
     pub public_url: String,
 }
@@ -118,12 +118,7 @@ impl Config {
                 "C... address of the token callers pay in",
                 TESTNET_USDC,
             )?,
-            facilitator_url: or_testnet(
-                "JETT_FACILITATOR_URL",
-                "x402 facilitator",
-                "https://channels.openzeppelin.com/x402/testnet",
-            )?,
-            facilitator_key: need("JETT_FACILITATOR_KEY", "API key for the facilitator")?,
+            facilitator_url: x402::FACILITATOR.into(),
             public_url: or_testnet(
                 "JETT_PUBLIC_URL",
                 "base URL callers use",
@@ -362,6 +357,13 @@ async fn topup(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
             "amount must be a positive whole number of asset base units",
         );
     };
+    if amount < x402::MIN_PAYMENT {
+        let m = format!(
+            "the smallest top-up is {} base units (0.01 USDC)",
+            x402::MIN_PAYMENT
+        );
+        return err(StatusCode::BAD_REQUEST, &m);
+    }
     let reqs = x402::requirements(&h.cfg.pay, amount, 0);
     let checked = match check_payment(&h, &headers, &reqs, &TOPUP).await {
         Ok(x) => x,
@@ -741,9 +743,8 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
     }
     let body = Value::Object(obj);
     let body_hash = hex(&Sha256::digest(body.to_string())); // serde_json maps are sorted, so this is deterministic
-    let job_secs = h.cfg.job_timeout.as_secs().max(1);
-
-    let amount = x402::price(reserve, model.price_per_1k);
+    let mut budget = h.cfg.job_timeout.saturating_mul(MAX_ATTEMPTS as u32);
+    let mut amount = x402::price(reserve, model.price_per_1k);
     let pay = match account(&h, &headers).await {
         Some(Err(r)) => return r,
         Some(Ok(user)) => {
@@ -765,8 +766,10 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
             }
         }
         None => {
-            let budget = job_secs.saturating_mul(MAX_ATTEMPTS as u64);
-            let reqs = x402::requirements(&h.cfg.pay, amount, budget);
+            // the facilitator's limits: a smallest payment and a longest signature lifetime
+            amount = amount.max(x402::MIN_PAYMENT);
+            budget = budget.min(Duration::from_secs(x402::MAX_JOB_SECS));
+            let reqs = x402::requirements(&h.cfg.pay, amount, budget.as_secs().max(1));
             match check_payment(&h, &headers, &reqs, &CHAT).await {
                 Ok((payment, guard, payer)) => Pay::X402 {
                     payment,
@@ -790,7 +793,15 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
     let mut tried = vec![];
     let mut timed_out = false;
     let mut node_error = None;
+    let started = tokio::time::Instant::now();
     for _ in 0..MAX_ATTEMPTS {
+        let wait = h
+            .cfg
+            .job_timeout
+            .min(budget.saturating_sub(started.elapsed()));
+        if wait.is_zero() {
+            break;
+        }
         let (served, ntx) = match pick(&h, &ctx.model, &tried) {
             Ok(x) => x,
             Err((c, m)) => {
@@ -820,14 +831,14 @@ async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
             .send(ToNode::Job(Job {
                 id: job_id.clone(),
                 body: body.clone(),
-                timeout_secs: Some(job_secs),
+                timeout_secs: Some(wait.as_secs().max(1)),
             }))
             .is_err()
         {
             d.done = true;
             continue;
         }
-        match tokio::time::timeout(h.cfg.job_timeout, &mut orx).await {
+        match tokio::time::timeout(wait, &mut orx).await {
             Err(_) => {
                 timed_out = true;
                 continue;
@@ -1051,7 +1062,6 @@ mod tests {
                 network: String::new(),
                 asset: String::new(),
                 facilitator_url: String::new(),
-                facilitator_key: String::new(),
                 public_url: String::new(),
             },
             catalog: Default::default(),
@@ -1132,9 +1142,7 @@ mod tests {
             ("DATABASE_URL", "postgres://localhost/jett"),
             ("JETT_SIGNING_KEY", &key),
             ("JETT_PAY_TO", g),
-            ("JETT_FACILITATOR_KEY", "k"),
             ("JETT_ASSET", TESTNET_USDC),
-            ("JETT_FACILITATOR_URL", "http://f"),
             ("JETT_PUBLIC_URL", "http://j"),
             ("JETT_CATALOG", "/no/such/catalog.json"),
         ];
@@ -1150,7 +1158,7 @@ mod tests {
         };
         // once the settings are fine, the next thing it needs is the catalog
         let fine = |e: String| e.contains("/no/such/catalog.json");
-        for (i, (k, _)) in all[..7].iter().enumerate() {
+        for (i, (k, _)) in all[..5].iter().enumerate() {
             for (skip, empty) in [(*k, ""), ("", *k)] {
                 let missing = format!("set {k} ");
                 assert!(
@@ -1159,8 +1167,8 @@ mod tests {
                 );
                 for testnet in ["stellar:testnet", ""] {
                     let e = load(testnet, skip, empty);
-                    // the first four are always needed; the others have testnet defaults
-                    assert!(if i < 4 { e.contains(&missing) } else { fine(e) }, "{k}");
+                    // the first three are always needed; the others have testnet defaults
+                    assert!(if i < 3 { e.contains(&missing) } else { fine(e) }, "{k}");
                 }
             }
         }

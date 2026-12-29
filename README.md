@@ -29,7 +29,7 @@ flowchart LR
         n1["jett-node + llama-server"]
         n2["jett-node + llama-server"]
     end
-    fac["x402 facilitator<br/>(OpenZeppelin)"]
+    fac["x402 facilitator<br/>(stellar.007575.xyz)"]
     stellar[("Stellar testnet<br/>USDC")]
     payout["Payout script<br/>(run by the operator)"]
 
@@ -52,7 +52,7 @@ A **node** is a small program on a contributor's machine. It keeps a WebSocket c
 
 The **web app** is where people sign in with Google, top up, create API keys, and set up their node. **Postgres** holds the balances, keys and a record of every answered call.
 
-Payments go through an **x402 facilitator**. [x402](https://www.x402.org/) is a way to pay for a web request: the server answers `402 Payment Required` with a price, and the client sends the request again with a signed payment attached. The facilitator is a service, run here by OpenZeppelin, that checks those payments and submits them to Stellar.
+Payments go through an **x402 facilitator**. [x402](https://www.x402.org/) is a way to pay for a web request: the server answers `402 Payment Required` with a price, and the client sends the request again with a signed payment attached. The facilitator is a service that checks those payments and submits them to Stellar. Jett uses [stellar.007575.xyz](https://stellar.007575.xyz/docs), which needs no account or key.
 
 Here's a call with an API key, start to finish:
 
@@ -87,7 +87,7 @@ There are two ways to pay.
 
 **With credit.** You top up once from your wallet, using Freighter in the web app or `examples/topup.mjs`. That one payment lands in Jett's treasury account and your balance goes up by the same amount. After that, each call with your API key costs only the tokens it used, and it doesn't need a Stellar transaction of its own.
 
-**Per call, without an account.** This is for agents. Send the request with no key and you get a `402` with the price. Pay it, send the request again, and get the answer. The payment is checked before any work starts, and it's only taken after a good answer comes back. Here you pay for the full reservation (prompt plus `max_tokens`), because an x402 payment is a fixed amount signed in advance. So keep `max_tokens` low.
+**Per call, without an account.** This is for agents. Send the request with no key and you get a `402` with the price. Pay it, send the request again, and get the answer. The payment is checked before any work starts, and it's only taken after a good answer comes back. Here you pay for the full reservation (prompt plus `max_tokens`), because an x402 payment is a fixed amount signed in advance. The facilitator doesn't take payments under 0.01 USDC, so that's the least a call costs this way. With today's small models, every call comes to less than that and is charged 0.01. For many calls, credit is much cheaper.
 
 Whichever way you pay, the node owner earns 80% of what the call cost and Jett keeps 20%. You can change the split with `JETT_NODE_SHARE`. Earnings build up in Postgres. The operator runs [`web/scripts/payout.mjs`](web/scripts/payout.mjs) to pay everyone who's owed more than `JETT_PAYOUT_MIN`, in plain USDC payments, with up to 100 people in one Stellar transaction. The script is careful never to pay anyone twice, even if it crashes halfway. There's no smart contract: paying people is a list of transfers, and Stellar already does that well.
 
@@ -102,9 +102,9 @@ You'll need:
 - the [Stellar CLI](https://developers.stellar.org/docs/tools/cli)
 - a Postgres database (a free [Neon](https://neon.com) project is fine)
 - about 3 GB of disk for the models
-- a facilitator API key and testnet wallets holding some USDC. [examples/README.md](examples/README.md) shows how to make and fund them.
+- testnet wallets holding some USDC. [examples/README.md](examples/README.md) shows how to make and fund them.
 
-Copy the settings file and fill it in. There are eight blanks, each with a comment saying where the value comes from. The demo script needs only `DATABASE_URL`, `JETT_PAY_TO`, `JETT_FACILITATOR_KEY` and `JETT_SIGNING_KEY`; the web app needs the rest.
+Copy the settings file and fill it in. There are seven blanks, each with a comment saying where the value comes from. The demo script needs only `DATABASE_URL`, `JETT_PAY_TO` and `JETT_SIGNING_KEY`; the web app needs the rest.
 
 ```bash
 cp .env.example .env
@@ -198,10 +198,10 @@ The earnings column is honest arithmetic. It's the speed we measured on an Apple
 | `JETT_COORDINATOR_URL` | `http://127.0.0.1:8787` | The coordinator's address as the web app reaches it. Docker Compose sets it. |
 | `JETT_CATALOG` | `models.json` | The model catalog. |
 | `JETT_MODELS_DIR` | `models` | Where the tokenizer files are. |
-| `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. |
+| `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. A call paid without an account gets 180 seconds in all, whatever this says. |
 | `JETT_ADDR` | `127.0.0.1:8787` | Where the coordinator listens. It speaks plain HTTP, so put a TLS proxy in front of it on any public address. |
 
-Jett runs on Stellar testnet and takes testnet USDC unless you say otherwise. To use another network, set `JETT_NETWORK` (for example `stellar:pubnet`). The testnet defaults then switch off, so you also have to set `JETT_PAYOUT_ASSET` (the token as `CODE:ISSUER`), `JETT_ASSET` (the same token's `C...` address), `STELLAR_HORIZON_URL`, `JETT_FACILITATOR_URL`, `JETT_PUBLIC_URL`, `JETT_COORDINATOR_URL` and `JETT_PAYOUT_MIN`.
+Jett runs on Stellar testnet and takes testnet USDC unless you say otherwise. To use another network, set `JETT_NETWORK` (for example `stellar:pubnet`). The testnet defaults then switch off, so you also have to set `JETT_PAYOUT_ASSET` (the token as `CODE:ISSUER`), `JETT_ASSET` (the same token's `C...` address), `STELLAR_HORIZON_URL`, `JETT_PUBLIC_URL`, `JETT_COORDINATOR_URL` and `JETT_PAYOUT_MIN`. The facilitator has mainnet payments switched off for now, so check its [status](https://stellar.007575.xyz/health) first.
 
 To run Jett on a server, with Docker and automatic HTTPS, follow [docs/DEPLOY.md](docs/DEPLOY.md).
 

@@ -21,4 +21,5 @@ sqlx = { version = "0.9", default-features = false, features = ["postgres", "run
 tokenizers = { version = "1", default-features = false, features = ["bpe", "unigram", "wordpiece", "wordlevel", "normalizers", "unicode-scripts", "convert", "regex"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = "0.26"

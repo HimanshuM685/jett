@@ -26,7 +26,7 @@ What a node can still do is pad a real answer with extra text, up to `max_tokens
 
 ## Why top up with x402 instead of paying for every call?
 
-Paying per call works well for agents, and Jett still supports it. But most developers want an API key, and they want to pay for the tokens they used, not the most a call could have used. A top-up is one transaction on Stellar. After that, the coordinator can charge each call exactly.
+Paying per call works well for agents, and Jett still supports it. Each of those payments is at least 0.01 USDC, though, which is far more than a short answer costs. But most developers want an API key, and they want to pay for the tokens they used, not the most a call could have used. A top-up is one transaction on Stellar. After that, the coordinator can charge each call exactly.
 
 ## Why no smart contract?
 
