@@ -134,7 +134,7 @@ The coordinator and the web app also come as one container. With `.env` filled i
 docker compose up --build
 ```
 
-The web app is then at http://localhost:3000 and the API at http://localhost:8787. Inside the container the web app finds the coordinator on its own, so there's nothing to connect. Models still run on a node: add `--profile node` to start one in Docker too, with `JETT_NODE_TOKEN` set in `.env`. To put Jett on a public server with HTTPS, follow [docs/DEPLOY.md](docs/DEPLOY.md).
+The web app is then at http://localhost:3000 and the API at http://localhost:8787. Inside the container the web app finds the coordinator on its own, so there's nothing to connect. Models still run on a node: add `--profile node` to start one in Docker too, with `JETT_NODE_TOKEN` set in `.env`. On a public server, put your own NGINX in front: [deploy/nginx.conf](deploy/nginx.conf) sends `/v1/`, `/node` and `/pubkey` to port 8787 and everything else to port 3000, on one domain. [docs/DEPLOY.md](docs/DEPLOY.md) has the whole setup.
 
 To run the web app on its own, outside Docker (set the same `JETT_INTERNAL_TOKEN` for it and the coordinator):
 
@@ -204,7 +204,7 @@ The earnings column is honest arithmetic. It's the speed we measured on an Apple
 | `JETT_CAPACITY` | `1` | How many requests a node takes at once. |
 | `JETT_MODELS` | everything the model server lists | Which models a node offers, separated by commas. |
 | `LLAMA_PORT` | `8080` | Port for `scripts/llama.sh`. |
-| `JETT_PUBLIC_URL` | `http://127.0.0.1:8787` | The coordinator's address as callers and nodes see it. Docker Compose sets it from `JETT_DOMAIN`. |
+| `JETT_PUBLIC_URL` | `http://127.0.0.1:8787` | The coordinator's address as callers and nodes see it. On a server behind NGINX, set it to `https://` plus your domain. |
 | `JETT_COORDINATOR_URL` | `http://127.0.0.1:8787` | The coordinator's address as the web app reaches it. Docker Compose sets it. |
 | `JETT_CATALOG` | `models.json` | The model catalog. |
 | `JETT_MODELS_DIR` | `models` | Where the tokenizer files are. |

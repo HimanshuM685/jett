@@ -193,7 +193,7 @@ We count prompt tokens as the caller wrote them, not over the chat template the 
 
 Nothing checks that a node really runs the model it names.
 
-Answers aren't streamed. The coordinator speaks plain HTTP and WebSocket, so TLS has to come from a proxy in front of it (Caddy, in our Docker setup).
+Answers aren't streamed. The coordinator speaks plain HTTP and WebSocket, so TLS has to come from a proxy in front of it (NGINX, see `deploy/nginx.conf`).
 
 A caller who hangs up just before the answer arrives pays nothing, even though the node did the work.
 

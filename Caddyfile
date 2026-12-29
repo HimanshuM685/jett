@@ -1,7 +1,0 @@
-# Caddy gets and renews the TLS certificate automatically and proxies WebSockets (/node) as-is.
-# The API and node endpoint go to the coordinator; everything else is the web app.
-{$JETT_DOMAIN} {
-	@api path /v1/* /node /pubkey
-	reverse_proxy @api app:8787
-	reverse_proxy app:3000
-}

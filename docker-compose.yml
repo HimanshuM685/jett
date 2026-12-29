@@ -12,24 +12,9 @@ services:
     volumes:
       - ./models.json:/jett/models.json:ro
       - ./models:/jett/models:ro # only the tokenizers are read: scripts/fetch-models.sh tokenizers
-    ports:                      # this machine only; on a server, Caddy is the public way in
+    ports:                      # this machine only; on a server, NGINX in front (deploy/nginx.conf) is the way in
       - 127.0.0.1:${JETT_WEB_PORT:-3000}:3000
       - 127.0.0.1:${JETT_API_PORT:-8787}:8787
-
-  # Public server only: `docker compose --profile public up -d`, with JETT_DOMAIN and JETT_PUBLIC_URL in .env.
-  caddy:
-    profiles: ["public"]
-    image: caddy:2
-    restart: unless-stopped
-    entrypoint: ["sh", "-c", '[ -n "$$JETT_DOMAIN" ] || { echo "set JETT_DOMAIN in .env"; exit 1; }; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile']
-    depends_on: [app]
-    ports: ["80:80", "443:443"]
-    environment:
-      JETT_DOMAIN: ${JETT_DOMAIN:-}
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
 
   # Optional: a node on the same machine, serving every model in models.json.
   # Run scripts/fetch-models.sh first.
@@ -60,6 +45,3 @@ services:
       JETT_COORDINATOR: ws://app:8787/node
       JETT_LOCAL: http://llama:8080
 
-volumes:
-  caddy_data:
-  caddy_config:

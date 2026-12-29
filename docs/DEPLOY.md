@@ -2,7 +2,7 @@
 
 This guide takes you from an empty cloud account to Jett running on your own domain. We used Oracle Cloud because its free tier is enough for the coordinator, but any Ubuntu server works. Steps 1 and 2 are specific to Oracle: on another server, just make sure ports 80 and 443 are open, then follow the guide from step 3 on.
 
-When you're done, the coordinator and the web app run on one server behind Caddy, which gets and renews the HTTPS certificate for you. The database lives in Neon. Contributors anywhere can point their nodes at `wss://your-domain/node`.
+When you're done, the coordinator and the web app run in one container on your server, behind NGINX, with a free HTTPS certificate from Let's Encrypt. The database lives in Neon. Contributors anywhere can point their nodes at `wss://your-domain/node`.
 
 ## 0. What you need
 
@@ -31,7 +31,7 @@ Oracle blocks traffic twice. You must open both.
 | `0.0.0.0/0` | TCP | 80 |
 | `0.0.0.0/0` | TCP | 443 |
 
-Port 22 is already open. Do not open 8787: only Caddy talks to the coordinator.
+Port 22 is already open. Do not open 3000 or 8787: only NGINX talks to Jett.
 
 **b) On-host firewall.** Oracle's Ubuntu images ship iptables rules that reject everything but SSH:
 
@@ -45,7 +45,7 @@ sudo netfilter-persistent save
 
 ## 3. DNS
 
-Create an **A record**: `jett.example.com` pointing to the VM's public IP. Wait until `dig +short jett.example.com` returns it. Caddy cannot get a certificate before this resolves.
+Create an **A record**: `jett.example.com` pointing to the VM's public IP. Wait until `dig +short jett.example.com` returns it. certbot cannot get a certificate before this resolves.
 
 ## 4. Install Docker
 
@@ -85,21 +85,38 @@ cp .env.example .env && chmod 600 .env
 nano .env
 ```
 
-Fill in the blanks (the file says where each value comes from), then uncomment `JETT_DOMAIN` and `JETT_PUBLIC_URL` and set them to your hostname. `JETT_PAY_TO` is the treasury's `G...` address.
+Fill in the blanks (the file says where each value comes from), then uncomment `JETT_PUBLIC_URL` and set it to `https://` plus your hostname. `JETT_PAY_TO` is the treasury's `G...` address.
 
 Save `JETT_SIGNING_KEY` and `JETT_WALLET_KEY` somewhere safe. Losing the signing key means past receipts no longer verify; losing the wallet key loses any testnet wallets the web app generated for contributors.
 
 ## 8. Start
 
 ```bash
-docker compose --profile public up -d --build
+docker compose up -d --build
 docker compose ps
-docker compose logs -f app caddy     # Ctrl-C to leave
+docker compose logs -f app     # Ctrl-C to leave
 ```
 
-This starts two containers. `app` holds the coordinator and the web app together, and `caddy` is the public way in, with HTTPS. Leaving out `--profile public` starts `app` alone, reachable only from the server itself, which is how you'd run it on a laptop.
+This starts one container, `app`, which holds the coordinator and the web app together. It opens two ports, both on `127.0.0.1` only, so nothing outside the server can reach them directly:
 
-The first build compiles Rust and takes a few minutes (longer on small ARM shapes). Caddy requests a certificate on first start; the logs show `certificate obtained successfully`.
+| Port | What | Paths NGINX sends there |
+|---|---|---|
+| `127.0.0.1:3000` | the web app | everything else |
+| `127.0.0.1:8787` | the coordinator (API and node WebSocket) | `/v1/`, `/node`, `/pubkey` |
+
+If either port is taken on your server, set `JETT_WEB_PORT` or `JETT_API_PORT` in `.env`, and change the same number in the NGINX config. The first build compiles Rust and takes a few minutes (longer on small ARM shapes).
+
+Then put NGINX in front. [deploy/nginx.conf](../deploy/nginx.conf) serves both halves on one domain. Change `jett.example.com` in it to your hostname first.
+
+```bash
+sudo apt-get install -y nginx certbot python3-certbot-nginx   # skip what you already have
+sudo cp deploy/nginx.conf /etc/nginx/sites-available/jett
+sudo ln -s /etc/nginx/sites-available/jett /etc/nginx/sites-enabled/jett
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d jett.example.com
+```
+
+certbot gets the certificate, adds the HTTPS part to the config and renews it on its own.
 
 ## 9. Verify
 
@@ -121,7 +138,7 @@ Sign in, set a payout address (connect Freighter, paste one, or let Jett create 
 
 ```bash
 ./scripts/fetch-models.sh                 # all models in models.json, about 3 GB
-docker compose --profile public --profile node up -d --build
+docker compose --profile node up -d --build
 docker compose logs -f node
 ```
 
@@ -156,12 +173,12 @@ See [API.md](API.md#receipt). The key to check against is whatever `GET /pubkey`
 |---|---|
 | Logs | `docker compose logs -f app` |
 | Restart | `docker compose restart app` (node list and replay guard reset; payments already settled are on-chain) |
-| Upgrade | `git pull && docker compose --profile public up -d --build` |
+| Upgrade | `git pull && docker compose up -d --build` |
 | Stop | `docker compose down` (keeps certificates; data is in Neon) |
 | Pay nodes | From a machine with the treasury's Stellar identity and a clone with `.env`: `cd web && npm ci && STELLAR_SECRET="$(stellar keys secret jett-admin)" npm run payout -- --dry-run`, then without `--dry-run`. Safe to rerun at any time. |
 | Credit a top-up stuck at 424 | Find `TOP-UP OUTCOME UNKNOWN` in the `app` log, check the hash on stellar.expert, and if it landed insert it into `topups` and add it to `accounts.balance` in one transaction. |
 | Change prices or add a model | edit `models.json`, run `./scripts/fetch-models.sh` (add `tokenizers` on a coordinator-only host), then `docker compose restart app` |
-| Change payment account | edit `JETT_PAY_TO` in `.env`, then `docker compose --profile public up -d` |
+| Change payment account | edit `JETT_PAY_TO` in `.env`, then `docker compose up -d` |
 | Revoke a node or API key | the owner does it on their page; it takes effect on the next connection or call |
 | Rotate signing key | change `JETT_SIGNING_KEY`; receipts issued under the old key verify only against the old public key, so record it first |
 
@@ -173,7 +190,8 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 
 | Symptom | Cause and fix |
 |---|---|
-| Caddy cannot get a certificate | DNS not pointing at the VM yet, or port 80/443 blocked. Re-check step 2 (both layers) and step 3. `docker compose logs caddy`. |
+| certbot cannot get a certificate | DNS not pointing at the VM yet, or port 80/443 blocked. Re-check step 2 (both layers) and step 3. |
+| NGINX returns 502 | The container isn't up, or a port in `.env` doesn't match the NGINX config. Check `docker compose ps` and `curl 127.0.0.1:8787/pubkey`. |
 | `curl` to the domain times out | Oracle security list or on-host iptables is missing the rule. |
 | Coordinator exits at start with `error: set JETT_...` | `.env` is missing that value. See `.env.example`, or "Configuration" in the README if you changed `JETT_NETWORK`. |
 | Coordinator exits with `run scripts/fetch-models.sh` | A tokenizer from `models.json` is not in `models/`. |
