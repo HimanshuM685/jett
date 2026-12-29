@@ -1,35 +1,30 @@
 services:
-  coordinator:
-    build: { context: ., target: coordinator }
+  # The coordinator and the web app in one container (scripts/app.sh starts both).
+  # `docker compose up` runs it locally: the web app at http://localhost:3000, the API at http://localhost:8787.
+  app:
+    build: { context: ., target: app }
     restart: unless-stopped
     init: true                  # forwards SIGTERM; the coordinator then finishes requests in flight
     stop_grace_period: 8m       # 3 attempts x JETT_JOB_TIMEOUT_SECS (120) + 2m to settle; raise together
     env_file: .env
     environment:
-      JETT_ADDR: 0.0.0.0:8787
-      JETT_PUBLIC_URL: https://${JETT_DOMAIN}
+      JETT_PUBLIC_URL: ${JETT_PUBLIC_URL:-http://localhost:${JETT_API_PORT:-8787}}
     volumes:
       - ./models.json:/jett/models.json:ro
       - ./models:/jett/models:ro # only the tokenizers are read: scripts/fetch-models.sh tokenizers
-    expose: ["8787"]            # reachable by caddy only, never published to the host
+    ports:                      # this machine only; on a server, Caddy is the public way in
+      - 127.0.0.1:${JETT_WEB_PORT:-3000}:3000
+      - 127.0.0.1:${JETT_API_PORT:-8787}:8787
 
-  # Accounts, top-ups, API keys and the contributor pages. Sign-in is Neon Auth.
-  web:
-    build: { context: web }
-    restart: unless-stopped
-    env_file: .env
-    environment:
-      JETT_COORDINATOR_URL: http://coordinator:8787
-      JETT_PUBLIC_URL: https://${JETT_DOMAIN}
-    expose: ["3000"]
-
+  # Public server only: `docker compose --profile public up -d`, with JETT_DOMAIN and JETT_PUBLIC_URL in .env.
   caddy:
+    profiles: ["public"]
     image: caddy:2
     restart: unless-stopped
-    depends_on: [coordinator, web]
+    depends_on: [app]
     ports: ["80:80", "443:443"]
     environment:
-      JETT_DOMAIN: ${JETT_DOMAIN:?set JETT_DOMAIN in .env}
+      JETT_DOMAIN: ${JETT_DOMAIN:-}       # Caddy refuses to start without it
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -56,12 +51,12 @@ services:
     build: { context: ., target: node }
     restart: unless-stopped
     init: true
-    depends_on: [llama, coordinator]
+    depends_on: [llama, app]
     environment:                # only what a node needs: it never sees signing or facilitator keys
-      JETT_NODE_TOKEN: ${JETT_NODE_TOKEN}
+      JETT_NODE_TOKEN: ${JETT_NODE_TOKEN:-}
       JETT_MODELS: ${JETT_MODELS:-}
       JETT_CAPACITY: ${JETT_CAPACITY:-1}
-      JETT_COORDINATOR: ws://coordinator:8787/node
+      JETT_COORDINATOR: ws://app:8787/node
       JETT_LOCAL: http://llama:8080
 
 volumes:

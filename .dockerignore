@@ -4,4 +4,5 @@ target
 docs
 models
 examples/node_modules
-web
+web/node_modules
+web/.next

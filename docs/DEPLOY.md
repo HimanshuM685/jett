@@ -85,17 +85,19 @@ cp .env.example .env && chmod 600 .env
 nano .env
 ```
 
-Fill in the seven blanks (the file says where each value comes from), then uncomment `JETT_DOMAIN` and set it to your hostname. `JETT_PAY_TO` is the treasury's `G...` address.
+Fill in the blanks (the file says where each value comes from), then uncomment `JETT_DOMAIN` and `JETT_PUBLIC_URL` and set them to your hostname. `JETT_PAY_TO` is the treasury's `G...` address.
 
 Save `JETT_SIGNING_KEY` and `JETT_WALLET_KEY` somewhere safe. Losing the signing key means past receipts no longer verify; losing the wallet key loses any testnet wallets the web app generated for contributors.
 
 ## 8. Start
 
 ```bash
-docker compose up -d --build
+docker compose --profile public up -d --build
 docker compose ps
-docker compose logs -f coordinator web caddy     # Ctrl-C to leave
+docker compose logs -f app caddy     # Ctrl-C to leave
 ```
+
+This starts two containers. `app` holds the coordinator and the web app together, and `caddy` is the public way in, with HTTPS. Leaving out `--profile public` starts `app` alone, reachable only from the server itself, which is how you'd run it on a laptop.
 
 The first build compiles Rust and takes a few minutes (longer on small ARM shapes). Caddy requests a certificate on first start; the logs show `certificate obtained successfully`.
 
@@ -119,7 +121,7 @@ Sign in, set a payout address (connect Freighter, paste one, or let Jett create 
 
 ```bash
 ./scripts/fetch-models.sh                 # all models in models.json, about 3 GB
-docker compose --profile node up -d --build
+docker compose --profile public --profile node up -d --build
 docker compose logs -f node
 ```
 
@@ -142,7 +144,7 @@ Without Docker: `cargo build --release` and run `target/release/jett-node` with 
 
 A node token belongs to one account: its earnings go there. Anyone holding it can serve as that account's node and read the prompts routed to it, so revoke it on the contributor page if it leaks.
 
-Check it joined: `docker compose logs coordinator | grep joined`, then repeat the chat request from step 8. A 200 response with a `jett_receipt` means the full path works.
+Check it joined: `docker compose logs app | grep joined`, then repeat the chat request from step 8. A 200 response with a `jett_receipt` means the full path works.
 
 ## 11. Verify a receipt
 
@@ -152,14 +154,14 @@ See [API.md](API.md#receipt). The key to check against is whatever `GET /pubkey`
 
 | Task | Command |
 |---|---|
-| Logs | `docker compose logs -f coordinator` |
-| Restart | `docker compose restart coordinator` (node list and replay guard reset; payments already settled are on-chain) |
-| Upgrade | `git pull && docker compose up -d --build` |
+| Logs | `docker compose logs -f app` |
+| Restart | `docker compose restart app` (node list and replay guard reset; payments already settled are on-chain) |
+| Upgrade | `git pull && docker compose --profile public up -d --build` |
 | Stop | `docker compose down` (keeps certificates; data is in Neon) |
 | Pay nodes | From a machine with the treasury's Stellar identity and a clone with `.env`: `cd web && npm ci && STELLAR_SECRET="$(stellar keys secret jett-admin)" npm run payout -- --dry-run`, then without `--dry-run`. Safe to rerun at any time. |
-| Credit a top-up stuck at 424 | Find `TOP-UP OUTCOME UNKNOWN` in the coordinator log, check the hash on stellar.expert, and if it landed insert it into `topups` and add it to `accounts.balance` in one transaction. |
-| Change prices or add a model | edit `models.json`, run `./scripts/fetch-models.sh` (add `tokenizers` on a coordinator-only host), then `docker compose restart` |
-| Change payment account | edit `JETT_PAY_TO` in `.env`, then `docker compose up -d` |
+| Credit a top-up stuck at 424 | Find `TOP-UP OUTCOME UNKNOWN` in the `app` log, check the hash on stellar.expert, and if it landed insert it into `topups` and add it to `accounts.balance` in one transaction. |
+| Change prices or add a model | edit `models.json`, run `./scripts/fetch-models.sh` (add `tokenizers` on a coordinator-only host), then `docker compose restart app` |
+| Change payment account | edit `JETT_PAY_TO` in `.env`, then `docker compose --profile public up -d` |
 | Revoke a node or API key | the owner does it on their page; it takes effect on the next connection or call |
 | Rotate signing key | change `JETT_SIGNING_KEY`; receipts issued under the old key verify only against the old public key, so record it first |
 

@@ -50,7 +50,7 @@ The **coordinator** is the centre of Jett. It's a Rust server that takes chat re
 
 A **node** is a small program on a contributor's machine. It keeps a WebSocket connection open to the coordinator and passes each job to a local `llama-server`, the model server from llama.cpp.
 
-The **web app** is where people sign in with Google, top up, create API keys, and set up their node. **Postgres** holds the balances, keys and a record of every answered call.
+The **web app** is where people sign in with Google, top up, create API keys, and set up their node. **Postgres** holds the balances, keys and a record of every answered call. API keys (`jett_sk_...`) and node tokens (`jett_nt_...`) are passwords kept in Postgres, not tokens on Stellar: the only asset Jett moves is USDC, and XLM only pays network fees.
 
 Payments go through an **x402 facilitator**. [x402](https://www.x402.org/) is a way to pay for a web request: the server answers `402 Payment Required` with a price, and the client sends the request again with a signed payment attached. The facilitator is a service that checks those payments and submits them to Stellar. Jett uses [stellar.007575.xyz](https://stellar.007575.xyz/docs), which needs no account or key.
 
@@ -126,7 +126,17 @@ The script does the whole flow:
 
 Each payment prints its transaction hash and a link to it on stellar.expert.
 
-To run the web app:
+### With Docker
+
+The coordinator and the web app also come as one container. With `.env` filled in and the tokenizers downloaded (`./scripts/fetch-models.sh tokenizers`), one command builds and starts both:
+
+```bash
+docker compose up --build
+```
+
+The web app is then at http://localhost:3000 and the API at http://localhost:8787. Inside the container the web app finds the coordinator on its own, so there's nothing to connect. Models still run on a node: add `--profile node` to start one in Docker too, with `JETT_NODE_TOKEN` set in `.env`. To put Jett on a public server with HTTPS, follow [docs/DEPLOY.md](docs/DEPLOY.md).
+
+To run the web app on its own, outside Docker (set the same `JETT_INTERNAL_TOKEN` for it and the coordinator):
 
 ```bash
 cd web && npm install && node --env-file=../.env node_modules/.bin/next dev

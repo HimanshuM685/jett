@@ -44,7 +44,7 @@ The **coordinator** (`crates/jett-coordinator`) is a Rust server built on axum. 
 
 A **node** (`crates/jett-node`) runs on a contributor's machine next to an OpenAI-compatible model server, usually `llama-server`. At start it asks that server which models it has. Then it opens a WebSocket to the coordinator, so it works behind NAT. From then on it passes each job it receives to the model server and sends back the result. It knows nothing about payments. The messages both sides send are defined in `crates/jett-proto`: JSON over WebSocket text frames.
 
-The **web app** (`web/`) is a Next.js app. It handles Google sign-in through Neon Auth, top-ups with the Freighter wallet, API keys, node tokens, payout addresses and the public contributors page. For a top-up, the browser talks to a route in the web app, and that route forwards the payment to the coordinator. It proves which user is signed in with a token only the two of them share (`JETT_INTERNAL_TOKEN`).
+The **web app** (`web/`) is a Next.js app. It handles Google sign-in through Neon Auth, top-ups with the Freighter wallet, API keys, node tokens, payout addresses and the public contributors page. For a top-up, the browser talks to a route in the web app, and that route forwards the payment to the coordinator. It proves which user is signed in with a password only the two of them share, `JETT_INTERNAL_TOKEN`. That's a plain secret, not a token on Stellar. In Docker the two run in one container, which makes a fresh one each time it starts.
 
 **Postgres** holds everything that has to survive a restart. The schema is in `db/migrations`, and the coordinator applies it when it starts. The web app and the payout script read and write the same tables.
 
