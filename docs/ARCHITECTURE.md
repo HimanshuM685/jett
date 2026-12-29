@@ -50,6 +50,8 @@ A **node** ([its own repository, jett-node](https://github.com/HimanshuM685/jett
 
 The **web app** (`web/`) is a Next.js app. It handles sign-in (Google through Neon Auth, or a Stellar wallet through Freighter), each account's wallet, top-ups, withdrawals, API keys, node tokens, the public contributors page and the docs at `/docs`. For a top-up, the browser talks to a route in the web app, and that route forwards the payment to the coordinator. It proves which user is signed in with a password only the two of them share, `JETT_INTERNAL_TOKEN`. That's a plain secret, not a token on Stellar. In Docker the two run in one container, which makes a fresh one each time it starts.
 
+**Chat** (`/chats`) uses the same path. The web app checks the session, saves the question, answers the browser at once, and calls the coordinator in the background for that user. The page asks for the answer every second until it's there. The coordinator charges it like any credit call. Only for calls from the web app, it drops the oldest messages when a conversation no longer fits the model.
+
 **Postgres** holds everything that has to survive a restart. The schema is in `db/migrations`, and the coordinator applies it when it starts. The web app and the payout script read and write the same tables.
 
 The **facilitator** is an x402 service for Stellar at [stellar.007575.xyz](https://stellar.007575.xyz/docs). Its address is a constant in `x402.rs`, and it needs no key. The coordinator sends it the signed payment to verify, and later to settle. Settling means the facilitator submits the transfer to Stellar and pays the network fee. The coordinator never builds a Stellar transaction for a call.
@@ -213,5 +215,5 @@ A caller who hangs up just before the answer arrives pays nothing, even though t
 
 - Lock down the node's containers further (read-only, no extra privileges).
 - Spot-check nodes with known prompts at temperature 0 and compare the answers. That's a spot check, not a proof.
-- Stream answers.
+- Stream answers, in the API and in the chat.
 - Later: split models too big for one machine across several, and offer stronger guarantees on attested hardware.

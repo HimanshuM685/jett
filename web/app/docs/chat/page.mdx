@@ -1,0 +1,35 @@
+export const metadata = { title: "Chat" };
+
+# Chat
+
+Ask something on the [front page](/) or in [Chat](/chats). You need to be signed in and have some
+credit, but no API key.
+
+## What it costs
+
+The same as a call to the API: the tokens of what is sent and of the answer, at the model's
+[price](/models). The cost is shown under each answer and comes out of your credit. An answer that
+fails costs nothing, and **Try again** asks once more.
+
+Each question is sent with the conversation before it, so the same question costs more in a long
+chat than in a new one.
+
+## What it remembers
+
+A chat remembers itself, not your other chats. When it gets too long for the model, the oldest
+messages are left out of what the model gets. They stay on your screen. Start a new chat when you
+change the subject: it's cheaper, and small models get confused less.
+
+## Limits
+
+- One answer at a time in a chat, and three over all your chats.
+- 16,000 characters in a message, and about 750 words in an answer.
+- Text only. An answer appears when it is complete.
+
+You can close the page while you wait. The answer will be there when you come back.
+
+## Who can read it
+
+Your chats are saved in Jett's database until you delete them, and only your account can open them.
+They aren't encrypted there, so whoever runs this Jett can read them. The contributor whose computer
+answers sees what is sent to the model. Don't put secrets in a chat.

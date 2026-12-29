@@ -1,0 +1,12 @@
+import { chatOf } from "@/lib/chats";
+import { db } from "@/lib/db";
+import { currentUser } from "@/lib/session";
+
+/** The messages of one of the signed-in user's chats. The page asks for them while an answer is pending. */
+export async function GET(_: Request, { params }: RouteContext<"/api/chats/[id]">) {
+  const user = await currentUser();
+  if (!user) return Response.json({ error: "Sign in first." }, { status: 401 });
+  const chat = await chatOf(db, user.id, (await params).id);
+  if (!chat) return Response.json({ error: "This chat doesn't exist." }, { status: 404 });
+  return Response.json({ messages: chat.messages });
+}

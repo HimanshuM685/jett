@@ -26,7 +26,7 @@ export default async function Home() {
             <div className="avatar" aria-hidden="true">{(name || "Jett")[0].toUpperCase()}</div>
             <h1><Greeting name={name} /></h1>
           </div>
-          <Composer api={api} models={list?.map((m) => m.id) ?? []} signedIn={!!user} />
+          <Composer models={list ?? []} signedIn={!!user} />
           <div className="scrim flex flex-col items-center gap-5 text-center">
             <p className="lead">
               Jett is an OpenAI-compatible API served by people who run small open models on their own
@@ -47,7 +47,7 @@ export default async function Home() {
         <ol className="grid gap-8 md:grid-cols-3">
           {[
             ["Add credit", `Sign in with Google or your Stellar wallet and top up with ${code}. Unspent credit can be withdrawn any time.`],
-            ["Call the API", "Use any OpenAI client. Each call goes to a node that serves the model you asked for, and costs the tokens it used."],
+            ["Chat or call the API", "Chat here, or use any OpenAI client. Each call goes to a node that serves the model you asked for, and costs the tokens it used."],
             ["Nodes get paid", "The node that answered earns most of what the call cost. Payouts land in its owner's wallet every few minutes."],
           ].map(([title, body], i) => (
             <li key={title} className="flex flex-col gap-2 border-t border-line pt-5">

@@ -27,6 +27,18 @@ server, HTTP-only and lasts 30 days.
 
 The coordinator and the node that answers both see your prompt and the answer. Don't send secrets.
 
+## Chat on the website
+
+Chat uses the session cookie, never an API key. The server checks the cookie on every request, takes
+questions only from its own pages, and opens a chat only for the account that owns it. Nothing runs
+without credit, and an account can wait for three answers at a time.
+
+Answers come from other people's computers, so the page shows them as formatted text: no HTML, no
+images, and links only to web and mail addresses.
+
+Chats are saved unencrypted in Postgres until their owner deletes them. Calls to the API are not
+saved, only their cost and receipt.
+
 ## Not done yet
 
 - We can't prove a node ran the model it claims.

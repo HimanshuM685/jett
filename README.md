@@ -115,6 +115,10 @@ git pull && docker compose up -d --build
 
 Models run on contributors' computers, so add at least one, which can be this one: open **Contributors**, click **Add contributor**, and paste the commands it gives you. [jett-node](https://github.com/HimanshuM685/jett-node) has the details.
 
+## Chat
+
+Type a question on the front page. It opens in **Chat**, where past conversations are kept. You need to be signed in and have credit; each answer shows what it cost. Behind it is the same call as in the API, made by the web app for the signed-in user, so the browser never holds a key.
+
 ## Use the API
 
 With an API key from your dashboard:
@@ -201,7 +205,7 @@ cd web && npm run lint && npx next typegen && npx tsc --noEmit && npm test && np
 
 The tests need a Postgres server they're allowed to create databases on. Set `JETT_TEST_DATABASE_URL`, or leave it unset to use `postgres://postgres@127.0.0.1:54329/postgres`.
 
-The tests use a fake facilitator, a fake Stellar network and fake nodes, all defined in the test files. They cover payments, credit, top-ups, replayed payments, retries, timeouts, routing, billing and payouts.
+The tests use a fake facilitator, a fake Stellar network and fake nodes, all defined in the test files. They cover payments, credit, top-ups, replayed payments, retries, timeouts, routing, billing, payouts and chats.
 
 To run the coordinator or the web app outside Docker while you work on them, fetch the tokenizers once with `./scripts/fetch-tokenizers.sh` (it needs `curl` and `jq`), set the same `JETT_INTERNAL_TOKEN` for both, then use `cargo run` here and `node --env-file=../.env node_modules/.bin/next dev` in `web/`.
 

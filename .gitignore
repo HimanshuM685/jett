@@ -1,5 +1,5 @@
 target/
 .env
-models/
+/models/
 node_modules/
 graphify-out/

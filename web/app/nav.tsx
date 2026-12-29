@@ -7,6 +7,7 @@ export function SiteNav({ signedIn }: { signedIn: boolean }) {
   const path = usePathname();
   const links = [
     ["/", "Jett"],
+    ["/chats", "Chat"],
     ["/docs", "Docs"],
     ["/models", "Models"],
     ["/contributors", "Contributors"],
@@ -16,7 +17,7 @@ export function SiteNav({ signedIn }: { signedIn: boolean }) {
     <header className="top-bar">
       <nav className="site-nav choices glass" aria-label="Main">
         {links.map(([href, label]) => {
-          const here = path === href || (href === "/docs" && path.startsWith("/docs/")) || (href === "/contributors" && path === "/contribute");
+          const here = path === href || (["/docs", "/chats"].includes(href) && path.startsWith(`${href}/`)) || (href === "/contributors" && path === "/contribute");
           return (
             <Link key={href} href={href} className={href === "/" ? "mark" : undefined} aria-current={here ? "page" : undefined}>
               {label}

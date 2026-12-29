@@ -126,7 +126,14 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     obj.retain(|k, _| FORWARDED_FIELDS.contains(&k.as_str()));
     obj.insert("max_tokens".into(), json!(max));
     obj.insert("stream".into(), json!(false));
-    let prompt_tokens = match prompt_tokens(model, &obj) {
+    // A chat on the web app keeps growing. An API caller is told instead, below.
+    let trimmed = match obj.get_mut("messages").and_then(Value::as_array_mut) {
+        Some(m) if headers.contains_key("x-jett-internal") => {
+            forget_oldest(model, m, model.context.saturating_sub(max))
+        }
+        _ => Ok(()),
+    };
+    let prompt_tokens = match trimmed.and_then(|()| prompt_tokens(model, &obj)) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("{e}");
@@ -288,6 +295,24 @@ fn all_failed(timed_out: bool, node_error: Option<Value>) -> Response {
 fn prompt_tokens(model: &Model, body: &serde_json::Map<String, Value>) -> Result<u64, String> {
     let part = |k: &str| body.get(k).map(Value::to_string).unwrap_or_default();
     Ok(model.count_tokens(&part("messages"))? + model.count_tokens(&part("tools"))?)
+}
+
+/// Drops the oldest messages so that the rest fit in `room` tokens and start with a question.
+/// The newest always stays: if it is too long by itself, the caller is told.
+fn forget_oldest(model: &Model, messages: &mut Vec<Value>, room: u64) -> Result<(), String> {
+    let mut first = messages.len().saturating_sub(1);
+    let mut size = 1; // the brackets and commas around the messages count too
+    for (i, m) in messages.iter().enumerate().rev() {
+        size += model.count_tokens(&m.to_string())? + 1;
+        if size > room {
+            break;
+        }
+        if m["role"] == "user" {
+            first = i;
+        }
+    }
+    messages.drain(..first);
+    Ok(())
 }
 
 /// Drop what `finish` does not count from a node's answer.

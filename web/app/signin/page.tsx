@@ -9,14 +9,15 @@ export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Sign in" };
 
 export default async function SignIn({ searchParams }: PageProps<"/signin">) {
-  const to = (await searchParams).to === "contribute" ? "/contribute" : "/dashboard";
+  const { to: next } = await searchParams;
+  const to = next === "contribute" || next === "chats" ? `/${next}` : "/dashboard";
   if (await currentUser()) redirect(to);
   return (
     <section className="mx-auto flex max-w-md flex-col gap-8 py-6">
       <div className="flex flex-col gap-3">
         <h1 className="text-[2.25rem]">Sign in to Jett</h1>
         <p className="muted">
-          One account for buying credit, creating API keys and contributing a computer. Every account comes with a
+          One account for chatting, buying credit, creating API keys and contributing a computer. Every account comes with a
           Stellar wallet: yours, or one we make for you.
         </p>
       </div>

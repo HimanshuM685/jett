@@ -22,10 +22,11 @@ export async function currentUser(): Promise<User | null> {
 /**
  * The signed-in user with an account and a wallet, for pages and actions that need one.
  * A wallet sign-in brings its own address; anyone else gets a wallet Jett holds for them.
+ * Strangers are sent to `signin`.
  */
-export async function requireUser(): Promise<User> {
+export async function requireUser(signin = "/signin"): Promise<User> {
   const user = await currentUser();
-  if (!user) redirect("/signin");
+  if (!user) redirect(signin);
   await db.query("INSERT INTO accounts (user_id, payout_address) VALUES ($1, $2) ON CONFLICT DO NOTHING", [
     user.id, user.wallet ?? null,
   ]);

@@ -1721,6 +1721,56 @@ async fn web_app_can_top_up_and_call_for_a_signed_in_user() {
     assert_eq!(wrong.send().await.unwrap().status(), 401);
 }
 
+#[tokio::test]
+async fn a_long_chat_from_the_web_app_forgets_its_oldest_messages() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    fake_node(&e, "m", reply("hello")).await;
+    sql(&e, "UPDATE accounts SET balance = 1000000").await;
+    // one token per byte: three of these fit in 4096 next to an answer of 1000, not four
+    let say = |role: &str, n: usize| json!({"role": role, "content": format!("{n}").repeat(900)});
+    let turns = [
+        ("user", 1),
+        ("assistant", 2),
+        ("user", 3),
+        ("assistant", 4),
+        ("user", 5),
+    ];
+    let messages: Vec<Value> = turns.iter().map(|(r, n)| say(r, *n)).collect();
+    let ask = |messages: &[Value], auth: [(&'static str, &'static str); 2]| {
+        let body = json!({"model": "m", "max_tokens": 1000, "messages": messages});
+        let r = e.http.post(url(&e)).json(&body);
+        auth.into_iter().fold(r, |r, (k, v)| r.header(k, v)).send()
+    };
+    let web = [("x-jett-internal", INTERNAL), ("x-jett-user", "buyer")];
+    let key = [("authorization", "Bearer jett_sk_test"), ("x-other", "")];
+
+    let r = ask(&messages, web).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r: Value = r.json().await.unwrap();
+    // the node got, and the caller paid for, the last three
+    let kept = serde_json::to_string(&messages[2..]).unwrap();
+    let tokens = r["jett_receipt"]["fields"]["tokens"].as_u64().unwrap();
+    assert_eq!(tokens, kept.len() as u64 + "hello".len() as u64);
+
+    // when an answer is the oldest that fits, it goes too: a chat starts with a question
+    let four = [&messages[1..], &[]].concat();
+    let r: Value = ask(&four, web).await.unwrap().json().await.unwrap();
+    assert_eq!(r["jett_receipt"]["fields"]["tokens"], tokens);
+
+    // one message that is too long by itself, and an API caller's long chat, are refused
+    let huge = [say("user", 1), say("user", 11111)];
+    for (m, auth) in [(&huge[..], web), (&messages[..], key)] {
+        let r = ask(m, auth).await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(r
+            .text()
+            .await
+            .unwrap()
+            .contains("exceeds the model's context"));
+    }
+}
+
 // ---- several models ----
 #[tokio::test]
 async fn requests_go_to_a_node_serving_the_model_at_its_own_price() {

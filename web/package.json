@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --experimental-strip-types --no-warnings --test scripts/payout.test.mjs scripts/wallet-session.test.mjs scripts/nodes.test.mjs",
+    "test": "node --experimental-strip-types --no-warnings --test scripts/payout.test.mjs scripts/wallet-session.test.mjs scripts/nodes.test.mjs scripts/chats.test.mjs",
     "payout": "node --env-file=../.env scripts/payout.mjs"
   },
   "dependencies": {
@@ -24,6 +24,7 @@
     "pg": "^8.23.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {

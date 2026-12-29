@@ -1,8 +1,9 @@
 "use client";
 import Link from "next/link";
-import { useState, useSyncExternalStore } from "react";
-import { curlFor } from "./call";
-import { Code } from "./ui";
+import { useRouter } from "next/navigation";
+import { useEffect, useEffectEvent, useState, useSyncExternalStore } from "react";
+import { MAX_CHARS } from "@/lib/chats";
+import type { Model } from "@/lib/models";
 
 function greetingFor(name: string): string {
   const h = new Date().getHours();
@@ -22,54 +23,139 @@ export function Greeting({ name }: { name: string }) {
   return useSyncExternalStore(everyMinute, () => greetingFor(name), () => (name ? `Hello, ${name}` : "Hello"));
 }
 
-/** Turns a prompt into the request that runs it. The page has no key to send it with itself. */
-export function Composer({ api, models, signedIn }: { api: string; models: string[]; signedIn: boolean }) {
-  const [prompt, setPrompt] = useState("");
-  const [model, setModel] = useState(models[0] ?? "<model>");
-  const [asked, setAsked] = useState("");
+const DRAFT = "jett:draft";
+/** A question kept while its writer signs in (`send`: ask it on arrival) or adds credit. */
+type Draft = { text: string; model: string; send: boolean };
+
+function takeDraft(): Draft | null {
+  try {
+    const d = JSON.parse(sessionStorage.getItem(DRAFT) ?? "null");
+    sessionStorage.removeItem(DRAFT);
+    return d && typeof d.text === "string" ? d : null;
+  } catch {
+    return null;
+  }
+}
+function keepDraft(d: Draft) {
+  try {
+    sessionStorage.setItem(DRAFT, JSON.stringify(d));
+  } catch {} // storage is off: they type it again
+}
+
+/** Asks `model`. Says why if it can't; the server decides, whatever the page shows. */
+export async function askModel(q: { chat?: string; text?: string; model: string }): Promise<{ status: number; chat?: string; error?: string }> {
+  try {
+    const r = await fetch("/api/chats", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(q) });
+    return { status: r.status, ...(await r.json()) };
+  } catch {
+    return { status: 0, error: "Jett can't be reached right now. Try again in a minute." };
+  }
+}
+
+export const needsCredit = (error: string) => /credit/i.test(error);
+
+/** The prompt box. Without `chat`, a question starts a new chat. */
+export function Composer({ models, signedIn, chat, model: last, resume, busy, sent }: {
+  models: Pick<Model, "id" | "nodes">[];
+  signedIn: boolean;
+  chat?: string;
+  /** The model this chat used last. */
+  model?: string;
+  /** Pick up a question written before signing in. */
+  resume?: boolean;
+  /** An answer is on its way. */
+  busy?: boolean;
+  sent?: () => void;
+}) {
+  const router = useRouter();
+  const [text, setText] = useState("");
+  const online = models.filter((m) => m.nodes > 0);
+  const [model, setModel] = useState((online.find((m) => m.id === last) ?? online[0] ?? models[0])?.id ?? "");
+  const [error, setError] = useState("");
+  const [sending, setSending] = useState(false);
+
+  async function send(text: string, model: string) {
+    const signIn = () => {
+      keepDraft({ text, model, send: true });
+      router.push("/signin?to=chats");
+    };
+    if (!signedIn) return signIn();
+    setSending(true);
+    setError("");
+    const r = await askModel({ chat, text, model });
+    if (r.status === 401) return signIn();
+    if (!r.chat) {
+      setError(r.error ?? "Something went wrong. Try again.");
+      if (r.status === 402) keepDraft({ text, model, send: false });
+      setSending(false);
+      return;
+    }
+    if (chat) {
+      setText("");
+      setSending(false);
+      sent?.();
+    } else {
+      router.push(`/chats/${r.chat}`);
+    }
+    router.refresh(); // the list of chats
+  }
+
+  const pickUp = useEffectEvent(() => {
+    const draft = takeDraft();
+    if (!draft) return;
+    const known = models.some((m) => m.id === draft.model) ? draft.model : model;
+    setText(draft.text);
+    setModel(known);
+    if (draft.send) void send(draft.text, known);
+  });
+  useEffect(() => {
+    if (!resume) return;
+    const t = setTimeout(() => pickUp());
+    return () => clearTimeout(t);
+  }, [resume]);
+
   return (
-    <>
+    <div className="flex w-full flex-col items-center gap-2">
       <form
         className="composer glass"
         onSubmit={(e) => {
           e.preventDefault();
-          setAsked(prompt.trim());
+          if (text.trim() && !sending && !busy) void send(text.trim(), model);
         }}
       >
         <textarea
           rows={1}
-          value={prompt}
-          placeholder="Write a prompt, get the API call"
-          aria-label="Prompt"
-          onChange={(e) => setPrompt(e.target.value)}
+          value={text}
+          maxLength={MAX_CHARS}
+          placeholder={chat ? "Reply" : "Ask anything"}
+          aria-label="Message"
+          onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
             e.preventDefault();
-            if (prompt.trim()) e.currentTarget.form?.requestSubmit();
+            e.currentTarget.form?.requestSubmit();
           }}
         />
         <div className="composer-bar">
           {models.length > 0 ? (
             <select className="field" aria-label="Model" value={model} onChange={(e) => setModel(e.target.value)}>
-              {models.map((m) => <option key={m}>{m}</option>)}
+              {models.map((m) => (
+                <option key={m.id} value={m.id} disabled={m.nodes === 0}>{m.nodes === 0 ? `${m.id} (offline)` : m.id}</option>
+              ))}
             </select>
           ) : (
             <span className="error">The model list is not reachable right now.</span>
           )}
-          <button className="send" aria-label="Get the API call" disabled={!prompt.trim()}>
+          <button className="send" aria-label="Send" disabled={!text.trim() || !model || sending || busy}>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg>
           </button>
         </div>
       </form>
-      {asked && (
-        <section className="panel flex w-full max-w-[720px] flex-col gap-4" aria-label="Your API call">
-          <Code>{curlFor(api, model, asked)}</Code>
-          <p className="small muted">
-            Run it in a terminal, with your API key in <code>JETT_API_KEY</code>.{" "}
-            <Link className="link" href={signedIn ? "/dashboard" : "/signin"}>{signedIn ? "Create a key" : "Sign in to get a key"}</Link>
-          </p>
-        </section>
+      {error && (
+        <p role="alert" className="notice error">
+          {error} {needsCredit(error) && <Link className="link" href="/dashboard">Add credit</Link>}
+        </p>
       )}
-    </>
+    </div>
   );
 }
