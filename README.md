@@ -93,59 +93,27 @@ There are two ways to pay.
 
 Whichever way you pay, the node owner earns 80% of what the call cost and Jett keeps 20%. You can change the split with `JETT_NODE_SHARE`. Earnings build up in Postgres. Every 5 minutes the web app pays everyone who's owed more than `JETT_PAYOUT_MIN` (when it has the treasury's key; otherwise the operator runs [`web/scripts/payout.mjs`](web/scripts/payout.mjs)), in plain USDC payments, with up to 100 people in one Stellar transaction. The script is careful never to pay anyone twice, even if it crashes halfway. There's no smart contract: paying people is a list of transfers, and Stellar already does that well.
 
-The public contributors page shows what each node has earned and been paid, with links to every top-up and payout on Stellar.
+The public Contributors page shows every computer: whether it's online, for how long, its uptime, country, calls and earnings, with links to every payout and top-up on Stellar.
 
-## Try it
+## Run it
 
-You'll need:
-
-- Rust, Node 22 or newer, `python3` and `jq`
-- [llama.cpp](https://github.com/ggml-org/llama.cpp), for `llama-server` (`brew install llama.cpp` on a Mac)
-- the [Stellar CLI](https://developers.stellar.org/docs/tools/cli)
-- a Postgres database (a free [Neon](https://neon.com) project is fine)
-- [jett-node](https://github.com/HimanshuM685/jett-node), cloned next to this repository: `git clone https://github.com/HimanshuM685/jett-node ../jett-node`
-- about 3 GB of disk for the models
-- testnet wallets holding some USDC. [examples/README.md](examples/README.md) shows how to make and fund them.
-
-Copy the settings file and fill it in. There are six blanks, each with a comment saying where the value comes from. The demo script needs only `DATABASE_URL`, `JETT_PAY_TO` and `JETT_SIGNING_KEY`; the web app needs the rest.
+You need Docker, a Postgres database (a free [Neon](https://neon.com) project is fine, and its Auth gives you Google sign-in) and a Stellar testnet account to be the treasury. [docs/DEPLOY.md](docs/DEPLOY.md) shows how to get each.
 
 ```bash
-cp .env.example .env
+git clone https://github.com/HimanshuM685/jett && cd jett
+cp .env.example .env && chmod 600 .env     # then fill in the six blanks
+docker compose up -d --build
 ```
 
-Then run everything on your machine with one command:
+The web app is at http://localhost:3000 and the API at http://localhost:8787. To update:
 
 ```bash
-./scripts/demo.sh "Why does a blockchain need consensus?"
+git pull && docker compose up -d --build
 ```
 
-The script does the whole flow:
+`docker compose ps` says whether it's healthy, and `docker compose logs -f` shows what it's doing. The database tables are created and updated when it starts. To put it on a public server with HTTPS, follow [docs/DEPLOY.md](docs/DEPLOY.md).
 
-1. It downloads the models (checking each file's hash) and starts `llama-server`, the coordinator and a node from `../jett-node`. If you cloned it somewhere else, set `JETT_NODE_DIR`.
-2. It creates a demo account and tops it up with 0.1 USDC over x402.
-3. It asks each model your question using the API key, then makes one call paid per call with x402.
-4. It checks every receipt.
-5. If the treasury's key is on this machine as the Stellar identity `jett-admin`, it pays the node.
-
-Each payment prints its transaction hash and a link to it on stellar.expert.
-
-### With Docker
-
-The coordinator and the web app also come as one container. With `.env` filled in and the tokenizers downloaded (`./scripts/fetch-tokenizers.sh`), one command builds and starts both:
-
-```bash
-docker compose up --build
-```
-
-The web app is then at http://localhost:3000 and the API at http://localhost:8787. Inside the container the web app finds the coordinator on its own, so there's nothing to connect. Models still run on a node, which you start from [jett-node](https://github.com/HimanshuM685/jett-node). On a public server, put your own NGINX in front: [deploy/nginx.conf](deploy/nginx.conf) sends `/v1/`, `/node` and `/pubkey` to port 8787 and everything else to port 3000, on one domain. [docs/DEPLOY.md](docs/DEPLOY.md) has the whole setup.
-
-To run the web app on its own, outside Docker (set the same `JETT_INTERNAL_TOKEN` for it and the coordinator):
-
-```bash
-cd web && npm install && node --env-file=../.env node_modules/.bin/next dev
-```
-
-Signing in needs a Neon project with Neon Auth and Google sign-in turned on. [docs/DEPLOY.md](docs/DEPLOY.md#6-neon) shows how.
+Models run on contributors' computers, so add at least one, which can be this one: open **Contributors**, click **Add contributor**, and paste the commands it gives you. [jett-node](https://github.com/HimanshuM685/jett-node) has the details.
 
 ## Use the API
 
@@ -163,28 +131,9 @@ Without a key, send the same request and you'll get a `402` with a `PAYMENT-REQU
 
 Everything else is in [docs/API.md](docs/API.md): top-ups, balances, receipts, every error code, and the protocol nodes speak. If you're an AI agent, [AGENTS.md](AGENTS.md) is the short version.
 
-## Run a node
-
-Sign in to the web app and create a node token on the "Run a node" page. Earnings go to your account's wallet, so there's no address to enter. The full guide is at `/docs/nodes` in the web app. With Rust and llama.cpp installed:
-
-```bash
-cd ~ && git clone https://github.com/HimanshuM685/jett-node && cd jett-node
-cp .env.example .env && chmod 600 .env
-```
-
-In `.env`, set `JETT_COORDINATOR` to `wss://<your-jett-host>/node` and `JETT_NODE_TOKEN` to your token. Then start it:
-
-```bash
-./scripts/run.sh
-```
-
-That downloads the models the first time (about 3 GB), then starts the model server and the node together.
-
-The node only makes outgoing connections, so you don't need to open any ports. Whatever it earns goes to the account that created the token. The [jett-node README](https://github.com/HimanshuM685/jett-node#readme) covers Docker, choosing models and taking more than one job at a time.
-
 ## Models, prices and what a node earns
 
-The coordinator only sells what's listed in [`models.json`](models.json). Each entry has a price, limits and a tokenizer, which is pinned to an exact version and checked against its SHA-256. To add a model, add an entry and run `./scripts/fetch-tokenizers.sh`. Nodes get the model itself from the [`models.json` in jett-node](https://github.com/HimanshuM685/jett-node/blob/main/models.json), so add it there too, with the same `id` and `context`.
+The coordinator only sells what's listed in [`models.json`](models.json). Each entry has a price, limits and a tokenizer, which is pinned to an exact version and checked against its SHA-256. To add a model, add an entry and run `docker compose up -d --build`. Nodes get the model itself from the [`models.json` in jett-node](https://github.com/HimanshuM685/jett-node/blob/main/models.json), so add it there too, with the same `id` and `context`.
 
 | Model | Download size (Q4_K_M) | Licence | Price, USDC per 1M tokens | A busy node earns per hour |
 |---|---|---|---|---|
@@ -207,17 +156,12 @@ The earnings column is honest arithmetic. It's the speed we measured on an Apple
 | `JETT_NODE_SHARE` | `80` | Percent of each call's charge that goes to the node. Jett keeps the rest. |
 | `JETT_PAYOUT_MIN` | `1000000` | Pay a contributor once they're owed this much, in USDC's smallest unit (0.1 USDC). |
 | `JETT_PUBLIC_URL` | `http://127.0.0.1:8787` | The coordinator's address as callers and nodes see it. On a server behind NGINX, set it to `https://` plus your domain. |
-| `JETT_COORDINATOR_URL` | `http://127.0.0.1:8787` | The coordinator's address as the web app reaches it. Docker Compose sets it. |
-| `JETT_CATALOG` | `models.json` | The model catalog. |
-| `JETT_MODELS_DIR` | `models` | Where the tokenizer files are. |
 | `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. A call paid without an account gets 180 seconds in all, whatever this says. |
-| `JETT_ADDR` | `127.0.0.1:8787` | Where the coordinator listens. It speaks plain HTTP, so put a TLS proxy in front of it on any public address. |
+| `JETT_WEB_PORT`, `JETT_API_PORT` | `3000`, `8787` | The ports on this machine, if those are taken. |
 
 A node's own settings are in the [jett-node README](https://github.com/HimanshuM685/jett-node#settings).
 
 Jett runs on Stellar testnet and takes testnet USDC unless you say otherwise. To use another network, set `JETT_NETWORK` (for example `stellar:pubnet`). The testnet defaults then switch off, so you also have to set `JETT_PAYOUT_ASSET` (the token as `CODE:ISSUER`), `JETT_ASSET` (the same token's `C...` address), `STELLAR_HORIZON_URL`, `JETT_PUBLIC_URL`, `JETT_COORDINATOR_URL` and `JETT_PAYOUT_MIN`. The facilitator has mainnet payments switched off for now, so check its [status](https://stellar.007575.xyz/health) first.
-
-To run Jett on a server, with Docker and automatic HTTPS, follow [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## On-chain evidence
 
@@ -241,7 +185,7 @@ If a top-up's payment outcome is unknown (the API returns `424`), it isn't credi
 
 The list of connected nodes, and the record of payments already used, are kept in memory. After a restart, nodes reconnect on their own, and the database still refuses a Stellar transaction that already paid for something.
 
-The node runs straight on the contributor's machine, not in a locked-down container. We plan to add a hardened setup to jett-node.
+The node and its model server run in ordinary Docker containers. We haven't locked them down further yet.
 
 Answers aren't streamed. You get the whole answer at once.
 
@@ -259,7 +203,9 @@ The tests need a Postgres server they're allowed to create databases on. Set `JE
 
 The tests use a fake facilitator, a fake Stellar network and fake nodes, all defined in the test files. They cover payments, credit, top-ups, replayed payments, retries, timeouts, routing, billing and payouts.
 
-To check every model through a real node and `llama-server`, clone jett-node next to this repository. There, run `cargo build` and start `./scripts/llama.sh`. Then run this here:
+To run the coordinator or the web app outside Docker while you work on them, fetch the tokenizers once with `./scripts/fetch-tokenizers.sh` (it needs `curl` and `jq`), set the same `JETT_INTERNAL_TOKEN` for both, then use `cargo run` here and `node --env-file=../.env node_modules/.bin/next dev` in `web/`.
+
+To check every model through a real node, clone jett-node next to this repository, run `cargo build` and `./scripts/llama.sh` there (it needs `llama-server`), then run this here:
 
 ```bash
 JETT_LOCAL=http://127.0.0.1:8080 cargo test real_models -- --ignored --nocapture
@@ -273,7 +219,7 @@ JETT_LOCAL=http://127.0.0.1:8080 cargo test real_models -- --ignored --nocapture
 | `web/` | The web app (Next.js), its docs at `/docs` (`web/app/docs`), and the payout script in `web/scripts`. |
 | `db/migrations` | The database schema. The coordinator applies it when it starts. |
 | `models.json` | The models for sale, with their prices. |
-| `scripts/` | Tokenizer downloads, the container's start script, and the demo. |
+| `scripts/` | Used by the Docker image: tokenizer downloads and the start script. |
 | `examples/` | Small clients: pay per call, top up, check a receipt. |
 
 The node, the program contributors run next to `llama-server`, is in [jett-node](https://github.com/HimanshuM685/jett-node). The messages the two send each other are defined in both repositories (`crates/jett-coordinator/src/proto.rs` here), so change them together.

@@ -190,6 +190,8 @@ async fn start_with(catalog: Catalog, fac_url: &str, timeout_ms: u64) -> Env {
         },
         catalog: Arc::new(catalog),
         job_timeout: Duration::from_millis(timeout_ms),
+        heartbeat: Duration::from_millis(500),
+        countries: None,
         node_share: 80,
         internal_token: Some(INTERNAL.into()),
     };
@@ -841,7 +843,8 @@ async fn caller_cannot_widen_the_work_a_node_does() {
     .await
     .unwrap();
     tokio::spawn(async move {
-        while let Some(Ok(Message::Text(t))) = rx.next().await {
+        while let Some(Ok(m)) = rx.next().await {
+            let Message::Text(t) = m else { continue }; // pings
             if let ToNode::Job(j) = serde_json::from_str(t.as_str()).unwrap() {
                 let res = JobResult {
                     id: j.id,
@@ -1312,6 +1315,115 @@ async fn revoked_or_unknown_node_token_is_refused() {
 }
 
 // ---- credit and API keys ----
+async fn wait_for_nodes(e: &Env, want: usize) {
+    for _ in 0..100 {
+        if e.hub.node_count() == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{} nodes, wanted {want}", e.hub.node_count());
+}
+
+#[tokio::test]
+async fn a_node_that_goes_silent_is_dropped() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 5000).await;
+    fake_node(&e, "m", reply("hi")).await; // reads, so it answers pings
+    let mut req = format!("ws://{}/node", e.addr)
+        .into_client_request()
+        .unwrap();
+    let auth = HeaderValue::from_str(&format!("Bearer {TOKEN}")).unwrap();
+    req.headers_mut().insert("authorization", auth);
+    let (mut asleep, _) = connect_async(req).await.unwrap();
+    let hello = json!({"models": ["m"], "capacity": 1}).to_string();
+    asleep.send(Message::text(hello)).await.unwrap();
+    wait_for_nodes(&e, 2).await;
+    wait_for_nodes(&e, 1).await; // the connection is still open, but nothing answers on it
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!(e.hub.node_count(), 1, "the other node stays");
+    let ended = "SELECT count(*) FROM node_sessions WHERE ended_at IS NOT NULL";
+    assert_eq!(count(&e, ended).await, 1);
+}
+
+#[tokio::test]
+async fn a_removed_node_is_disconnected() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 5000).await;
+    fake_node(&e, "m", reply("hi")).await;
+    let online = "SELECT count(*) FROM node_status WHERE online AND models = '{m}'";
+    assert_eq!(count(&e, online).await, 1);
+    sql(&e, "UPDATE node_tokens SET revoked_at = now()").await;
+    wait_for_nodes(&e, 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(count(&e, online).await, 0);
+}
+
+#[tokio::test]
+async fn uptime_counts_each_moment_once() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 5000).await;
+    type Session = (i64, i64, Option<i64>); // connected, last seen, ended, in minutes ago
+    let cases: [(&str, &[Session], i64, i64, bool); 5] = [
+        (
+            "overlapping",
+            &[(100, 60, Some(60)), (80, 40, Some(40))],
+            60,
+            100,
+            false,
+        ),
+        (
+            "with a gap",
+            &[(100, 90, Some(90)), (50, 0, None)],
+            60,
+            100,
+            true,
+        ),
+        ("coordinator crashed", &[(100, 70, None)], 30, 100, false),
+        (
+            "older than 30 days",
+            &[(60 * 24 * 40, 0, None)],
+            60 * 24 * 30,
+            60 * 24 * 30,
+            true,
+        ),
+        (
+            "ended long ago",
+            &[(60 * 24 * 40, 60 * 24 * 35, Some(60 * 24 * 35))],
+            0,
+            60 * 24 * 30,
+            false,
+        ),
+    ];
+    for (name, sessions, up, window, online) in cases {
+        sql(&e, "DELETE FROM node_sessions").await;
+        for (from, seen, ended) in sessions {
+            let ended = ended.map_or("NULL".into(), |m| format!("now() - interval '{m} minutes'"));
+            sql(&e, &format!("INSERT INTO node_sessions (id, node_id, models, connected_at, last_seen, ended_at)
+                SELECT gen_random_uuid(), id, '{{m}}', now() - interval '{from} minutes', now() - interval '{seen} minutes', {ended} FROM node_tokens")).await;
+        }
+        let near = |a: i64, minutes: i64| (a - minutes * 60).abs() <= 5;
+        let got_up = count(&e, "SELECT up_secs FROM node_status").await;
+        let got_window = count(&e, "SELECT window_secs FROM node_status").await;
+        assert!(near(got_up, up), "{name}: up {got_up}");
+        assert!(near(got_window, window), "{name}: window {got_window}");
+        let is = count(&e, "SELECT count(*) FROM node_status WHERE online").await;
+        assert_eq!(is == 1, online, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_call_is_counted_for_the_node_that_answered() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 5000).await;
+    fake_node(&e, "m", reply("hello")).await;
+    assert_eq!(pay(&e, "n1").await.status(), 200);
+    assert_eq!(count(&e, "SELECT jobs FROM node_status").await, 1);
+    let same = "SELECT count(*) FROM node_status s JOIN contributor_totals t USING (user_id)
+                WHERE s.earned = t.earned AND s.earned > 0";
+    assert_eq!(count(&e, same).await, 1);
+}
+
 async fn credit_call(e: &Env, key: &str, body: &Value) -> reqwest::Response {
     e.http
         .post(url(e))

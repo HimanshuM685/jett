@@ -37,6 +37,6 @@ One transaction holds one `payment` operation per contributor.
 
 ## How we add a row
 
-1. Run `./scripts/demo.sh "your question"` with funded wallets. It prints `tx:` and a link for the top-up and the keyless call, then the payout script prints the payout hash.
+1. With Jett and a node running and a funded wallet, run `examples/topup.mjs` and `examples/pay.mjs` ([how](../examples/README.md)). Each prints its transaction hash. Payouts are listed on the Contributors page once they go out.
 2. Check each: `stellar tx fetch events --hash <tx> --network testnet` shows the transfer (from, to, amount). For a payout, the operations list shows each `payment`.
 3. Add the rows with the date. Do not add rows you did not produce from a real run.

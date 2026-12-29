@@ -14,4 +14,4 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default createMDX()(nextConfig);
+export default createMDX({ options: { remarkPlugins: ["remark-gfm"] } })(nextConfig); // for tables in the docs

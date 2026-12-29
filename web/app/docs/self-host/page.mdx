@@ -25,6 +25,8 @@ Fill in the blanks in `.env`. The file says where each value comes from. Then st
 docker compose up -d --build
 ```
 
+To update, later on: `git pull && docker compose up -d --build`.
+
 The container listens on `127.0.0.1:3000` (the web app) and `127.0.0.1:8787` (the API and node
 WebSocket). [`deploy/nginx.conf`](https://github.com/HimanshuM685/jett/blob/main/deploy/nginx.conf)
 serves both on one domain with HTTPS.
@@ -42,4 +44,4 @@ Read [Security](/docs/self-host/security) before you choose.
 curl -s https://jett.example.com/pubkey
 ```
 
-That prints 64 hex characters. Then sign in, add a node, and make a call.
+That prints 64 hex characters. Then sign in, add your computer on [Contributors](/contributors), and make a call.

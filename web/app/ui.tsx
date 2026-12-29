@@ -1,5 +1,5 @@
 "use client";
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import * as freighter from "@stellar/freighter-api";
 import { wrapFetchWithPaymentFromConfig } from "@x402/fetch";
@@ -41,7 +41,7 @@ const GoogleIcon = () => (
 );
 
 /** The two ways in: Google (Jett holds a wallet for you) or your own Stellar wallet. */
-export function SignInOptions({ passphrase }: { passphrase: string }) {
+export function SignInOptions({ passphrase, to }: { passphrase: string; to: string }) {
   const router = useRouter();
   const [busy, setBusy] = useState<"google" | "wallet" | null>(null);
   const [error, setError] = useState("");
@@ -50,7 +50,7 @@ export function SignInOptions({ passphrase }: { passphrase: string }) {
   async function google() {
     setBusy("google");
     setError("");
-    const { error } = await authClient.signIn.social({ provider: "google", callbackURL: "/dashboard" });
+    const { error } = await authClient.signIn.social({ provider: "google", callbackURL: to });
     if (error) {
       setError(error.message ?? "Google sign-in didn't finish. Try again.");
       setBusy(null);
@@ -78,7 +78,7 @@ export function SignInOptions({ passphrase }: { passphrase: string }) {
       });
       const body = await r.json();
       if (!r.ok) throw new Error(body.error ?? "Sign-in failed.");
-      router.push("/dashboard");
+      router.push(to);
       router.refresh();
     } catch (e) {
       setError((e as Error).message);
@@ -197,6 +197,65 @@ export function NewSecret({ create, what }: { create: (label: string) => Promise
         </div>
       )}
       <Problem r={r} />
+    </div>
+  );
+}
+
+/** Makes a node token, shows the commands that use it once, and waits for the computer to connect. */
+export function AddContributor({ create, coordinator, online }: {
+  create: (label: string) => Promise<Result>;
+  coordinator: string;
+  /** The first characters of each connected node's token. */
+  online: string[];
+}) {
+  const router = useRouter();
+  const [label, setLabel] = useState("");
+  const [r, setR] = useState<Result | null>(null);
+  const [pending, start] = useTransition();
+  const token = r?.ok ? r.value : undefined;
+  const connected = token !== undefined && online.some((prefix) => token.startsWith(prefix));
+  const waiting = token !== undefined && !connected;
+
+  useEffect(() => {
+    if (!waiting) return;
+    const t = setInterval(() => router.refresh(), 5000);
+    return () => clearInterval(t);
+  }, [waiting, router]);
+
+  return (
+    <div className="flex min-w-0 flex-col gap-4">
+      <form
+        className="flex flex-wrap gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          start(async () => {
+            setR(await create(label));
+            setLabel("");
+          });
+        }}
+      >
+        <input className="field w-64 max-w-full" placeholder="Name this computer (optional)" aria-label="Name for this computer" value={label} onChange={(e) => setLabel(e.target.value)} />
+        <button className={token ? "btn-quiet" : "btn"} disabled={pending}>{pending ? "Adding…" : token ? "Add another" : "Add contributor"}</button>
+      </form>
+      <Problem r={r} />
+      {token && (
+        <>
+          <p>Copy this into a terminal on that computer. It holds a secret token that we only show once.</p>
+          <Code>{`git clone https://github.com/HimanshuM685/jett-node && cd jett-node
+cat > .env <<'END'
+JETT_COORDINATOR=${coordinator}
+JETT_NODE_TOKEN=${token}
+END
+chmod 600 .env
+docker compose up -d --build`}</Code>
+          <p role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className={connected ? "status on" : "status"}>{connected ? "Online" : "Waiting for it to connect"}</span>
+            <span className="small muted">
+              {connected ? "Your computer is answering calls. You can close this page." : "The first start downloads about 3 GB, so it can take a while. You can close this page once you've copied the commands."}
+            </span>
+          </p>
+        </>
+      )}
     </div>
   );
 }

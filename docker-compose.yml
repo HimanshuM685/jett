@@ -1,17 +1,18 @@
+# Fill in .env (see .env.example), then:   docker compose up -d --build
+# To update:                               git pull && docker compose up -d --build
 services:
-  # The coordinator and the web app in one container (scripts/app.sh starts both).
-  # `docker compose up` runs it locally: the web app at http://localhost:3000, the API at http://localhost:8787.
+  # The coordinator (API, port 8787) and the web app (port 3000), started by scripts/app.sh.
   app:
-    build: { context: ., target: app }
+    build: .
     restart: unless-stopped
     init: true                  # forwards SIGTERM; the coordinator then finishes requests in flight
     stop_grace_period: 8m       # 3 attempts x JETT_JOB_TIMEOUT_SECS (120) + 2m to settle; raise together
     env_file: .env
     environment:
       JETT_PUBLIC_URL: ${JETT_PUBLIC_URL:-http://localhost:${JETT_API_PORT:-8787}}
-    volumes:
-      - ./models.json:/jett/models.json:ro
-      - ./models:/jett/models:ro # the tokenizers: scripts/fetch-tokenizers.sh
     ports:                      # this machine only; on a server, NGINX in front (deploy/nginx.conf) is the way in
       - 127.0.0.1:${JETT_WEB_PORT:-3000}:3000
       - 127.0.0.1:${JETT_API_PORT:-8787}:8787
+    healthcheck:                # shown by `docker compose ps`: both halves answer
+      test: [CMD, node, -e, "Promise.all(['3000/docs', '8787/pubkey'].map((p) => fetch('http://127.0.0.1:' + p).then((r) => r.ok || process.exit(1)))).catch(() => process.exit(1))"]
+      start_period: 30s

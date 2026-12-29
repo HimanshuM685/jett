@@ -46,7 +46,7 @@ curl -s $JETT_URL/v1/chat/completions -H "authorization: Bearer $JETT_API_KEY" -
   -d '{"model":"qwen2.5-1.5b-instruct","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}'
 ```
 
-Or `./scripts/demo.sh "hello"` from the repo root, which starts everything first and does all of this. The secret is read from the environment only; do not write it to a file or commit it.
+The secret is read from the environment only; do not write it to a file or commit it.
 
 ## 3. Check the payment
 

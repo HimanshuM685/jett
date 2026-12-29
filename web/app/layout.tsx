@@ -35,8 +35,7 @@ export default async function RootLayout({ children }: LayoutProps<"/">) {
               <span>{config.network() === "stellar:testnet" ? "Jett runs on Stellar testnet. Payments use test USDC." : "Jett runs on Stellar."}</span>
               <span className="ml-auto flex gap-6">
                 <Link href="/docs" className="hover:text-ink">Docs</Link>
-                <Link href="/docs/nodes" className="hover:text-ink">Run a node</Link>
-                <Link href="/contributors" className="hover:text-ink">Payments</Link>
+                <Link href="/contributors" className="hover:text-ink">Contributors</Link>
                 <a href={GITHUB} className="hover:text-ink">GitHub</a>
               </span>
             </div>

@@ -1,9 +1,9 @@
 //! x402 v2 (exact scheme, Stellar) helpers: requirements, headers, facilitator calls.
 //! Header names and JSON shapes follow x402-foundation/x402 specs (transports-v2/http.md,
 //! schemes/exact/scheme_exact_stellar.md).
-use crate::{Hub, PayCfg};
+use crate::{err, Hub, PayCfg, S};
 use axum::{
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -266,6 +266,74 @@ async fn settle_once(h: &Hub, p: &PayCfg, payload: &Value, reqs: &Value) -> (Set
         },
     };
     (outcome, unconfirmed || refused)
+}
+
+/// Marks a payment as used. If we never attempted settlement the caller may retry with it.
+pub struct PayGuard {
+    h: S,
+    keys: Vec<PaymentKey>,
+    pub settled: bool,
+}
+impl Drop for PayGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut used = self.h.used_payments.lock().unwrap();
+            for k in &self.keys {
+                used.remove(k);
+            }
+        }
+    }
+}
+
+/// Check an x402 payment against `reqs` before any work: (payment, its replay guard, payer).
+pub async fn check_payment(
+    h: &S,
+    headers: &HeaderMap,
+    reqs: &Value,
+    res: &Resource,
+) -> Result<(Value, PayGuard, String), Response> {
+    let p = &h.cfg.pay;
+    let Some(sig) = headers
+        .get("payment-signature")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(payment_required(
+            p,
+            res,
+            reqs,
+            "PAYMENT-SIGNATURE header is required",
+        ));
+    };
+    let Some(payment) = unb64(sig) else {
+        return Err(err(StatusCode::BAD_REQUEST, "malformed PAYMENT-SIGNATURE"));
+    };
+    if !accepts_match(&payment, reqs) {
+        let m = "payment does not match the requirements";
+        return Err(payment_required(p, res, reqs, m));
+    }
+    let Some(keys) = payment_keys(&payment) else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "PAYMENT-SIGNATURE has no transaction with signed auth entries",
+        ));
+    };
+    {
+        let mut used = h.used_payments.lock().unwrap();
+        if keys.iter().any(|k| used.contains(k)) {
+            return Err(payment_required(p, res, reqs, "payment already used"));
+        }
+        used.extend(keys.iter().cloned());
+    }
+    let guard = PayGuard {
+        h: h.clone(),
+        keys,
+        settled: false,
+    };
+    match verify(h, p, &payment, reqs).await {
+        Ok(payer) => Ok((payment, guard, payer)),
+        Err(Fail::Invalid(why)) => Err(payment_required(p, res, reqs, &why)),
+        Err(Fail::Unreachable(m)) => Err(err(StatusCode::BAD_GATEWAY, &m)),
+    }
 }
 
 #[cfg(test)]

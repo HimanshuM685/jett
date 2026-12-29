@@ -1,18 +1,29 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { explorerTx, units } from "@/lib/config";
 import { db } from "@/lib/db";
+import type { NodeStatus } from "@/lib/nodes";
+import { currentUser } from "@/lib/session";
 import { payoutAsset } from "@/lib/stellar";
+import { NodesTable, Stats } from "../nodes-table";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Contributors" };
 
-// Public: no names or emails, only shortened wallet addresses and on-chain transactions.
+// Public: no names or emails, only shortened wallet addresses, countries and on-chain transactions.
 const short = (a: string | null) => (a ? `${a.slice(0, 5)}…${a.slice(-4)}` : "wallet not set up");
 const when = (d: Date) => new Date(d).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 
 export default async function Contributors() {
-  const [nodes, payouts, topups] = await Promise.all([
-    db.query("SELECT payout_address, jobs, tokens, earned, paid FROM contributor_totals WHERE jobs > 0 OR paid > 0 ORDER BY earned DESC LIMIT 100"),
+  const [user, nodes, totals, payouts, topups] = await Promise.all([
+    currentUser(),
+    db.query<NodeStatus & { payout_address: string | null }>(
+      `SELECT id, payout_address, online, models, country, connected_at, last_seen, up_secs, window_secs, jobs, earned
+       FROM node_status WHERE revoked_at IS NULL ORDER BY online DESC, earned DESC, last_seen DESC LIMIT 100`,
+    ),
+    db.query(`SELECT (SELECT count(*) FROM node_status WHERE online AND revoked_at IS NULL) AS online,
+                     (SELECT count(*) FROM jobs) AS jobs,
+                     (SELECT COALESCE(sum(amount), 0) FROM payouts WHERE status = 'sent') AS paid`),
     db.query("SELECT address, amount, tx_hash, created_at FROM payouts WHERE status = 'sent' ORDER BY created_at DESC LIMIT 30"),
     db.query("SELECT amount, tx_hash, created_at FROM topups ORDER BY created_at DESC LIMIT 30"),
   ]);
@@ -20,41 +31,34 @@ export default async function Contributors() {
   const tx = (h: string) => <a className="tx" href={explorerTx(h)} target="_blank" rel="noreferrer">{h.slice(0, 6)}…{h.slice(-4)}</a>;
   return (
     <div className="flex flex-col gap-12">
-      <section className="flex max-w-2xl flex-col gap-3">
-        <h1>Contributors</h1>
-        <p className="lead">
-          The people running nodes, what they earned, and every payment in and out. Each row links to the
-          Stellar transaction, so you can check it yourself.
-        </p>
+      <section className="flex flex-wrap items-end justify-between gap-x-10 gap-y-5">
+        <div className="flex max-w-2xl flex-col gap-3">
+          <h1>Contributors</h1>
+          <p className="lead">The computers that answer Jett&apos;s calls. Each one belongs to somebody who gets paid for it.</p>
+        </div>
+        <Link className="btn" href={user ? "/contribute" : "/signin?to=contribute"}>Add contributor</Link>
       </section>
 
+      <Stats
+        items={[
+          ["Online now", Number(totals.rows[0].online).toLocaleString("en")],
+          ["Calls answered", Number(totals.rows[0].jobs).toLocaleString("en")],
+          ["Paid out", units(totals.rows[0].paid), code],
+        ]}
+      />
+
       <section className="flex flex-col gap-4">
-        <h2>Nodes</h2>
         {nodes.rows.length === 0 ? (
-          <p className="muted">No node has answered a call yet.</p>
+          <p className="panel muted">Nobody is contributing yet. Add your computer and be the first.</p>
         ) : (
-          <div className="panel table-wrap">
-            <table>
-              <thead><tr><th>Wallet</th><th className="num">Calls</th><th className="num">Tokens</th><th className="num">Earned ({code})</th><th className="num">Paid ({code})</th></tr></thead>
-              <tbody>
-                {nodes.rows.map((n, i) => (
-                  <tr key={i}>
-                    <td className="mono">{short(n.payout_address)}</td>
-                    <td className="num">{Number(n.jobs).toLocaleString()}</td>
-                    <td className="num">{Number(n.tokens).toLocaleString()}</td>
-                    <td className="num">{units(n.earned)}</td>
-                    <td className="num">{units(n.paid)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <NodesTable nodes={nodes.rows} code={code} who="Wallet" name={(n) => <span className="mono">{short(n.payout_address)}</span>} />
         )}
+        <p className="small muted">Uptime and downtime cover the last 30 days, or the time since a computer first connected.</p>
       </section>
 
       <div className="grid gap-12 lg:grid-cols-2">
         <section className="flex flex-col gap-4">
-          <h2>Payouts to nodes</h2>
+          <h2>Payouts to contributors</h2>
           {payouts.rows.length === 0 ? <p className="muted">None yet.</p> : (
             <div className="table-wrap">
               <table>

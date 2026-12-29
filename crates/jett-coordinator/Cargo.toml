@@ -18,6 +18,7 @@ subtle = "2"
 stellar-xdr = "30"
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "migrate", "macros"] }
 tokenizers = { version = "1", default-features = false, features = ["bpe", "unigram", "wordpiece", "wordlevel", "normalizers", "unicode-scripts", "convert", "regex"] }
+maxminddb = "0.35"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

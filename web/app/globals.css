@@ -165,6 +165,11 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 main section { min-width: 0; } /* in a grid, lets a wide table scroll instead of widening the page */
 .table-wrap { overflow-x: auto; }
 .table-wrap :is(th, td) { white-space: nowrap; }
+/* Status, with a dot: grey, or lit when online. */
+.status { display: inline-flex; align-items: center; gap: .5rem; white-space: nowrap; color: var(--muted); }
+.status::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; border: 1px solid currentColor; }
+.status.on { color: var(--ink); }
+.status.on::before { border: 0; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
 a.tx { font-family: var(--font-mono), monospace; font-size: .85rem; text-decoration: underline; text-decoration-color: rgba(255,255,255,.3); text-underline-offset: 3px; }
 a.tx:hover { text-decoration-color: currentColor; }
 
@@ -178,6 +183,17 @@ a.tx:hover { text-decoration-color: currentColor; }
 .prose ol { list-style: decimal; padding-left: 1.25rem; }
 .prose li + li { margin-top: .35rem; }
 .prose table { display: block; overflow-x: auto; margin-top: 1.25rem; }
+.diagram svg { display: block; width: 100%; height: auto; margin-top: 1rem; }
+.diagram [aria-pressed="true"] { border-color: var(--accent); background-color: var(--accent-soft); color: var(--ink); }
+.diagram rect { fill: #10131c; stroke: rgba(255,255,255,.16); }
+.diagram text { fill: var(--text-soft); font-size: 14px; }
+.diagram .badge { fill: var(--accent); font-size: 12.5px; }
+.diagram .title { fill: var(--ink); font-size: 17px; font-weight: 500; }
+.diagram .edge { transition: opacity .2s; }
+.diagram .edge > path { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+.diagram .edge text { font-size: 13px; }
+.diagram .edge[data-dim="true"] { opacity: .15; }
+.prose .table-wrap :is(th, td) { white-space: normal; min-width: 6.5rem; }
 .prose blockquote { border: 1px solid var(--line); border-radius: var(--radius); padding: .75rem 1rem; color: var(--text-soft); }
 
 /* ---------- tweaks panel ---------- */
@@ -211,6 +227,13 @@ a.tx:hover { text-decoration-color: currentColor; }
 @media (max-width: 640px) {
   .choices :is(a, button, label) { padding: 0 10px; font-size: 12.5px; }
   .panel, section:not(.panel) > .table-wrap { padding: 18px 16px; border-radius: 20px; }
+  /* A wide table as cards: one per row, with the column names beside the values. */
+  table.cards, .cards :is(tbody, tr) { display: block; }
+  .cards thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .cards tr + tr { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+  .cards td { display: flex; justify-content: space-between; gap: 1rem; padding: .3rem 0; border: 0; text-align: right; white-space: normal; }
+  .cards td[data-label]::before { content: attr(data-label); color: var(--muted); font-size: .825rem; }
+  .cards td:not([data-label]) { justify-content: flex-end; }
   .tweaks.glass { left: 12px; right: 12px; bottom: 12px; width: auto; max-height: 70svh; }
 }
 @media (max-height: 520px) { .stage .avatar { display: none; } }

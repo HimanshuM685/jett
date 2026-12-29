@@ -8,7 +8,6 @@ When you're done, the coordinator and the web app run in one container on your s
 
 - An Oracle Cloud account, a domain you control, and a [Neon](https://neon.com) account.
 - Local: `ssh`, `openssl`.
-- Optional node on the same VM: about 3 GB of disk and 6 GB of free RAM for the three models in `models.json`.
 
 ## 1. Create the VM
 
@@ -58,8 +57,7 @@ docker compose version      # confirm the compose plugin is present
 ## 5. Get the code
 
 ```bash
-git clone <your jett repo url> jett && cd jett
-./scripts/fetch-tokenizers.sh             # the coordinator counts tokens with them
+git clone https://github.com/HimanshuM685/jett && cd jett
 ```
 
 Set your prices in `models.json` (`price_per_1k_tokens`, in USDC base units: `1000` is 0.0001 USDC per 1000 reserved tokens).
@@ -93,8 +91,8 @@ Save `JETT_SIGNING_KEY` and `JETT_WALLET_KEY` somewhere safe. Losing the signing
 
 ```bash
 docker compose up -d --build
-docker compose ps
-docker compose logs -f app     # Ctrl-C to leave
+docker compose ps              # "healthy" once both halves answer
+docker compose logs -f         # Ctrl-C to leave
 ```
 
 This starts one container, `app`, which holds the coordinator and the web app together. It opens two ports, both on `127.0.0.1` only, so nothing outside the server can reach them directly:
@@ -116,7 +114,9 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo certbot --nginx -d jett.example.com
 ```
 
-certbot gets the certificate, adds the HTTPS part to the config and renews it on its own.
+certbot gets the certificate, adds the HTTPS part to the config and renews it on its own. You do this once: updating Jett never touches NGINX.
+
+**If your domain goes through Cloudflare's proxy** (the orange cloud), NGINX sees Cloudflare's address instead of the visitor's, and every contributor gets the wrong country. Tell NGINX to trust the visitor address Cloudflare sends, with a `set_real_ip_from` line for each range on [cloudflare.com/ips](https://www.cloudflare.com/ips/) and `real_ip_header CF-Connecting-IP;` in the `server` block.
 
 ## 9. Verify
 
@@ -130,26 +130,13 @@ curl -s -D - -o /dev/null https://jett.example.com/v1/chat/completions \
 
 Open `https://jett.example.com`, sign in with Google or Freighter, and check the dashboard loads. Decode the header with `... | sed 's/^[^:]*: //' | tr -d '\r' | base64 -d`; it names your `payTo`, the USDC contract and the amount. A paid request needs a client with a funded wallet: see [examples/README.md](../examples/README.md). Until a node joins, a paid request fails with 503 before any money moves.
 
-## 10. Add a node
+## 10. Add a contributor
 
-Sign in and create a node token on the "Run a node" page. Earnings go to the account's wallet: your Freighter address, or the wallet Jett created for your Google account. The step-by-step node guide is at `/docs/nodes` on your site.
+Open **Contributors** on your site, click **Add contributor**, and paste the commands it gives you into a terminal on any computer with Docker. The page turns to **Online** when it connects. The guide for contributors is at `/docs/nodes` on your site, and the code is in [jett-node](https://github.com/HimanshuM685/jett-node).
 
-The node is a separate repository, [jett-node](https://github.com/HimanshuM685/jett-node). It can run on any machine, which is the intended case, or on this same VM if there's room. It only makes outbound connections, so NAT and home routers need no changes. With Docker, the model server included:
+It can also run on this same server if there's room: about 3 GB of disk and 6 GB of free memory for all three models.
 
-```bash
-cd ~ && git clone https://github.com/HimanshuM685/jett-node && cd jett-node   # next to jett, not inside it
-./scripts/fetch-models.sh                 # all models in its models.json, about 3 GB
-cp .env.example .env && chmod 600 .env
-nano .env                                 # JETT_COORDINATOR=wss://jett.example.com/node and JETT_NODE_TOKEN
-docker compose up -d --build
-docker compose logs -f node
-```
-
-Its [README](https://github.com/HimanshuM685/jett-node#readme) covers running it without Docker, using your own model server, choosing models and taking more than one job at a time.
-
-A node token belongs to one account: its earnings go there. Anyone holding it can serve as that account's node and read the prompts routed to it, so revoke it on the contributor page if it leaks.
-
-Check it joined: on the server, in the `jett` folder, `docker compose logs app | grep joined`, then repeat the chat request from step 8. A 200 response with a `jett_receipt` means the full path works.
+Then repeat the chat request from step 9 with an API key. A 200 response with a `jett_receipt` means the whole path works.
 
 ## 11. Verify a receipt
 
@@ -161,13 +148,13 @@ See [API.md](API.md#receipt). The key to check against is whatever `GET /pubkey`
 |---|---|
 | Logs | `docker compose logs -f app` |
 | Restart | `docker compose restart app` (node list and replay guard reset; the database still refuses a transaction that was already used) |
-| Upgrade | `git pull && docker compose up -d --build` |
+| Update | `git pull && docker compose up -d --build`. Nodes reconnect on their own. If jett-node changed too, update this server first |
 | Stop | `docker compose down` (keeps certificates; data is in Neon) |
 | Pay nodes | Automatic every 5 minutes when `JETT_TREASURY_SECRET` is set. Otherwise, from a machine with the treasury's Stellar identity and a clone with `.env`: `cd web && npm ci && STELLAR_SECRET="$(stellar keys secret jett-admin)" npm run payout -- --dry-run`, then without `--dry-run`. Safe to rerun at any time. |
 | Credit a top-up stuck at 424 | Find `TOP-UP OUTCOME UNKNOWN` in the `app` log, check the hash on stellar.expert, and if it landed insert it into `topups` and add it to `accounts.balance` in one transaction. |
-| Change prices or add a model | edit `models.json`, run `./scripts/fetch-tokenizers.sh`, then `docker compose restart app`. Nodes need a new model in jett-node's `models.json` too, with the same `id` and `context` |
+| Change prices or add a model | edit `models.json`, then `docker compose up -d --build`. Nodes need a new model in jett-node's `models.json` too, with the same `id` and `context` |
 | Change payment account | edit `JETT_PAY_TO` in `.env`, then `docker compose up -d` |
-| Revoke a node or API key | the owner does it on their page; it takes effect on the next connection or call |
+| Revoke a node or API key | the owner does it on their page. A key stops at once; a node is disconnected within a minute |
 | Rotate signing key | change `JETT_SIGNING_KEY`; receipts issued under the old key verify only against the old public key, so record it first |
 
 Containers use `restart: unless-stopped`, so they come back after a reboot once Docker starts.
@@ -182,22 +169,22 @@ Recommended hardening: SSH keys only (`PasswordAuthentication no` in `/etc/ssh/s
 | NGINX returns 502 | The container isn't up, or a port in `.env` doesn't match the NGINX config. Check `docker compose ps` and `curl 127.0.0.1:8787/pubkey`. |
 | `curl` to the domain times out | Oracle security list or on-host iptables is missing the rule. |
 | Coordinator exits at start with `error: set JETT_...` | `.env` is missing that value. See `.env.example`, or "Configuration" in the README if you changed `JETT_NETWORK`. |
-| Coordinator exits with `run scripts/fetch-tokenizers.sh` | A tokenizer from `models.json` is not in `models/`. |
 | Node logs `coordinator refused the node: HTTP 403` | The token's owner has no wallet yet. They open the dashboard and click **Try again** under Wallet. |
 | Node logs `coordinator refused the node: HTTP 401` | Token unknown or revoked. Create a new one. |
 | Node logs `coordinator closed the connection` | The node serves no model the coordinator sells. The coordinator log says which. |
 | Coordinator exits with a database error | `DATABASE_URL` is wrong or Neon is unreachable. |
 | Sign-in fails with `invalid domain` | Add your domain to Neon Auth's trusted domains. |
+| Every contributor's region is Unknown | NGINX isn't passing `X-Real-IP` (see `deploy/nginx.conf`), or they connect from the same network. |
 | Node logs `disconnected` repeatedly over `wss://` | Domain or certificate not ready, or `JETT_COORDINATOR` is missing the `/node` path. |
 | 503 `no node available for this model` | No connected node serves it: check `nodes` in `GET /v1/models`. |
 | 503 `all nodes busy` | Every matching node is at `JETT_CAPACITY`. Add nodes or raise capacity. |
 | 402 on every request | Normal for an unpaid call. If a paying client still gets 402, read the `error` field (`payment does not match the requirements`, `payment already used`, or the facilitator's reason). |
 | 502 `facilitator ...: HTTP 503 ...` | The payment service is busy or paused; nobody was charged. Try again, and check https://stellar.007575.xyz/health. |
 | 502 `facilitator ...: HTTP 429 ...` | Too many payments. It settles at most 1,000 a day for one treasury (`daily_limit_reached`); its [limits page](https://stellar.007575.xyz/docs/limits) says how to get more. |
-| 502 from the API | Node's local server failed. Check `curl $JETT_LOCAL/v1/models`. |
+| 502 from the API | The contributor's model server failed. They can check `docker compose logs llama`. |
 | Build is killed or very slow on A1 | Out of memory during `cargo build`. Add swap (`sudo fallocate -l 4G /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile`) or build with `docker build --platform linux/arm64` on a bigger machine and push the image to a registry. |
 | `exec format error` | Image architecture does not match the VM. Build on the VM itself, or pass the right `--platform`. |
 
 ## Not production-ready yet
 
-Credit is custodial, routing state lives in memory, and contributor payouts depend on the operator running the script. Treat this deployment as a testnet-grade service until the items in the [README](../README.md#what-isnt-finished) are fixed.
+Credit is custodial, routing state lives in memory, and contributor payouts depend on the operator. Treat this deployment as a testnet-grade service until the items in the [README](../README.md#what-isnt-finished) are fixed.

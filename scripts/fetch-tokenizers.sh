@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Download the tokenizer of every model in models.json into models/ and check its SHA-256.
 # Skips what is there. The coordinator counts tokens with them; the models themselves live on nodes.
+# The Dockerfile runs this. Run it yourself only to start the coordinator with Cargo.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p models
@@ -20,10 +21,6 @@ fetch() { # url sha256 file
 PIDS=()
 while IFS=$'\t' read -r url sum file; do
   fetch "$url" "$sum" "$file" & PIDS+=($!)
-done < <(python3 -c '
-import json
-for m in json.load(open("models.json")):
-    print(m["tokenizer"]["url"], m["tokenizer"]["sha256"], "models/%s.tokenizer.json" % m["id"], sep="\t")
-')
+done < <(jq -r '.[] | [.tokenizer.url, .tokenizer.sha256, "models/\(.id).tokenizer.json"] | @tsv' models.json)
 bad=0; for p in "${PIDS[@]}"; do wait "$p" || bad=1; done
 exit $bad

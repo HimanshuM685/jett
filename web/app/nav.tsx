@@ -10,13 +10,13 @@ export function SiteNav({ signedIn }: { signedIn: boolean }) {
     ["/docs", "Docs"],
     ["/models", "Models"],
     ["/contributors", "Contributors"],
-    ...(signedIn ? [["/contribute", "Run a node"], ["/dashboard", "Dashboard"]] : [["/signin", "Sign in"]]),
+    ...(signedIn ? [["/dashboard", "Dashboard"]] : [["/signin", "Sign in"]]),
   ];
   return (
     <header className="top-bar">
       <nav className="site-nav choices glass" aria-label="Main">
         {links.map(([href, label]) => {
-          const here = path === href || (href === "/docs" && path.startsWith("/docs/"));
+          const here = path === href || (href === "/docs" && path.startsWith("/docs/")) || (href === "/contributors" && path === "/contribute");
           return (
             <Link key={href} href={href} className={href === "/" ? "mark" : undefined} aria-current={here ? "page" : undefined}>
               {label}

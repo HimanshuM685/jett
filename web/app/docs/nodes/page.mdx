@@ -1,33 +1,64 @@
-export const metadata = { title: "Run a node" };
+export const metadata = { title: "Add your computer" };
 
-# Run a node
+# Add your computer
 
-A node is a small program that runs on your computer next to a model server. It keeps one
-connection open to Jett, takes jobs for the models you serve, and sends back the answers. You earn
-80% of what each of those calls cost, paid in USDC to your account's wallet.
+Your computer answers calls with small open models, and you earn 80% of what each of those calls
+costs, in USDC.
 
-## How it fits together
+## What you need
 
-- **jett-node** connects out to Jett over a WebSocket. Because it only dials out, it works behind
-  a home router with no ports to open.
-- **llama-server**, from llama.cpp, runs the model on your machine. Any OpenAI-compatible server
-  works in its place.
-- Your **node token** tells Jett which account to pay. The node never holds a wallet key.
+- [Docker](https://docs.docker.com/get-started/get-docker/) with Compose, and git. On Windows, use a
+  WSL terminal.
+- 4 GB of free memory (8 GB is better) and 3 GB of disk for all three models.
+- Any internet connection. The node only dials out, so there are no ports to open.
 
-## The short version
+Models run on the processor. On a Mac that's slower than it could be, because Docker there can't use
+the graphics chip.
 
-1. [Sign in](/signin) and open [Run a node](/contribute). Create a node token.
-2. Clone [jett-node](https://github.com/HimanshuM685/jett-node), and put the coordinator address and
-   your token in its `.env`.
-3. Run `./scripts/run.sh`. The first run downloads about 3 GB of models.
+## Start it
 
-The rest of this section goes through each step: [what you need](/docs/nodes/requirements),
-[installing it](/docs/nodes/install), [settings](/docs/nodes/settings), [checking it
-works](/docs/nodes/verify), [how you're paid](/docs/nodes/earnings) and [what to do when it
-doesn't work](/docs/nodes/troubleshooting).
+1. Open [Add contributor](/contribute), name your computer and click **Add contributor**.
+2. Paste the commands it shows into a terminal on that computer.
+3. Wait for the page to say **Online**. The first start downloads the models, about 3 GB, and the
+   terminal waits while it does.
 
-## Is it worth it?
+That's all. It starts again by itself when Docker does.
 
-Honestly, not for the money yet. With today's small models, a busy node earns a couple of cents of
-test USDC an hour. Run one because you have a machine that's on anyway, or because you want to see
-how a network like this works from the inside.
+## Look after it
+
+Run these in the `jett-node` folder:
+
+| To | Run |
+|---|---|
+| Update | `git pull && docker compose up -d --build` |
+| See what it's doing | `docker compose logs -f` |
+| Stop | `docker compose down` |
+| Start again | `docker compose up -d` |
+
+## Settings
+
+They're in the `.env` file in that folder. After a change, run `docker compose up -d`.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `JETT_COORDINATOR` | filled in for you | Where Jett is. It ends in `/node`. |
+| `JETT_NODE_TOKEN` | filled in for you | Ties the computer to your account. Keep it secret. |
+| `JETT_MODELS` | all of them | Which models to download and offer, for example `qwen2.5-1.5b-instruct`. Separate several with commas. |
+| `JETT_CAPACITY` | `1` | How many calls to answer at once, 1 to 64. |
+
+Anyone with your token can serve as your computer and read the prompts sent to it. If it leaks, remove
+the computer on [Add contributor](/contribute) and add it again.
+
+## Uptime
+
+[Contributors](/contributors) shows how long each computer has been connected, over the last 30 days or
+since it first connected. Sleep counts as downtime. So does a restart, for the few seconds it takes.
+
+## Getting paid
+
+Every few minutes, Jett pays everyone who is owed at least 0.1 USDC, straight to their account's
+wallet. If you signed in with your own wallet, add USDC as an asset in Freighter first. If a payout
+can't go through, the money waits and we try again. We never pay the same earnings twice.
+
+Is it worth it? Honestly, not for the money yet: a busy computer earns about a cent or two of test USDC
+an hour. Do it because the machine is on anyway, or because you're curious how a network like this works.

@@ -36,14 +36,17 @@ flowchart LR
 
 The **coordinator** (`crates/jett-coordinator`) is a Rust server built on axum. It's the only part that takes requests from callers. It prices each call, holds or checks the payment, picks a node, counts the answer's tokens, charges for them, and signs a receipt. It never holds model weights, and it never holds anyone's Stellar key. The files are:
 
-- `lib.rs`: the request logic, kept apart from `main.rs` so the tests can drive it directly
+- `lib.rs`: the settings, the shared state and the routes
+- `chat.rs`: one chat call, from request to receipt
+- `nodes.rs`: connected nodes: their connection, heartbeat and country, and picking one for a job
+- `credits.rs`: balances and top-ups
 - `x402.rs`: the payment protocol
 - `catalog.rs`: the models, with their prices and tokenizers
 - `db.rs`: every Postgres query
 - `proto.rs`: the messages to and from nodes
 - `main.rs`: reads the settings, starts the server and the refund sweep
 
-A **node** ([its own repository, jett-node](https://github.com/HimanshuM685/jett-node)) runs on a contributor's machine next to an OpenAI-compatible model server, usually `llama-server`. At start it asks that server which models it has. Then it opens a WebSocket to the coordinator, so it works behind NAT. From then on it passes each job it receives to the model server and sends back the result. It knows nothing about payments. The two sides send each other JSON over WebSocket text frames. [API.md](API.md#ws-node-node-protocol) describes the messages, and each repository has its own copy of the types in a `proto.rs`, with the same test pinning the JSON.
+A **node** ([its own repository, jett-node](https://github.com/HimanshuM685/jett-node)) runs on a contributor's machine next to an OpenAI-compatible model server, usually `llama-server`. At start it asks that server which models it has. Then it opens a WebSocket to the coordinator, so it works behind NAT. From then on it passes each job it receives to the model server and sends back the result. It knows nothing about payments. Everything runs from one `docker compose up`: a container downloads the models, one runs them, one is the node. The two sides send each other JSON over WebSocket text frames. [API.md](API.md#ws-node-node-protocol) describes the messages, and each repository has its own copy of the types in a `proto.rs`, with the same test pinning the JSON.
 
 The **web app** (`web/`) is a Next.js app. It handles sign-in (Google through Neon Auth, or a Stellar wallet through Freighter), each account's wallet, top-ups, withdrawals, API keys, node tokens, the public contributors page and the docs at `/docs`. For a top-up, the browser talks to a route in the web app, and that route forwards the payment to the coordinator. It proves which user is signed in with a password only the two of them share, `JETT_INTERNAL_TOKEN`. That's a plain secret, not a token on Stellar. In Docker the two run in one container, which makes a fresh one each time it starts.
 
@@ -152,7 +155,7 @@ People sign in one of two ways, and every account has exactly one wallet, kept i
 
 API keys and node tokens are shown once. We store only their SHA-256 hash.
 
-A node connects with a node token. The coordinator looks up who owns it, and refuses the node with a 403 until the owner's account has a wallet. The payouts check more before they pay: the account must exist, hold a USDC trustline, and not insist on a memo.
+A node connects with a node token. The coordinator looks up who owns it, and refuses the node with a 403 until the owner's account has a wallet. While it is connected, the coordinator pings it every 20 seconds, writes the time to its row in `node_sessions`, and drops it after a minute of silence or once its token is revoked. The `node_status` view turns those rows into status, uptime and downtime. If the coordinator crashes, a session counts as over at the last time it was seen. The country comes from the address NGINX passes in `X-Real-IP`, looked up in a file inside the image; only the two-letter code is stored. The payouts check more before they pay: the account must exist, hold a USDC trustline, and not insist on a memo.
 
 We never keep a separate "amount owed" number that could drift. What a contributor is owed is always worked out from the records: everything they earned in `jobs`, minus every payout that wasn't marked failed. That's the `contributor_totals` view.
 
@@ -208,8 +211,7 @@ A caller who hangs up just before the answer arrives pays nothing, even though t
 
 ## What's next
 
-- Run the node in a hardened container.
-- Run payouts on a schedule.
+- Lock down the node's containers further (read-only, no extra privileges).
 - Spot-check nodes with known prompts at temperature 0 and compare the answers. That's a spot check, not a proof.
 - Stream answers.
 - Later: split models too big for one machine across several, and offer stronger guarantees on attested hardware.

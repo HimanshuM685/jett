@@ -35,7 +35,7 @@ export default async function Home() {
             </p>
             <div className="flex flex-wrap justify-center gap-3">
               <Link className="btn" href={user ? "/dashboard" : "/signin"}>{user ? "Go to your dashboard" : "Get an API key"}</Link>
-              <Link className="btn-quiet" href="/docs/nodes">Run a node</Link>
+              <Link className="btn-quiet" href="/contributors">Contribute a computer</Link>
             </div>
           </div>
         </div>
@@ -87,13 +87,13 @@ export default async function Home() {
         <div className="flex flex-col gap-2">
           <h2>Have a spare computer?</h2>
           <p className="muted">
-            Run a node and it answers calls while it&apos;s on. Earnings go straight to your wallet. Setup
-            takes about ten minutes.
+            Let it answer calls while it&apos;s on. Earnings go straight to your wallet. Setting it up is
+            one paste into a terminal.
           </p>
         </div>
         <div className="flex gap-3">
-          <Link className="btn" href="/docs/nodes">Read the node guide</Link>
-          <Link className="btn-quiet" href="/contributors">See payouts</Link>
+          <Link className="btn" href={user ? "/contribute" : "/signin?to=contribute"}>Add contributor</Link>
+          <Link className="btn-quiet" href="/contributors">See who&apos;s online</Link>
         </div>
       </section>
     </div>

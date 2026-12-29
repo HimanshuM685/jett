@@ -1,25 +1,28 @@
-export const metadata = { title: "Troubleshooting a node" };
+export const metadata = { title: "Troubleshooting" };
 
 # Troubleshooting
 
-Find the message your node printed, then the fix.
+In the `jett-node` folder, run `docker compose ps -a` to see what's running, and
+`docker compose logs --tail 30` to see why something isn't.
 
-| Message | What's wrong and how to fix it |
+| What you see | What to do |
 |---|---|
-| `coordinator refused the node: HTTP 401` | The token is wrong or was revoked. Create a new one on [Run a node](/contribute). Check there are no quotes around it in `.env`. |
+| `set it in .env` | The `.env` file is missing or a line in it is blank. Copy the commands from [Add contributor](/contribute) again. |
+| `coordinator refused the node: HTTP 401` | The token is wrong or was removed. Add the computer again. |
 | `coordinator refused the node: HTTP 403` | Your account's wallet isn't ready. Open the [dashboard](/dashboard) and click **Try again** under Wallet. |
-| `coordinator closed the connection` | Jett sells none of the models you offer. Compare `JETT_MODELS` with [Models](/models). |
-| `port 8080 is in use` | Another program has the port. Set `LLAMA_PORT` to a free one in `.env`. |
-| `JETT_MODELS names ..., but ... does not list it` | The model server doesn't have that model. Check the spelling, and run `curl $JETT_LOCAL/v1/models`. |
-| `disconnected: error sending request for url` | The model server isn't running, or `JETT_LOCAL` is wrong. |
-| `disconnected` again and again | Jett is down, or `JETT_COORDINATOR` is missing the `/node` at the end. |
+| `coordinator closed the connection` | Jett doesn't sell the models you offer. Compare `JETT_MODELS` with [Models](/models). |
+| `JETT_MODELS names ...` | A model name in `.env` is misspelled. The message lists the right ones. |
+| `wrong SHA-256` | A download broke and was removed. Run `docker compose up -d` to try again. |
+| `does not match models.json` | An old or damaged model file. Delete the file it names from `models/`, then `docker compose up -d`. |
+| `disconnected` again and again | Jett is down, or `JETT_COORDINATOR` is missing `/node` at the end. It keeps trying. |
+| `nothing heard for a minute` | The network dropped or the computer slept. It reconnects by itself. |
+| `llama` keeps restarting | Not enough memory. Offer one model with `JETT_MODELS`, or give Docker more memory in its settings. |
 
-## My node is online but earns nothing
+## It's online but earns nothing
 
-Calls go to the least busy node for a model. If several nodes serve the same model, yours waits its
-turn. Serving a model fewer nodes offer helps; [Models](/models) shows how many serve each.
+Each call goes to the least busy computer that serves the model, so yours waits its turn.
+[Models](/models) shows how many serve each one.
 
-## My earnings aren't paid
+## Earnings aren't paid
 
-Payouts start at 0.1 USDC owed. Below that, earnings wait. If you're owed more and nothing arrives,
-make sure your wallet holds USDC as an asset. See [Earnings and payouts](/docs/nodes/earnings).
+Payouts start at 0.1 USDC owed. If you're owed more, check that your wallet holds USDC as an asset.

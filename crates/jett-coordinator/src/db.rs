@@ -37,18 +37,63 @@ pub async fn api_key_user(db: &PgPool, key: &str) -> sqlx::Result<Option<String>
         .await
 }
 
-/// (owner's user id, owner's payout address) for an active node token.
+/// (node id, owner's user id, owner's payout address) for an active node token.
 pub async fn node_owner(
     db: &PgPool,
     token: &str,
-) -> sqlx::Result<Option<(String, Option<String>)>> {
+) -> sqlx::Result<Option<(String, String, Option<String>)>> {
     sqlx::query_as(
-        "SELECT a.user_id, a.payout_address FROM node_tokens n JOIN accounts a USING (user_id)
+        "SELECT n.id::text, a.user_id, a.payout_address FROM node_tokens n JOIN accounts a USING (user_id)
          WHERE n.hash = $1 AND n.revoked_at IS NULL",
     )
     .bind(secret_hash(token))
     .fetch_optional(db)
     .await
+}
+
+/// A node connected. `session` is the id of this connection.
+pub async fn node_joined(
+    db: &PgPool,
+    session: &str,
+    node_id: &str,
+    models: &[String],
+    country: Option<&str>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO node_sessions (id, node_id, models, country)
+         VALUES ($1::uuid, $2::uuid, $3, $4)",
+    )
+    .bind(session)
+    .bind(node_id)
+    .bind(models)
+    .bind(country)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The node was last heard from `quiet` ago. false: its token was revoked, so it has to go.
+pub async fn node_seen(db: &PgPool, session: &str, quiet: Duration) -> sqlx::Result<bool> {
+    let live = sqlx::query_scalar(
+        "UPDATE node_sessions s SET last_seen = now() - make_interval(secs => $2) FROM node_tokens t
+         WHERE s.id = $1::uuid AND t.id = s.node_id RETURNING t.revoked_at IS NULL",
+    )
+    .bind(session)
+    .bind(quiet.as_secs_f64())
+    .fetch_optional(db)
+    .await?;
+    Ok(live.unwrap_or(false))
+}
+
+pub async fn node_left(db: &PgPool, session: &str, quiet: Duration) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE node_sessions SET ended_at = now() - make_interval(secs => $2) WHERE id = $1::uuid",
+    )
+    .bind(session)
+    .bind(quiet.as_secs_f64())
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 pub async fn balance(db: &PgPool, user: &str) -> sqlx::Result<i64> {
@@ -111,6 +156,7 @@ pub struct JobRow<'a> {
     pub payer: &'a str,
     pub x402_tx: Option<&'a str>,
     pub node_owner: &'a str,
+    pub node_id: &'a str,
     pub model: &'a str,
     pub tokens: u64,
     pub charged: u64,
@@ -136,8 +182,8 @@ pub async fn record_job(db: &PgPool, j: &JobRow<'_>) -> sqlx::Result<bool> {
             .await?;
     }
     let new = sqlx::query(
-        "INSERT INTO jobs (id, user_id, payer, x402_tx, node_owner, model, tokens, charged, node_share, fee, receipt)
-         SELECT $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+        "INSERT INTO jobs (id, user_id, payer, x402_tx, node_owner, model, tokens, charged, node_share, fee, receipt, node_id)
+         SELECT $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::uuid
          WHERE NOT EXISTS (SELECT 1 FROM topups WHERE tx_hash = $4)
          ON CONFLICT (x402_tx) DO NOTHING",
     )
@@ -152,6 +198,7 @@ pub async fn record_job(db: &PgPool, j: &JobRow<'_>) -> sqlx::Result<bool> {
     .bind(big(j.node_share))
     .bind(big(j.charged - j.node_share))
     .bind(j.receipt)
+    .bind(j.node_id)
     .execute(&mut *tx)
     .await?
     .rows_affected()

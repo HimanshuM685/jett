@@ -111,6 +111,6 @@ For people writing their own node; [jett-node](https://github.com/HimanshuM685/j
    - `{"t":"job","id":"<uuid>","body":{...},"timeout_secs":120}`: run the OpenAI chat body against your local server; `body.model` is one of the ids you sent. The coordinator stops waiting after `timeout_secs`.
    - `{"t":"cancel","id":"<uuid>"}`: stop that job; no reply needed.
 4. Answer each job with `{"id":"<uuid>","ok":true,"body":{...}}` where `body` is an OpenAI chat completion with `choices[*].message.content`. Include `usage` if you have it; the coordinator measures the answer itself. An answer with no content and no tool calls counts as a failure. Keep the message under 4 MiB or the connection is dropped. On failure send `ok:false` and a body such as `{"error":"..."}`.
-5. Ping, pong and binary frames are ignored. Reconnect after a drop.
+5. The coordinator pings every 20 seconds. Answer with a pong (WebSocket libraries do it for you), or it drops the connection after a minute of silence. If you hear nothing for a minute, reconnect. Binary frames are ignored.
 
 Do not exceed `capacity` concurrent jobs; the coordinator will not send more.

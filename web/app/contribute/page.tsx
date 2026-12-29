@@ -3,44 +3,79 @@ import Link from "next/link";
 import { config, explorerTx, units } from "@/lib/config";
 import { setting } from "@/lib/defaults.mjs";
 import { db } from "@/lib/db";
+import type { NodeStatus } from "@/lib/nodes";
 import { requireUser } from "@/lib/session";
 import { payoutAsset } from "@/lib/stellar";
 import { createNodeToken, revokeNodeToken } from "../actions";
-import { ActionButton, Code, NewSecret } from "../ui";
+import { NodesTable, Stats } from "../nodes-table";
+import { ActionButton, AddContributor } from "../ui";
 
 export const dynamic = "force-dynamic";
-export const metadata: Metadata = { title: "Run a node" };
+export const metadata: Metadata = { title: "Add contributor" };
 
 export default async function Contribute() {
   const user = await requireUser();
-  const [acct, totals, tokens, payouts] = await Promise.all([
+  const [acct, totals, nodes, payouts] = await Promise.all([
     db.query("SELECT payout_address FROM accounts WHERE user_id = $1", [user.id]),
     db.query("SELECT jobs, tokens, earned, paid, owed FROM contributor_totals WHERE user_id = $1", [user.id]),
-    db.query("SELECT id, prefix, name, created_at FROM node_tokens WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC", [user.id]),
+    db.query<NodeStatus & { name: string; prefix: string }>(
+      `SELECT t.id, t.name, t.prefix, s.online, s.models, s.country, s.connected_at, s.last_seen, s.up_secs, s.window_secs, s.jobs, s.earned
+       FROM node_tokens t LEFT JOIN node_status s USING (id)
+       WHERE t.user_id = $1 AND t.revoked_at IS NULL ORDER BY t.created_at DESC`,
+      [user.id],
+    ),
     db.query("SELECT amount, tx_hash, status, created_at FROM payouts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50", [user.id]),
   ]);
   const address: string | undefined = acct.rows[0]?.payout_address;
   const t = totals.rows[0] ?? { jobs: 0, tokens: 0, earned: 0, paid: 0, owed: 0 };
   const code = payoutAsset().getCode();
-  const ws = config.publicUrl().replace(/^http/, "ws") + "/node";
+  // The node runs in a container, where localhost is the container itself.
+  const ws = config.publicUrl().replace(/^http/, "ws").replace(/\/\/(localhost|127\.0\.0\.1)(?=[:/]|$)/, "//host.docker.internal") + "/node";
   const min = units(setting("JETT_PAYOUT_MIN") ?? "0");
   const auto = Boolean(process.env.JETT_TREASURY_SECRET);
 
   return (
     <div className="flex flex-col gap-12">
       <section className="flex max-w-2xl flex-col gap-3">
-        <h1>Run a node</h1>
+        <h1>Add contributor</h1>
         <p className="lead">
-          Your computer answers requests with a small open model. Every call it answers earns you most of
-          what the caller paid, in {code}.
+          Let your computer answer calls with a small open model. You earn most of what each caller pays,
+          in {code}.
         </p>
       </section>
 
-      <section className="grid gap-5 sm:grid-cols-3">
-        <div className="panel"><p className="small muted">Calls answered</p><p className="text-3xl font-semibold tabular-nums">{Number(t.jobs).toLocaleString()}</p></div>
-        <div className="panel"><p className="small muted">Earned</p><p className="text-3xl font-semibold tabular-nums">{units(t.earned)} <span className="text-base text-muted">{code}</span></p></div>
-        <div className="panel"><p className="small muted">Waiting to be paid</p><p className="text-3xl font-semibold tabular-nums">{units(t.owed)} <span className="text-base text-muted">{code}</span></p></div>
+      <section className="panel flex flex-col gap-4">
+        <p className="muted">
+          You need <a className="link" href="https://docs.docker.com/get-started/get-docker/" target="_blank" rel="noreferrer">Docker</a>, git
+          and 3 GB of free disk. <Link className="link" href="/docs/nodes">The guide</Link> has the details.
+        </p>
+        <AddContributor create={createNodeToken} coordinator={ws} online={nodes.rows.filter((n) => n.online).map((n) => n.prefix)} />
+        <p className="small muted">
+          The <Link className="link" href="/contributors">Contributors</Link> page shows your shortened wallet address, your country and
+          your uptime to everyone. The name you choose stays private, and we don&apos;t store your IP address.
+        </p>
       </section>
+
+      {nodes.rows.length > 0 && (
+        <section className="flex flex-col gap-4">
+          <h2>Your computers</h2>
+          <NodesTable
+            nodes={nodes.rows}
+            code={code}
+            who="Name"
+            name={(n) => n.name || <span className="muted">Unnamed</span>}
+            action={(n) => <ActionButton run={revokeNodeToken.bind(null, n.id)} label="Remove" confirm="Remove this computer? It's disconnected within a minute and its token stops working. What it earned stays yours." />}
+          />
+        </section>
+      )}
+
+      <Stats
+        items={[
+          ["Calls answered", Number(t.jobs).toLocaleString("en")],
+          ["Earned", units(t.earned), code],
+          ["Waiting to be paid", units(t.owed), code],
+        ]}
+      />
 
       <p className="notice">
         {address ? (
@@ -50,46 +85,6 @@ export default async function Contribute() {
         )}
         {auto ? `We pay out every few minutes once you're owed ${min} ${code} or more.` : `Payouts are sent once you're owed ${min} ${code} or more.`}
       </p>
-
-      <ol className="flex flex-col gap-10">
-        <li className="flex flex-col gap-3">
-          <h2><span className="text-accent tabular-nums">1.</span> Create a node token</h2>
-          <p className="muted">The token tells Jett which account earns from your node. Keep it secret, like a password.</p>
-          <NewSecret create={createNodeToken} what="node token" />
-          {tokens.rows.length > 0 && (
-            <div className="table-wrap">
-              <table>
-                <thead><tr><th>Token</th><th>Name</th><th>Created</th><th /></tr></thead>
-                <tbody>
-                  {tokens.rows.map((k) => (
-                    <tr key={k.id}>
-                      <td className="mono">{k.prefix}…</td>
-                      <td>{k.name || <span className="muted">Unnamed</span>}</td>
-                      <td>{new Date(k.created_at).toLocaleDateString()}</td>
-                      <td className="num"><ActionButton run={revokeNodeToken.bind(null, k.id)} label="Revoke" confirm="Revoke this token? Nodes using it disconnect the next time they reconnect." /></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </li>
-        <li className="flex flex-col gap-3">
-          <h2><span className="text-accent tabular-nums">2.</span> Get the node</h2>
-          <p className="muted">You need Rust and llama.cpp. <Link className="link" href="/docs/nodes/requirements">What you need</Link> has the details, and Docker works too.</p>
-          <Code>{`cd ~ && git clone https://github.com/HimanshuM685/jett-node && cd jett-node
-cp .env.example .env && chmod 600 .env`}</Code>
-        </li>
-        <li className="flex flex-col gap-3">
-          <h2><span className="text-accent tabular-nums">3.</span> Add your token and start it</h2>
-          <p className="muted">Put these two lines in <code>.env</code>, with the token from step 1:</p>
-          <Code>{`JETT_COORDINATOR=${ws}
-JETT_NODE_TOKEN=<your node token>`}</Code>
-          <p className="muted">Then start it. The first run downloads about 3 GB of models.</p>
-          <Code>./scripts/run.sh</Code>
-          <p className="small muted">It shows up in <Link className="link" href="/models">Models</Link> under nodes online within a minute. Stuck? See <Link className="link" href="/docs/nodes/troubleshooting">Troubleshooting</Link>.</p>
-        </li>
-      </ol>
 
       <section className="flex flex-col gap-4">
         <h2>Payouts</h2>
