@@ -1,13 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { models, type Model } from "./models";
-
-type CatalogEntry = {
-  id?: unknown;
-  context?: unknown;
-  max_output_tokens?: unknown;
-  price_per_1k_tokens?: unknown;
-};
+import { models, normalizeModel, type Model } from "./models";
 
 async function readFallbackCatalog(): Promise<Model[]> {
   const candidates = [
@@ -21,25 +14,7 @@ async function readFallbackCatalog(): Promise<Model[]> {
     try {
       const raw = JSON.parse(await readFile(file, "utf8")) as unknown;
       if (!Array.isArray(raw)) continue;
-      const list = raw
-        .map((entry): Model | null => {
-          const item = entry as CatalogEntry;
-          if (typeof item?.id !== "string") return null;
-          const context_length = Number(item.context);
-          const max_output_tokens = Number(item.max_output_tokens);
-          const per1k = item.price_per_1k_tokens;
-          if (!Number.isFinite(context_length) || !Number.isFinite(max_output_tokens) || per1k === undefined || per1k === null) {
-            return null;
-          }
-          return {
-            id: item.id,
-            context_length,
-            max_output_tokens,
-            pricing: { per_1k_tokens: String(per1k) },
-            nodes: 0,
-          };
-        })
-        .filter((m): m is Model => m !== null);
+      const list = raw.map(normalizeModel).filter((m): m is Model => m !== null);
       if (list.length > 0) return list;
     } catch {
       // try next candidate

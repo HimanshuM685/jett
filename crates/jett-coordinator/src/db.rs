@@ -72,17 +72,39 @@ pub async fn node_joined(
     Ok(())
 }
 
-/// The node was last heard from `quiet` ago. false: its token was revoked, so it has to go.
-pub async fn node_seen(db: &PgPool, session: &str, quiet: Duration) -> sqlx::Result<bool> {
-    let live = sqlx::query_scalar(
+/// The node was last heard from `quiet` ago. Returns the models its owner picked for it.
+/// None: its token was revoked, so it has to go.
+pub async fn node_seen(
+    db: &PgPool,
+    session: &str,
+    quiet: Duration,
+) -> sqlx::Result<Option<Vec<String>>> {
+    let picked: Option<Option<Vec<String>>> = sqlx::query_scalar(
         "UPDATE node_sessions s SET last_seen = now() - make_interval(secs => $2) FROM node_tokens t
-         WHERE s.id = $1::uuid AND t.id = s.node_id RETURNING t.revoked_at IS NULL",
+         WHERE s.id = $1::uuid AND t.id = s.node_id
+         RETURNING CASE WHEN t.revoked_at IS NULL THEN t.models END",
     )
     .bind(session)
     .bind(quiet.as_secs_f64())
     .fetch_optional(db)
     .await?;
-    Ok(live.unwrap_or(false))
+    Ok(picked.flatten())
+}
+
+/// What the node said about its models, for its owner's page, and the ones it serves now.
+pub async fn node_report(
+    db: &PgPool,
+    session: &str,
+    ready: &[String],
+    report: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE node_sessions SET models = $2, report = $3::jsonb WHERE id = $1::uuid")
+        .bind(session)
+        .bind(ready)
+        .bind(report)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 pub async fn node_left(db: &PgPool, session: &str, quiet: Duration) -> sqlx::Result<()> {
@@ -105,16 +127,18 @@ pub async fn balance(db: &PgPool, user: &str) -> sqlx::Result<i64> {
 }
 
 /// Take `amount` from the balance if it is all there, and remember it under `id` until the call is
-/// recorded or refunded. false: not enough credit.
-pub async fn hold(db: &PgPool, id: &str, user: &str, amount: u64) -> sqlx::Result<bool> {
+/// recorded or refunded. A call that isn't over after `secs` never will be. false: not enough credit.
+pub async fn hold(db: &PgPool, id: &str, user: &str, amount: u64, secs: u64) -> sqlx::Result<bool> {
     let r = sqlx::query(
         "WITH a AS (UPDATE accounts SET balance = balance - $3
                     WHERE user_id = $2 AND balance >= $3 RETURNING user_id)
-         INSERT INTO holds (id, user_id, amount) SELECT $1::uuid, user_id, $3 FROM a",
+         INSERT INTO holds (id, user_id, amount, expires_at)
+         SELECT $1::uuid, user_id, $3, now() + $4 * interval '1 second' FROM a",
     )
     .bind(id)
     .bind(user)
     .bind(big(amount))
+    .bind(big(secs))
     .execute(db)
     .await?;
     Ok(r.rows_affected() == 1)
@@ -132,16 +156,15 @@ pub async fn refund(db: &PgPool, id: &str) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Give back every hold older than `secs`. Returns the number of accounts refunded.
-pub async fn refund_older_than(db: &PgPool, secs: u64) -> sqlx::Result<u64> {
+/// Give back every hold whose call can no longer be running. Returns the number of accounts refunded.
+pub async fn refund_expired(db: &PgPool) -> sqlx::Result<u64> {
     // Summed per account: UPDATE ... FROM applies only one matching row to each account.
     let r = sqlx::query(
-        "WITH d AS (DELETE FROM holds WHERE created_at < now() - $1 * interval '1 second'
+        "WITH d AS (DELETE FROM holds WHERE expires_at < now()
                     RETURNING user_id, amount),
               s AS (SELECT user_id, sum(amount)::bigint AS amount FROM d GROUP BY user_id)
          UPDATE accounts a SET balance = balance + s.amount FROM s WHERE a.user_id = s.user_id",
     )
-    .bind(big(secs))
     .execute(db)
     .await?;
     Ok(r.rows_affected())

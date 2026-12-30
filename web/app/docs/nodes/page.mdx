@@ -3,26 +3,40 @@ export const metadata = { title: "Add your computer" };
 # Add your computer
 
 Your computer answers calls with small open models, and you earn 80% of what each of those calls
-costs, in USDC.
+costs, in USDC. You pick the models here on the site. The computer downloads and runs them by itself.
 
 ## What you need
 
 - [Docker](https://docs.docker.com/get-started/get-docker/) with Compose, and git. On Windows, use a
   WSL terminal.
-- 4 GB of free memory (8 GB is better) and 3 GB of disk for all three models.
+- 4 GB of free memory, and about 1 GB of disk for a small model.
 - Any internet connection. The node only dials out, so there are no ports to open.
 
-Models run on the processor. On a Mac that's slower than it could be, because Docker there can't use
-the graphics chip.
+If [llama.cpp](https://github.com/ggml-org/llama.cpp) is installed, it's used, and with it your
+graphics chip. If not, Docker brings its own copy, which runs on the processor. On a Mac,
+`brew install llama.cpp` makes a big difference, because Docker there can't use the graphics chip.
 
 ## Start it
 
-1. Open [Add contributor](/contribute), name your computer and click **Add contributor**.
-2. Paste the commands it shows into a terminal on that computer.
-3. Wait for the page to say **Online**. The first start downloads the models, about 3 GB, and the
-   terminal waits while it does.
+1. Open [Contributing](/contribute). Under **Add a computer**, name it, switch on the models it should
+   run and click **Add this computer**.
+2. Paste the commands it shows into a terminal on that computer. The last one is `./start.sh`.
+3. The page says **Connected**. Under **Your computers** you see each model download, load and turn
+   **Ready**.
 
-That's all. It starts again by itself when Docker does.
+## Pick models
+
+Each computer has a switch for every model Jett offers, with its download size and the memory it
+needs. A change reaches the computer within about 20 seconds.
+
+- **On:** it downloads the model, checks it and starts taking calls for it.
+- **Off:** calls for it stop. The file stays, so switching it on again is quick. To free the disk, delete
+  the file from the `models/` folder.
+
+Memory grows with the length of a call. A computer with less than a model needs still runs it, but
+takes shorter calls. Without a graphics chip, it takes calls up to 32K tokens. With one, it times
+itself when a model loads, and takes calls as long as it can read in time. The page shows the
+length it settled on. Models that don't fit in memory together take turns, which makes calls slower.
 
 ## Look after it
 
@@ -30,24 +44,26 @@ Run these in the `jett-node` folder:
 
 | To | Run |
 |---|---|
-| Update | `git pull && docker compose up -d --build` |
-| See what it's doing | `docker compose logs -f` |
-| Stop | `docker compose down` |
-| Start again | `docker compose up -d` |
+| Update | `git pull && ./start.sh` |
+| See what it's doing | `docker compose logs -f node` |
+| Stop | `./start.sh stop` |
+| Start again | `./start.sh` |
+
+After the computer restarts, run `./start.sh` again if it uses your own llama.cpp. If Docker brought it, it
+comes back when Docker does.
 
 ## Settings
 
-They're in the `.env` file in that folder. After a change, run `docker compose up -d`.
+They're in the `.env` file in that folder. After a change, run `./start.sh`.
 
 | Setting | Default | What it does |
 |---|---|---|
 | `JETT_COORDINATOR` | filled in for you | Where Jett is. It ends in `/node`. |
 | `JETT_NODE_TOKEN` | filled in for you | Ties the computer to your account. Keep it secret. |
-| `JETT_MODELS` | all of them | Which models to download and offer, for example `qwen2.5-1.5b-instruct`. Separate several with commas. |
-| `JETT_CAPACITY` | `1` | How many calls to answer at once, 1 to 64. |
+| `JETT_CAPACITY` | `1` | How many calls to answer at once, 1 to 64. Each needs its own memory. |
 
 Anyone with your token can serve as your computer and read the prompts sent to it. If it leaks, remove
-the computer on [Add contributor](/contribute) and add it again.
+the computer on [Contributing](/contribute) and add it again.
 
 ## Uptime
 

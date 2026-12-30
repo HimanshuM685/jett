@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --experimental-strip-types --no-warnings --test scripts/payout.test.mjs scripts/wallet-session.test.mjs scripts/nodes.test.mjs",
+    "test": "node --experimental-strip-types --no-warnings --test scripts/payout.test.mjs scripts/wallet-session.test.mjs scripts/nodes.test.mjs scripts/chats.test.mjs",
     "payout": "node --env-file=../.env scripts/payout.mjs"
   },
   "dependencies": {

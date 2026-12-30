@@ -6,7 +6,7 @@ use crate::{
     nodes::{pick, Dispatch, Served},
     proto::{Job, ToNode},
     x402::{self, check_payment, PayGuard, Settlement, CHAT},
-    MAX_ATTEMPTS, S,
+    Hub, MAX_ATTEMPTS, S,
 };
 use axum::{
     body::Bytes,
@@ -23,6 +23,19 @@ use tokio::sync::oneshot;
 
 /// Answer limit when the caller sets none (or the model's own limit, if lower).
 const DEFAULT_MAX_TOKENS: u64 = 1024;
+/// A node gets this much longer for long prompts: one second for every so many tokens. jett-node knows
+/// this number and offers only calls it can read in time, so change both together.
+const READ_PER_SEC: u64 = 50;
+/// The longest prompt to pay for without an account, whose payment expires within minutes.
+const MAX_ANONYMOUS_TOKENS: u64 = 8192;
+/// Largest request without an account. Its tokens are counted before anyone pays, and a longer one
+/// couldn't be read in the time a payment allows anyway.
+const MAX_ANONYMOUS_BYTES: usize = 1 << 20;
+const TOO_LONG_FOR_X402: &str =
+    "too long to pay per call: the payment would expire before the answer is ready; use an API key with credit";
+/// Conversations remembered in `Hub::homes`.
+const MAX_HOMES: usize = 100_000;
+
 /// The only request fields forwarded to a node. Anything else could make it work more than we
 /// priced (`n`, `grammar`, `response_format`, `logprobs`, `ignore_eos`, ...).
 /// `max_tokens` and `stream` are set by us. jett-node drops any field missing from its own copy of
@@ -94,7 +107,30 @@ struct Ctx {
     pay: Pay,
 }
 
+/// Names a conversation: it starts with the same message every time, and only grows.
+fn conversation(user: &str, model: &str, messages: &[Value]) -> String {
+    let first = messages.iter().find(|m| m["role"] == "user");
+    let first = first.map(Value::to_string).unwrap_or_default();
+    hex(&Sha256::digest(format!("{user}\n{model}\n{first}")))
+}
+
+fn remember_home(h: &Hub, conversation: String, node: String) {
+    let mut homes = h.homes.lock().unwrap();
+    if homes.len() >= MAX_HOMES {
+        homes.clear();
+    }
+    homes.insert(conversation, node);
+}
+
 pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Response {
+    let account = match account(&h, &headers).await {
+        Some(Err(r)) => return r,
+        Some(Ok(user)) => Some(user),
+        None => None,
+    };
+    if account.is_none() && raw.len() > MAX_ANONYMOUS_BYTES {
+        return err(StatusCode::BAD_REQUEST, TOO_LONG_FOR_X402);
+    }
     let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(&raw) else {
         return err(StatusCode::BAD_REQUEST, "body must be a JSON object");
     };
@@ -127,14 +163,19 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     obj.insert("max_tokens".into(), json!(max));
     obj.insert("stream".into(), json!(false));
     // A chat on the web app keeps growing. An API caller is told instead, below.
-    let trimmed = match obj.get_mut("messages").and_then(Value::as_array_mut) {
-        Some(m) if headers.contains_key("x-jett-internal") => {
-            forget_oldest(model, m, model.context.saturating_sub(max))
+    let trim = headers.contains_key("x-jett-internal");
+    // Megabytes of text take seconds to count, so not on a thread that serves other requests.
+    let (all, id) = (catalog.clone(), model.id.clone());
+    let counted = tokio::task::spawn_blocking(move || {
+        let model = all.get(&id).unwrap();
+        if let (true, Some(m)) = (trim, obj.get_mut("messages").and_then(Value::as_array_mut)) {
+            forget_oldest(model, m, model.context.saturating_sub(max))?;
         }
-        _ => Ok(()),
-    };
-    let prompt_tokens = match trimmed.and_then(|()| prompt_tokens(model, &obj)) {
-        Ok(n) => n,
+        let n = prompt_tokens(model, &obj)?;
+        Ok::<_, String>((obj, n))
+    });
+    let (obj, prompt_tokens) = match counted.await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(x) => x,
         Err(e) => {
             eprintln!("{e}");
             return err(StatusCode::INTERNAL_SERVER_ERROR, "cannot count tokens");
@@ -150,13 +191,18 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     }
     let body = Value::Object(obj);
     let body_hash = hex(&Sha256::digest(body.to_string())); // serde_json maps are sorted, so this is deterministic
-    let mut budget = h.cfg.job_timeout.saturating_mul(MAX_ATTEMPTS as u32);
+    let reading = Duration::from_secs(prompt_tokens / READ_PER_SEC);
+    let patience = h.cfg.job_timeout + reading; // for one node
+    let mut budget = h.cfg.job_timeout.saturating_mul(MAX_ATTEMPTS as u32) + reading;
     let mut amount = x402::price(reserve, model.price_per_1k);
-    let pay = match account(&h, &headers).await {
-        Some(Err(r)) => return r,
-        Some(Ok(user)) => {
+    let mut talk = None;
+    let pay = match account {
+        Some(user) => {
+            let messages = body["messages"].as_array();
+            talk = messages.map(|m| conversation(&user, &model.id, m));
             let id = uuid::Uuid::new_v4().to_string();
-            match db::hold(&h.db, &id, &user, amount).await {
+            let secs = budget.as_secs() + x402::SETTLE_MARGIN_SECS;
+            match db::hold(&h.db, &id, &user, amount, secs).await {
                 Ok(true) => Pay::Credit {
                     hold: Hold {
                         h: h.clone(),
@@ -175,7 +221,11 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
         None => {
             // the facilitator's limits: a smallest payment and a longest signature lifetime
             amount = amount.max(x402::MIN_PAYMENT);
-            budget = budget.min(Duration::from_secs(x402::MAX_JOB_SECS));
+            let longest = Duration::from_secs(x402::MAX_JOB_SECS);
+            if prompt_tokens > MAX_ANONYMOUS_TOKENS {
+                return err(StatusCode::BAD_REQUEST, TOO_LONG_FOR_X402);
+            }
+            budget = budget.min(longest);
             let reqs = x402::requirements(&h.cfg.pay, amount, budget.as_secs().max(1));
             match check_payment(&h, &headers, &reqs, &CHAT).await {
                 Ok((payment, guard, payer)) => Pay::X402 {
@@ -197,23 +247,22 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
         pay,
     };
 
+    let home = talk.as_ref();
+    let home = home.and_then(|t| h.homes.lock().unwrap().get(t).cloned());
     let mut tried = vec![];
     let mut timed_out = false;
     let mut node_error = None;
     let started = tokio::time::Instant::now();
     for _ in 0..MAX_ATTEMPTS {
-        let wait = h
-            .cfg
-            .job_timeout
-            .min(budget.saturating_sub(started.elapsed()));
+        let wait = patience.min(budget.saturating_sub(started.elapsed()));
         if wait.is_zero() {
             break;
         }
-        let (served, ntx) = match pick(&h, &ctx.model, &tried) {
+        let (served, ntx) = match pick(&h, &ctx.model, reserve, home.as_deref(), &tried) {
             Ok(x) => x,
-            Err((c, m)) => {
+            Err(m) => {
                 return if tried.is_empty() {
-                    err(c, m)
+                    err(StatusCode::SERVICE_UNAVAILABLE, &m)
                 } else {
                     all_failed(timed_out, node_error)
                 };
@@ -261,7 +310,10 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
                     continue; // nothing was settled: try another node
                 }
                 drop(d); // the node is done: free its slot before the slow settlement
-                         // Its own task: a caller hanging up mid-settlement must not cost the node its credit.
+                if let Some(t) = talk {
+                    remember_home(&h, t, served.id.clone());
+                }
+                // Its own task: a caller hanging up mid-settlement must not cost the node its credit.
                 return tokio::spawn(finish(h.clone(), ctx, r.body, served, job_id))
                     .await
                     .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "internal error"));

@@ -1,10 +1,13 @@
 "use server";
 import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
 import { wrapFetchWithPaymentFromConfig } from "@x402/fetch";
 import { createEd25519Signer } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
-import { config } from "@/lib/config";
+import { catalogModels } from "@/lib/catalog";
+import { removeChat } from "@/lib/chats";
+import { config, units } from "@/lib/config";
 import { newSecret } from "@/lib/secrets";
 import { requireUser } from "@/lib/session";
 import { balances, ensureHeldWallet, heldKey, payment, payoutProblem, submit, toUnits } from "@/lib/stellar";
@@ -40,14 +43,32 @@ export async function revokeApiKey(id: string): Promise<Result> {
   return { ok: true };
 }
 
-export async function createNodeToken(label: string): Promise<Result> {
+/** Those of the ids that Jett offers, in the catalog's order. */
+async function known(ids: unknown): Promise<string[]> {
+  const { list } = await catalogModels();
+  if (list.length === 0) throw new Error("the model catalog can't be read"); // don't switch everything off
+  return list.map((m) => m.id).filter((id) => Array.isArray(ids) && ids.includes(id));
+}
+
+export async function createNodeToken(label: string, models: string[]): Promise<Result> {
   const user = await requireUser();
   const s = newSecret("jett_nt_");
-  await db.query("INSERT INTO node_tokens (user_id, hash, prefix, name) VALUES ($1, $2, $3, $4)", [
-    user.id, s.hash, s.shown, name(label),
+  await db.query("INSERT INTO node_tokens (user_id, hash, prefix, name, models) VALUES ($1, $2, $3, $4, $5)", [
+    user.id, s.hash, s.shown, name(label), await known(models),
   ]);
   revalidatePath("/contribute");
   return { ok: true, value: s.secret };
+}
+
+/** Picks what a computer runs. The coordinator tells it at its next heartbeat. */
+export async function setNodeModels(id: string, models: string[]): Promise<Result> {
+  const user = await requireUser();
+  if (!UUID.test(id)) return { ok: false, error: "unknown computer" };
+  const r = await db.query("UPDATE node_tokens SET models = $3 WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL", [
+    id, user.id, await known(models),
+  ]);
+  revalidatePath("/contribute");
+  return r.rowCount ? { ok: true } : { ok: false, error: "This computer was removed." };
 }
 
 export async function revokeNodeToken(id: string): Promise<Result> {
@@ -107,9 +128,12 @@ export async function topUpFromWallet(value: string): Promise<Result> {
   if (n < BigInt(100_000)) return { ok: false, error: "the smallest top-up is 0.01" }; // MIN_PAYMENT in x402.rs
   const kp = await heldKey(user.id);
   if (!kp) return { ok: false, error: "top up from your own wallet with Freighter" };
+  const have = await balances(kp.publicKey());
+  if (have && have.asset < n) return { ok: false, error: "That is more than your wallet holds." };
   const network = config.network() as `${string}:${string}`;
   const pay = wrapFetchWithPaymentFromConfig(fetch, {
     schemes: [{ network, client: new ExactStellarScheme(createEd25519Signer(kp.secret(), network)) }],
+    spendControls: { maxAmountPerPayment: units(n) }, // never more than was typed; the library's own limit is $1
   });
   try {
     const r = await pay(`${config.coordinator()}/v1/credits/topup`, {
@@ -148,4 +172,11 @@ export async function sendFromWallet(value: string, to: string): Promise<Result>
   } catch (e) {
     return fail(e);
   }
+}
+
+export async function deleteChat(id: string): Promise<Result> {
+  const user = await requireUser();
+  await removeChat(db, user.id, id);
+  revalidatePath("/chats", "layout");
+  redirect("/chats");
 }

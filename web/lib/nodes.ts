@@ -13,6 +13,15 @@ export type NodeStatus = {
   earned: string | null;
 };
 
+/** What a computer says about a model it was told to run: ModelState in the coordinator's proto.rs. */
+export type ModelState = {
+  id: string;
+  state: "waiting" | "downloading" | "starting" | "ready" | "failed";
+  percent?: number;
+  context?: number;
+  error?: string;
+};
+
 const REGIONS = new Intl.DisplayNames("en", { type: "region", fallback: "none" });
 
 /** "IN" -> "India" */

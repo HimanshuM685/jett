@@ -23,8 +23,9 @@ server decides who does what and keeps the books. Contributors do the computing.
    prompt plus `max_tokens`.
 2. It sets that amount aside from your credit. If you pay per call from a wallet, it checks your
    signed payment instead.
-3. It sends the job to the least busy node that serves the model. If that node fails or goes quiet,
-   it tries another, up to three in all.
+3. It sends the job to the least busy node that serves the model and takes a call that long. If that
+   node fails or goes quiet, it tries another, up to three in all. A conversation goes back to the node
+   that answered before, because that one has already read it.
 4. When the answer comes back, the coordinator counts its tokens itself. It never takes the node's
    word for the number.
 5. You're charged. With credit, you pay for the tokens used and get the rest back. If the call
@@ -33,9 +34,10 @@ server decides who does what and keeps the books. Contributors do the computing.
 
 ## The life of a node
 
-1. **Added.** Someone clicks [Add contributor](/contribute) and gets a token that ties the computer to
+1. **Added.** Someone adds it under [Contributing](/contribute), picks its models, and gets a token that ties the computer to
    their account.
-2. **Online.** The node connects out to Jett and says which models it has. We look up its country from
+2. **Online.** The node connects out to Jett and is told which models to run. It downloads them from
+   Hugging Face, checks them, and says when each is ready and how long a call it takes. We look up its country from
    its address, and keep only the country.
 3. **Checked.** Jett pings it every 20 seconds. If nothing comes back for a minute, Jett drops it and
    sends calls elsewhere. That's how it notices a laptop that went to sleep.

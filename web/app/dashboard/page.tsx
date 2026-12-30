@@ -4,6 +4,7 @@ import { config, explorerTx, units } from "@/lib/config";
 import { db } from "@/lib/db";
 import { requireUser } from "@/lib/session";
 import { balances, passphrase, payoutAsset } from "@/lib/stellar";
+import { AccountTabs } from "../account-tabs";
 import { createApiKey, retryWallet, revokeApiKey, sendFromWallet, topUpFromWallet, withdrawCredit } from "../actions";
 import { ActionButton, AmountForm, CopyButton, FreighterTopUp, NewSecret } from "../ui";
 
@@ -30,20 +31,22 @@ export default async function Dashboard() {
   const wallet = address ? await balances(address) : null;
   const code = payoutAsset().getCode();
   const explorer = explorerTx("");
+  const freighter = <FreighterTopUp network={config.network()} passphrase={passphrase()} explorer={explorer} />;
   const withdrawals = Boolean(process.env.JETT_TREASURY_SECRET);
 
   return (
     <div className="flex flex-col gap-12">
-      <section className="flex flex-col gap-2">
+      <section className="flex flex-col gap-4">
+        <AccountTabs here="/dashboard" />
         <h1>{user.name ? `Hi, ${user.name.split(" ")[0]}` : "Your account"}</h1>
-        <p className="muted">Credit pays for your API calls. Your wallet is where money comes in and goes out.</p>
+        <p className="muted">Credit pays for your chats and API calls. Add some from your wallet, and take back what you don&apos;t spend.</p>
       </section>
 
       <section className="grid gap-5 lg:grid-cols-[1.1fr_1fr]">
         <div className="panel flex flex-col gap-5">
           <div className="flex items-baseline justify-between gap-4">
             <h2>Credit</h2>
-            <span className="small muted">Spent first by every API call</span>
+            <span className="small muted">Pays for chats and API calls</span>
           </div>
           <p className="text-[2.6rem] leading-none font-semibold tracking-tight tabular-nums">
             {units(balance)} <span className="text-xl font-medium text-muted">{code}</span>
@@ -51,20 +54,33 @@ export default async function Dashboard() {
           <div className="flex flex-col gap-2">
             <h3>Add credit</h3>
             {held ? (
-              <AmountForm run={topUpFromWallet} label="Add credit" busyLabel="Paying…" done="Credit added." explorer={explorer} />
+              <>
+                <p className="small muted">
+                  In your wallet: <span className="text-ink tabular-nums">{wallet ? units(wallet.asset) : "0"} {code}</span>.
+                  {!(wallet && wallet.asset > BigInt(0)) && ` Send ${code} to its address first, or pay with Freighter.`}
+                </p>
+                <AmountForm run={topUpFromWallet} label="Add credit" busyLabel="Paying…" done="Credit added." explorer={explorer} max={wallet ? units(wallet.asset) : undefined} />
+                <details className="more">
+                  <summary>Pay with Freighter instead</summary>
+                  {freighter}
+                  <p className="small muted">Pays this one amount from your own wallet. Jett doesn&apos;t keep it linked.</p>
+                </details>
+              </>
             ) : (
-              <FreighterTopUp network={config.network()} passphrase={passphrase()} explorer={explorer} />
+              freighter
             )}
-            <p className="small muted">Paid from your wallet over x402. The smallest top-up is 0.01 {code}.</p>
+            <p className="small muted">The smallest top-up is 0.01 {code}.</p>
           </div>
           <div className="flex flex-col gap-2 border-t border-line pt-5">
             <h3>Withdraw credit</h3>
             {withdrawals ? (
-              <AmountForm run={withdrawCredit} label="Withdraw" busyLabel="Sending…" done="Sent to your wallet." explorer={explorer} max={units(balance)} />
+              <>
+                <AmountForm run={withdrawCredit} label="Withdraw" busyLabel="Sending…" done="Sent to your wallet." explorer={explorer} max={units(balance)} />
+                <p className="small muted">Unspent credit goes back to your wallet. Credit held for a call that is still running stays put.</p>
+              </>
             ) : (
               <p className="small muted">Withdrawals are off on this server.</p>
             )}
-            <p className="small muted">Unspent credit goes back to your wallet. Credit held for a call that is still running stays put.</p>
           </div>
         </div>
 

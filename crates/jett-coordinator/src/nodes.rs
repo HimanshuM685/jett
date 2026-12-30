@@ -1,7 +1,7 @@
 //! Contributor nodes: the WebSocket they connect to, and choosing one for a job.
 use crate::{
     bearer, db, db_down, err,
-    proto::{Hello, JobResult, ToNode, MAX_RESULT_BYTES},
+    proto::{Hello, JobResult, ModelFile, Report, State as ModelIs, ToNode, MAX_RESULT_BYTES},
     Config, Hub, S,
 };
 use axum::{
@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stellar_xdr::ScAddress;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// A G... address with a correct checksum (payouts are classic payments). Not a check that it exists.
 fn valid_payout(s: &str) -> bool {
@@ -31,6 +31,12 @@ fn valid_payout(s: &str) -> bool {
 /// a laptop that went to sleep doesn't close its connection.
 pub const HEARTBEAT: Duration = Duration::from_secs(20);
 
+/// The longest call a node takes if it doesn't say: nodes that don't report run every model at this size.
+const OLD_CONTEXT: u64 = 4096;
+
+/// A node may report as often as it likes, but is saved at most this often.
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+
 /// The country a node connects from, by the address NGINX passes on. The coordinator listens on
 /// this machine only, so nobody else can set that header.
 fn country(cfg: &Config, headers: &HeaderMap) -> Option<String> {
@@ -40,7 +46,8 @@ fn country(cfg: &Config, headers: &HeaderMap) -> Option<String> {
 }
 
 pub struct Node {
-    models: Vec<String>,
+    /// The models it serves now, and the longest call it takes for each.
+    models: Vec<(String, u64)>,
     /// Its node token's id: one machine a contributor added.
     id: String,
     /// Account that gets this node's earnings, and its payout address.
@@ -52,9 +59,39 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn serves(&self, model: &str) -> bool {
-        self.models.iter().any(|m| m == model)
+    /// The longest call this node takes for `model`, in tokens. None: it doesn't serve it.
+    pub fn serves(&self, model: &str) -> Option<u64> {
+        let found = self.models.iter().find(|(m, _)| m == model);
+        found.map(|(_, context)| *context)
     }
+}
+
+/// Keep what a node may say: catalog models only, contexts no longer than ours, short errors.
+fn checked(cfg: &Config, mut r: Report) -> Report {
+    let mut seen = vec![];
+    r.report.retain_mut(|m| {
+        let Some(known) = cfg.catalog.get(&m.id) else {
+            return false;
+        };
+        m.percent = m.percent.map(|p| p.min(100));
+        m.context = m.context.map(|c| c.min(known.context));
+        // Postgres can't store \0
+        let plain = |e: String| e.chars().filter(|c| !c.is_control()).take(300).collect();
+        m.error = m.error.take().map(plain);
+        let new = !seen.contains(&m.id);
+        seen.push(m.id.clone());
+        new
+    });
+    r
+}
+
+/// The models a report says are ready, of those the owner wants.
+fn ready(r: &Report, wanted: &[ModelFile]) -> Vec<(String, u64)> {
+    r.report
+        .iter()
+        .filter(|m| m.state == ModelIs::Ready && wanted.iter().any(|w| w.id == m.id))
+        .filter_map(|m| Some((m.id.clone(), m.context?)))
+        .collect()
 }
 
 pub async fn node_ws(ws: WebSocketUpgrade, State(h): State<S>, headers: HeaderMap) -> Response {
@@ -104,9 +141,10 @@ async fn handle_node(
             return;
         }
     };
-    let mut models = hello.models;
+    let reports = hello.reports;
+    let mut models = if reports { vec![] } else { hello.models };
     models.retain(|m| h.cfg.catalog.get(m).is_some());
-    if models.is_empty() {
+    if models.is_empty() && !reports {
         eprintln!("rejected node: it serves no model from the catalog");
         return;
     }
@@ -116,11 +154,15 @@ async fn handle_node(
         return;
     }
     let (jtx, mut jrx) = mpsc::unbounded_channel::<ToNode>();
-    let serving = models.join(", ");
+    let serving = match reports {
+        true => "will run what its owner picked".into(),
+        false => format!("serving {}", models.join(", ")),
+    };
+    let to_node = jtx.clone();
     h.nodes.lock().unwrap().insert(
         nid.clone(),
         Node {
-            models,
+            models: models.into_iter().map(|m| (m, OLD_CONTEXT)).collect(),
             id,
             owner: owner.clone(),
             payout,
@@ -129,7 +171,7 @@ async fn handle_node(
             tx: jtx,
         },
     );
-    println!("node {nid} of account {owner} joined, serving {serving}");
+    println!("node {nid} of account {owner} joined, {serving}");
     let heartbeat = h.cfg.heartbeat;
     let send = tokio::spawn(async move {
         let mut ping = tokio::time::interval(heartbeat);
@@ -148,6 +190,16 @@ async fn handle_node(
     });
     let heard = Mutex::new(Instant::now()); // any message counts, pongs included
     let quiet = || heard.lock().unwrap().elapsed();
+    // What the owner picked, and what the node last said about it.
+    let wanted = Mutex::new(Vec::<ModelFile>::new());
+    let (said, mut to_save) = watch::channel(Report::default());
+    // Only what is both picked and ready gets calls.
+    let serve = || {
+        let models = ready(&said.borrow(), &wanted.lock().unwrap());
+        if let Some(n) = h.nodes.lock().unwrap().get_mut(&nid) {
+            n.models = models;
+        }
+    };
     let read = async {
         while let Some(Ok(m)) = rx.next().await {
             *heard.lock().unwrap() = Instant::now();
@@ -160,6 +212,9 @@ async fn handle_node(
                             let (_, w) = p.remove(&r.id).unwrap();
                             let _ = w.send(r);
                         }
+                    } else if let (true, Ok(r)) = (reports, serde_json::from_str(t.as_str())) {
+                        said.send_replace(checked(&h.cfg, r));
+                        serve();
                     }
                 }
                 Message::Close(_) => break,
@@ -170,19 +225,44 @@ async fn handle_node(
     };
     // ponytail: one small query per node per heartbeat; one for all nodes if there are thousands.
     let watch = async {
+        let mut told = false;
         loop {
+            match db::node_seen(&h.db, &nid, quiet()).await {
+                Ok(Some(ids)) if reports => {
+                    let picked = ids.iter().filter_map(|id| h.cfg.catalog.get(id));
+                    let picked: Vec<_> = picked.map(|m| m.file.clone()).collect();
+                    if !told || *wanted.lock().unwrap() != picked {
+                        told = true;
+                        *wanted.lock().unwrap() = picked.clone();
+                        serve();
+                        said.send_modify(|_| ()); // what it serves changed: save it
+                        let _ = to_node.send(ToNode::Models { models: picked });
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return "was removed by its owner",
+                Err(e) => eprintln!("node {nid}: heartbeat not saved: {e}"),
+            }
             tokio::time::sleep(heartbeat).await;
             if quiet() > heartbeat * 3 {
                 return "went silent";
             }
-            match db::node_seen(&h.db, &nid, quiet()).await {
-                Ok(true) => {}
-                Ok(false) => return "was removed by its owner",
-                Err(e) => eprintln!("node {nid}: heartbeat not saved: {e}"),
-            }
         }
     };
-    let why = tokio::select! { why = read => why, why = watch => why };
+    let save = async {
+        while to_save.changed().await.is_ok() {
+            let r = to_save.borrow_and_update().clone();
+            let serving = ready(&r, &wanted.lock().unwrap());
+            let serving: Vec<_> = serving.into_iter().map(|(m, _)| m).collect();
+            let text = serde_json::to_string(&r.report).unwrap();
+            if let Err(e) = db::node_report(&h.db, &nid, &serving, &text).await {
+                eprintln!("node {nid}: report not saved: {e}");
+            }
+            tokio::time::sleep(SAVE_EVERY).await;
+        }
+        std::future::pending().await
+    };
+    let why = tokio::select! { why = read => why, why = watch => why, why = save => why };
     send.abort();
     h.nodes.lock().unwrap().remove(&nid);
     // dropping the senders makes waiting callers retry on another node
@@ -224,30 +304,35 @@ pub struct Served {
     pub payout: String,
 }
 
-type Pick = Result<(Served, mpsc::UnboundedSender<ToNode>), (StatusCode, &'static str)>;
+type Pick = Result<(Served, mpsc::UnboundedSender<ToNode>), String>;
 
-/// Least-loaded node serving `model`, round-robin among ties; marks a slot busy.
-pub fn pick(h: &Hub, model: &str, tried: &[String]) -> Pick {
+/// Least-loaded node that serves `model` and takes calls of `tokens`, round-robin among ties; marks a
+/// slot busy. `home`, the node that has this conversation loaded, goes first if it has a free slot.
+/// The error is a 503.
+pub fn pick(h: &Hub, model: &str, tokens: u64, home: Option<&str>, tried: &[String]) -> Pick {
     let mut nodes = h.nodes.lock().unwrap();
-    let mut c: Vec<String> = nodes
-        .iter()
-        .filter(|(id, n)| !tried.contains(id) && n.serves(model))
-        .map(|(id, _)| id.clone())
+    let serving = nodes.iter().filter(|(id, _)| !tried.contains(id));
+    let serving: Vec<_> = serving
+        .filter_map(|(id, n)| Some((id, n.serves(model)?)))
         .collect();
-    if c.is_empty() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no node available for this model",
+    let Some(longest) = serving.iter().map(|(_, context)| *context).max() else {
+        return Err("no node available for this model".into());
+    };
+    if longest < tokens {
+        return Err(format!(
+            "too long for the nodes online now: this call needs {tokens} tokens, prompt and answer together, and they take up to {longest}"
         ));
     }
+    let fits = serving.iter().filter(|(_, context)| *context >= tokens);
+    let mut c: Vec<String> = fits.map(|(id, _)| (*id).clone()).collect();
     c.sort();
     let off = h.rr.fetch_add(1, Relaxed) % c.len();
     c.rotate_left(off);
     let id = c
         .into_iter()
         .filter(|id| nodes[id].inflight < nodes[id].capacity)
-        .min_by_key(|id| nodes[id].inflight)
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "all nodes busy"))?;
+        .min_by_key(|id| (home != Some(&nodes[id].id), nodes[id].inflight))
+        .ok_or("all nodes busy")?;
     let n = nodes.get_mut(&id).unwrap();
     n.inflight += 1;
     let served = Served {
@@ -291,8 +376,13 @@ mod tests {
         h.nodes.lock().unwrap().insert(
             id.into(),
             Node {
-                models: model.split(',').map(String::from).collect(),
-                id: String::new(),
+                // "m:9" serves m with a context of 9
+                models: model
+                    .split(',')
+                    .map(|m| m.split_once(':').unwrap_or((m, "4096")))
+                    .map(|(m, context)| (m.into(), context.parse().unwrap()))
+                    .collect(),
+                id: format!("token-{id}"),
                 owner: String::new(),
                 payout: String::new(),
                 capacity,
@@ -308,7 +398,7 @@ mod tests {
         add(&h, "a", "m", 4, 2);
         add(&h, "b", "m", 4, 0);
         for _ in 0..3 {
-            let (s, _) = pick(&h, "m", &[]).unwrap();
+            let (s, _) = pick(&h, "m", 100, None, &[]).unwrap();
             assert_eq!(s.node, "b");
             h.nodes.lock().unwrap().get_mut("b").unwrap().inflight = 0;
         }
@@ -321,7 +411,7 @@ mod tests {
         add(&h, "b", "m", 100, 0);
         let mut seen = HashSet::new();
         for _ in 0..4 {
-            let id = pick(&h, "m", &[]).unwrap().0.node;
+            let id = pick(&h, "m", 100, None, &[]).unwrap().0.node;
             h.nodes.lock().unwrap().get_mut(&id).unwrap().inflight = 0;
             seen.insert(id);
         }
@@ -334,20 +424,64 @@ mod tests {
         add(&h, "full", "m", 1, 1);
         add(&h, "other", "x", 1, 0);
         add(&h, "ok", "x,m", 1, 0); // serves two models
-        assert_eq!(pick(&h, "m", &[]).unwrap().0.node, "ok");
+        assert_eq!(pick(&h, "m", 100, None, &[]).unwrap().0.node, "ok");
         // "ok" is now busy and the rest don't qualify
-        assert_eq!(pick(&h, "m", &[]).err().unwrap().1, "all nodes busy");
         assert_eq!(
-            pick(&h, "m", &["ok".into(), "full".into()])
+            pick(&h, "m", 100, None, &[]).err().unwrap(),
+            "all nodes busy"
+        );
+        assert_eq!(
+            pick(&h, "m", 100, None, &["ok".into(), "full".into()])
                 .err()
-                .unwrap()
-                .1,
+                .unwrap(),
             "no node available for this model"
         );
-        assert_eq!(
-            pick(&h, "nope", &[]).err().unwrap().0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert!(pick(&h, "nope", 100, None, &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn long_calls_go_only_to_nodes_that_take_them() {
+        let h = hub();
+        add(&h, "small", "m:1000", 9, 0);
+        add(&h, "big", "m:9000", 1, 0);
+        let node = |tokens| pick(&h, "m", tokens, None, &[]).map(|(s, _)| s.node);
+        let e = node(9001).err().unwrap();
+        assert!(e.contains("too long") && e.contains("9001") && e.contains("9000"));
+        assert_eq!(node(9000).unwrap(), "big");
+        assert_eq!(node(1001).err().unwrap(), "all nodes busy");
+        assert_eq!(node(1000).unwrap(), "small");
+    }
+
+    #[tokio::test]
+    async fn a_conversation_goes_back_to_the_node_that_has_it() {
+        let h = hub();
+        add(&h, "a", "m", 2, 0);
+        add(&h, "b", "m", 2, 1);
+        let node = || pick(&h, "m", 100, Some("token-b"), &[]).unwrap().0.node;
+        assert_eq!(node(), "b", "though it is the busier one");
+        assert_eq!(node(), "a", "b has no free slot left");
+    }
+
+    #[tokio::test]
+    async fn only_picked_and_ready_models_get_calls() {
+        let r: Report = serde_json::from_value(serde_json::json!({"report": [
+            {"id": "a", "state": "ready", "context": 7},
+            {"id": "b", "state": "ready", "context": 7},
+            {"id": "c", "state": "downloading", "percent": 5, "context": 7},
+            {"id": "d", "state": "ready"}]}))
+        .unwrap();
+        let file = |id: &str| ModelFile {
+            id: id.into(),
+            url: String::new(),
+            sha256: String::new(),
+            size: 1,
+            context: 9,
+            memory: 2,
+        };
+        let wanted = ["a", "c", "d"].map(file);
+        assert_eq!(ready(&r, &wanted), [("a".to_string(), 7)]);
+        // the hub's catalog is empty, so nothing the node names is known
+        assert!(checked(&hub().cfg, r).report.is_empty());
     }
 
     /// `JETT_MODELS_DIR=models cargo test country -- --ignored`, with country.mmdb from the Dockerfile there.

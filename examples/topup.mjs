@@ -15,6 +15,7 @@ if (!STELLAR_SECRET || !JETT_URL || !JETT_NETWORK || !JETT_API_KEY || !/^[1-9]\d
 
 const pay = wrapFetchWithPaymentFromConfig(fetch, {
   schemes: [{ network: JETT_NETWORK, client: new ExactStellarScheme(createEd25519Signer(STELLAR_SECRET, JETT_NETWORK)) }],
+  spendControls: { maxAmountPerPayment: String(Number(amount) / 1e7) }, // the library's own limit is $1
 });
 const res = await pay(`${JETT_URL.replace(/\/$/, "")}/v1/credits/topup`, {
   method: "POST",

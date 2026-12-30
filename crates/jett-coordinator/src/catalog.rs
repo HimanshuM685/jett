@@ -1,6 +1,6 @@
 //! The models this coordinator sells, from `models.json`, each with its own price and tokenizer.
 //! Adding a model is adding an entry there; nothing about models is written in the code.
-use crate::{hex, Sha256};
+use crate::{hex, proto::ModelFile, Sha256};
 use serde::Deserialize;
 use sha2::Digest;
 use std::{fs, path::Path};
@@ -12,10 +12,21 @@ struct File {
 }
 
 #[derive(Deserialize)]
+struct Gguf {
+    url: String,
+    sha256: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
 struct Entry {
     id: String,
     tokenizer: File,
+    /// The model itself, which nodes download.
+    gguf: Gguf,
     context: u64,
+    /// Bytes of memory a node needs for one call of `context` tokens.
+    memory: u64,
     max_output_tokens: u64,
     price_per_1k_tokens: u64,
 }
@@ -27,6 +38,8 @@ pub struct Model {
     pub max_output_tokens: u64,
     /// Asset base units per 1000 reserved tokens.
     pub price_per_1k: u64,
+    /// What a node is told when its owner picks this model.
+    pub file: ModelFile,
     tokenizer: Tokenizer,
 }
 
@@ -85,12 +98,28 @@ impl Catalog {
                     "model {id}: needs a price above 0 and max_output_tokens between 1 and context"
                 ));
             }
+            // nodes refuse anything else, so say it here and not on every contributor's computer
+            let sha_ok = crate::unhex32(&e.gguf.sha256).is_some();
+            let from_hf = e.gguf.url.starts_with("https://huggingface.co/");
+            if !sha_ok || !from_hf || e.gguf.size == 0 || e.memory <= e.gguf.size {
+                return Err(format!(
+                    "model {id}: gguf needs a https://huggingface.co/ url, a sha256 and a size, and memory must be above the size"
+                ));
+            }
             let raw = read_tokenizer(&id)?;
             if hex(&Sha256::digest(&raw)) != e.tokenizer.sha256 {
                 return Err(format!("model {id}: tokenizer does not match its sha256"));
             }
             let tokenizer = tokenizers::from_bytes(&raw).map_err(|e| format!("model {id}: {e}"))?;
             models.push(Model {
+                file: ModelFile {
+                    id: id.clone(),
+                    url: e.gguf.url,
+                    sha256: e.gguf.sha256,
+                    size: e.gguf.size,
+                    context: e.context,
+                    memory: e.memory,
+                },
                 id,
                 context: e.context,
                 max_output_tokens: e.max_output_tokens,

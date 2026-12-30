@@ -1,10 +1,11 @@
 "use client";
-import { useEffect, useState, useTransition } from "react";
+import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import * as freighter from "@stellar/freighter-api";
 import { wrapFetchWithPaymentFromConfig } from "@x402/fetch";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
 import { authClient } from "@/lib/auth-client";
+import { units } from "@/lib/config";
 import type { Result } from "./actions";
 
 function Problem({ r }: { r: Result | null }) {
@@ -205,65 +206,6 @@ export function NewSecret({ create, what }: { create: (label: string) => Promise
   );
 }
 
-/** Makes a node token, shows the commands that use it once, and waits for the computer to connect. */
-export function AddContributor({ create, coordinator, online }: {
-  create: (label: string) => Promise<Result>;
-  coordinator: string;
-  /** The first characters of each connected node's token. */
-  online: string[];
-}) {
-  const router = useRouter();
-  const [label, setLabel] = useState("");
-  const [r, setR] = useState<Result | null>(null);
-  const [pending, start] = useTransition();
-  const token = r?.ok ? r.value : undefined;
-  const connected = token !== undefined && online.some((prefix) => token.startsWith(prefix));
-  const waiting = token !== undefined && !connected;
-
-  useEffect(() => {
-    if (!waiting) return;
-    const t = setInterval(() => router.refresh(), 5000);
-    return () => clearInterval(t);
-  }, [waiting, router]);
-
-  return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <form
-        className="flex flex-wrap gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          start(async () => {
-            setR(await create(label));
-            setLabel("");
-          });
-        }}
-      >
-        <input className="field w-64 max-w-full" placeholder="Name this computer (optional)" aria-label="Name for this computer" value={label} onChange={(e) => setLabel(e.target.value)} />
-        <button className={token ? "btn-quiet" : "btn"} disabled={pending}>{pending ? "Adding…" : token ? "Add another" : "Add contributor"}</button>
-      </form>
-      <Problem r={r} />
-      {token && (
-        <>
-          <p>Copy this into a terminal on that computer. It holds a secret token that we only show once.</p>
-          <Code>{`git clone https://github.com/HimanshuM685/jett-node && cd jett-node
-cat > .env <<'END'
-JETT_COORDINATOR=${coordinator}
-JETT_NODE_TOKEN=${token}
-END
-chmod 600 .env
-docker compose up -d --build`}</Code>
-          <p role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span className={connected ? "status on" : "status"}>{connected ? "Online" : "Waiting for it to connect"}</span>
-            <span className="small muted">
-              {connected ? "Your computer is answering calls. You can close this page." : "The first start downloads about 3 GB, so it can take a while. You can close this page once you've copied the commands."}
-            </span>
-          </p>
-        </>
-      )}
-    </div>
-  );
-}
-
 export function ActionButton({ run, label, confirm }: { run: () => Promise<Result>; label: string; confirm?: string }) {
   const [r, setR] = useState<Result | null>(null);
   const [pending, start] = useTransition();
@@ -314,7 +256,7 @@ export function AmountForm({
         )}
         <input className="field w-32" inputMode="decimal" placeholder="Amount" aria-label="Amount in USDC" value={amount} onChange={(e) => setAmount(e.target.value)} />
         {max && (
-          <button type="button" className="small text-muted underline" onClick={() => setAmount(max)}>All of it</button>
+          <button type="button" className="small text-muted underline" onClick={() => setAmount(max)}>Use all</button>
         )}
         <button className="btn" disabled={pending}>{pending ? busyLabel : label}</button>
       </div>
@@ -329,12 +271,13 @@ export function AmountForm({
   );
 }
 
-/** Pays for credit with x402 from the user's own Freighter wallet. */
+/** Pays for credit with x402 from the user's own Freighter wallet. Jett doesn't remember the wallet. */
 export function FreighterTopUp({ network, passphrase, explorer }: { network: string; passphrase: string; explorer: string }) {
   const router = useRouter();
   const [amount, setAmount] = useState("1");
   const [status, setStatus] = useState<{ ok: boolean; text: string; tx?: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [missing, setMissing] = useState(false);
   return (
     <form
       className="flex flex-col gap-2"
@@ -342,7 +285,9 @@ export function FreighterTopUp({ network, passphrase, explorer }: { network: str
         e.preventDefault();
         setBusy(true);
         setStatus(null);
+        setMissing(false);
         try {
+          if (!(await freighter.isConnected()).isConnected) return setMissing(true);
           const base = Math.round(Number(amount) * 1e7);
           if (!(base >= 100_000)) throw new Error("The smallest top-up is 0.01 USDC."); // MIN_PAYMENT in x402.rs
           const address = await connectFreighter(passphrase);
@@ -356,6 +301,7 @@ export function FreighterTopUp({ network, passphrase, explorer }: { network: str
           };
           const pay = wrapFetchWithPaymentFromConfig(fetch, {
             schemes: [{ network: network as `${string}:${string}`, client: new ExactStellarScheme(signer) }],
+            spendControls: { maxAmountPerPayment: units(base) }, // never more than was typed; the library's own limit is $1
           });
           setStatus({ ok: true, text: "Approve the payment in Freighter…" });
           const res = await pay("/api/topup", {
@@ -368,7 +314,8 @@ export function FreighterTopUp({ network, passphrase, explorer }: { network: str
           setStatus({ ok: true, text: "Credit added.", tx: body.x402_tx });
           router.refresh();
         } catch (err) {
-          setStatus({ ok: false, text: (err as Error).message });
+          const why = (err as Error).message;
+          setStatus({ ok: false, text: /insufficient balance/i.test(why) ? "Your wallet doesn't hold that much USDC." : why });
         } finally {
           setBusy(false);
         }
@@ -376,8 +323,13 @@ export function FreighterTopUp({ network, passphrase, explorer }: { network: str
     >
       <div className="flex flex-wrap items-center gap-2">
         <input className="field w-32" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} aria-label="Amount in USDC" />
-        <button className="btn" disabled={busy}>{busy ? "Paying…" : "Add credit with Freighter"}</button>
+        <button className="btn" disabled={busy}>{busy ? "Paying…" : "Pay with Freighter"}</button>
       </div>
+      {missing && (
+        <p role="alert" className="small">
+          Don&apos;t have Freighter? <a className="link" href="https://www.freighter.app" target="_blank" rel="noreferrer">Get it</a>, then try again.
+        </p>
+      )}
       {status && (
         <p role={status.ok ? "status" : "alert"} className={status.ok ? "small" : "error"}>
           {status.text}{" "}

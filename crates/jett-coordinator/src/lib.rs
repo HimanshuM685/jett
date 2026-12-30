@@ -11,7 +11,7 @@ pub mod proto;
 pub mod x402;
 
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -37,6 +37,9 @@ use x402::PaymentKey;
 
 /// How many nodes a call is sent to before it fails.
 const MAX_ATTEMPTS: usize = 3;
+/// Largest request. A prompt of 500,000 tokens is 2 to 3 MB of English and more in other scripts.
+/// NGINX has the same limit (deploy/nginx.conf).
+const MAX_BODY_BYTES: usize = 8 << 20;
 
 const TESTNET: &str = "stellar:testnet";
 /// USDC's own address on testnet, which x402 payment terms name.
@@ -180,6 +183,9 @@ pub struct Hub {
     /// ponytail: grows with paid requests; prune by expiry (maxTimeoutSeconds) if it matters.
     used_payments: Mutex<HashSet<PaymentKey>>,
     rr: AtomicUsize,
+    /// Which node (token id) answered a conversation last. It still has it loaded, so it reads only
+    /// what's new. ponytail: in memory, and emptied when it gets big.
+    homes: Mutex<HashMap<String, String>>,
     db: PgPool,
 }
 pub type S = Arc<Hub>;
@@ -197,6 +203,7 @@ impl Hub {
             pending: Default::default(),
             used_payments: Default::default(),
             rr: Default::default(),
+            homes: Default::default(),
         }))
     }
     /// Bring the database schema up to date. The pool connects on first use.
@@ -206,11 +213,7 @@ impl Hub {
     /// Give back credit whose call can no longer finish: this process died, or a refund failed.
     /// Returns how many accounts got credit back.
     pub async fn refund_lost_holds(&self) -> Result<u64, String> {
-        let job = self.cfg.job_timeout.as_secs().max(1);
-        let age = job
-            .saturating_mul(MAX_ATTEMPTS as u64)
-            .saturating_add(x402::SETTLE_MARGIN_SECS);
-        db::refund_older_than(&self.db, age)
+        db::refund_expired(&self.db)
             .await
             .map_err(|e| e.to_string())
     }
@@ -230,6 +233,7 @@ pub fn router(h: S) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/credits", get(credits::credits))
         .route("/v1/credits/topup", post(credits::topup))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(h)
 }
 
@@ -249,7 +253,8 @@ async fn pubkey(State(h): State<S>) -> String {
 /// What can be bought, at what price, and whether a node is serving it right now.
 async fn models(State(h): State<S>) -> Response {
     let nodes = h.nodes.lock().unwrap();
-    let serving = |id: &str| nodes.values().filter(|n| n.serves(id)).count();
+    let serving = |id: &str| nodes.values().filter(|n| n.serves(id).is_some()).count();
+    let longest = |id: &str| nodes.values().filter_map(|n| n.serves(id)).max();
     let data: Vec<Value> = h
         .cfg
         .catalog
@@ -261,6 +266,9 @@ async fn models(State(h): State<S>) -> Response {
                 "pricing": {"per_1k_tokens": m.price_per_1k.to_string(),
                             "asset": h.cfg.pay.asset, "network": h.cfg.pay.network},
                 "nodes": serving(&m.id),
+                // the longest call a node that is online now can take
+                "context_online": longest(&m.id).unwrap_or(0),
+                "download_bytes": m.file.size, "memory_bytes": m.file.memory,
             })
         })
         .collect();

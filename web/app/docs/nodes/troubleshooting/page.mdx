@@ -2,21 +2,30 @@ export const metadata = { title: "Troubleshooting" };
 
 # Troubleshooting
 
-In the `jett-node` folder, run `docker compose ps -a` to see what's running, and
-`docker compose logs --tail 30` to see why something isn't.
+[Contributing](/contribute) shows what each model is doing and why one failed. If the computer itself
+doesn't show as online, run `docker compose logs --tail 30 node` in its `jett-node` folder.
+
+## On the page
+
+| What it says | What to do |
+|---|---|
+| Telling the computer | Wait about 20 seconds. |
+| Older version | Run `git pull && ./start.sh` in the `jett-node` folder. |
+| The program that runs the models isn't answering | Run `./start.sh`. If it stays, look in `models/llama.log`, or `docker compose logs llama` if Docker brought llama.cpp. |
+| Not enough memory | Pick a smaller model, close other programs, or give Docker more memory in its settings. |
+| It couldn't be loaded | The same. Memory was free when it started and wasn't any more. |
+| The disk is too full | Free up what it says. It tries again within ten minutes. |
+| The download stopped | Nothing. It goes on from where it stopped. |
+
+## In the terminal
 
 | What you see | What to do |
 |---|---|
-| `set it in .env` | The `.env` file is missing or a line in it is blank. Copy the commands from [Add contributor](/contribute) again. |
+| `There's no .env here` or `set it in .env` | The `.env` file is missing or a line in it is blank. Remove the computer on [Contributing](/contribute), add it again and copy the commands. |
 | `coordinator refused the node: HTTP 401` | The token is wrong or was removed. Add the computer again. |
 | `coordinator refused the node: HTTP 403` | Your account's wallet isn't ready. Open the [dashboard](/dashboard) and click **Try again** under Wallet. |
-| `coordinator closed the connection` | Jett doesn't sell the models you offer. Compare `JETT_MODELS` with [Models](/models). |
-| `JETT_MODELS names ...` | A model name in `.env` is misspelled. The message lists the right ones. |
-| `wrong SHA-256` | A download broke and was removed. Run `docker compose up -d` to try again. |
-| `does not match models.json` | An old or damaged model file. Delete the file it names from `models/`, then `docker compose up -d`. |
 | `disconnected` again and again | Jett is down, or `JETT_COORDINATOR` is missing `/node` at the end. It keeps trying. |
 | `nothing heard for a minute` | The network dropped or the computer slept. It reconnects by itself. |
-| `llama` keeps restarting | Not enough memory. Offer one model with `JETT_MODELS`, or give Docker more memory in its settings. |
 
 ## It's online but earns nothing
 

@@ -113,11 +113,11 @@ git pull && docker compose up -d --build
 
 `docker compose ps` says whether it's healthy, and `docker compose logs -f` shows what it's doing. The database tables are created and updated when it starts. To put it on a public server with HTTPS, follow [docs/DEPLOY.md](docs/DEPLOY.md).
 
-Models run on contributors' computers, so add at least one, which can be this one: open **Contributors**, click **Add contributor**, and paste the commands it gives you. [jett-node](https://github.com/HimanshuM685/jett-node) has the details.
+Models run on contributors' computers, so add at least one, which can be this one: open **Dashboard**, then **Contributing**, add a computer, and paste the commands it gives you. You pick its models there too, and it downloads and runs them by itself. [jett-node](https://github.com/HimanshuM685/jett-node) has the details.
 
 ## Chat
 
-Type a question on the front page. It opens in **Chat**, where past conversations are kept. You need to be signed in and have credit; each answer shows what it cost. Behind it is the same call as in the API, made by the web app for the signed-in user, so the browser never holds a key.
+Type a question on the front page. It opens in **Chat**, where past conversations are kept. You need to be signed in and have credit; each answer shows what it cost, and a long chat shows what the next message will cost. Behind it is the same call as in the API, made by the web app for the signed-in user, so the browser never holds a key.
 
 ## Use the API
 
@@ -137,13 +137,17 @@ Everything else is in [docs/API.md](docs/API.md): top-ups, balances, receipts, e
 
 ## Models, prices and what a node earns
 
-The coordinator only sells what's listed in [`models.json`](models.json). Each entry has a price, limits and a tokenizer, which is pinned to an exact version and checked against its SHA-256. To add a model, add an entry and run `docker compose up -d --build`. Nodes get the model itself from the [`models.json` in jett-node](https://github.com/HimanshuM685/jett-node/blob/main/models.json), so add it there too, with the same `id` and `context`.
+The coordinator only sells what's listed in [`models.json`](models.json). Each entry has a price, limits and a tokenizer, which is pinned to an exact version and checked against its SHA-256. It also says where nodes download the model (`gguf`, on huggingface.co only) and how much `memory` one call of the full `context` takes. To add a model, add an entry and run `docker compose up -d --build`. It then shows up as a switch on every contributor's page, and nodes need no update.
 
-| Model | Download size (Q4_K_M) | Licence | Price, USDC per 1M tokens | A busy node earns per hour |
-|---|---|---|---|---|
-| `qwen2.5-1.5b-instruct` | 1.1 GB | Apache 2.0 | 0.10 | 0.016 USDC |
-| `smollm2-1.7b-instruct` | 1.1 GB | Apache 2.0 | 0.10 | 0.015 USDC |
-| `llama-3.2-1b-instruct` | 0.8 GB | Llama 3.2 Community | 0.10 | 0.020 USDC |
+| Model | Download size (Q4_K_M) | Context | Licence | Price, USDC per 1M tokens | A busy node earns per hour |
+|---|---|---|---|---|---|
+| `spark-x2.5-1.7b` | 1.1 GB | 500,000 | Apache 2.0 | 0.10 | @S1@ |
+| `spark-x2.5-4b` | 2.6 GB | 500,000 | Apache 2.0 | 0.10 | @S4@ |
+| `qwen2.5-1.5b-instruct` | 1.1 GB | 32,768 | Apache 2.0 | 0.10 | 0.016 USDC |
+| `smollm2-1.7b-instruct` | 1.1 GB | 8,192 | Apache 2.0 | 0.10 | 0.015 USDC |
+| `llama-3.2-1b-instruct` | 0.8 GB | 131,072 | Llama 3.2 Community | 0.10 | 0.020 USDC |
+
+A node only takes calls it can handle: it works out from its memory how long a call fits, and with a graphics chip it times itself to see how long a call it can read before the coordinator gives up. Without one it stops at 32,768 tokens. `GET /v1/models` says in `context_online` how long a call the nodes online now take.
 
 In `models.json`, prices are written in USDC's smallest unit per 1,000 tokens. USDC has 7 decimal places, so `1000` there means 0.0001 USDC per 1,000 tokens, or 0.10 per million.
 
@@ -160,7 +164,7 @@ The earnings column is honest arithmetic. It's the speed we measured on an Apple
 | `JETT_NODE_SHARE` | `80` | Percent of each call's charge that goes to the node. Jett keeps the rest. |
 | `JETT_PAYOUT_MIN` | `1000000` | Pay a contributor once they're owed this much, in USDC's smallest unit (0.1 USDC). |
 | `JETT_PUBLIC_URL` | `http://127.0.0.1:8787` | The coordinator's address as callers and nodes see it. On a server behind NGINX, set it to `https://` plus your domain. |
-| `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. A call paid without an account gets 180 seconds in all, whatever this says. |
+| `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. Long prompts get a second more for every 50 tokens. A call paid without an account gets 180 seconds in all, whatever this says. |
 | `JETT_WEB_PORT`, `JETT_API_PORT` | `3000`, `8787` | The ports on this machine, if those are taken. |
 
 A node's own settings are in the [jett-node README](https://github.com/HimanshuM685/jett-node#settings).
@@ -209,7 +213,7 @@ The tests use a fake facilitator, a fake Stellar network and fake nodes, all def
 
 To run the coordinator or the web app outside Docker while you work on them, fetch the tokenizers once with `./scripts/fetch-tokenizers.sh` (it needs `curl` and `jq`), set the same `JETT_INTERNAL_TOKEN` for both, then use `cargo run` here and `node --env-file=../.env node_modules/.bin/next dev` in `web/`.
 
-To check every model through a real node, clone jett-node next to this repository, run `cargo build` and `./scripts/llama.sh` there (it needs `llama-server`), then run this here:
+To check every model through a real node, clone jett-node next to this repository, run `cargo build` and `LLAMA_PORT=8080 ./scripts/llama.sh` there (it needs `llama-server`), then run this here. It downloads the models you don't have yet, about 7 GB for all of them:
 
 ```bash
 JETT_LOCAL=http://127.0.0.1:8080 cargo test real_models -- --ignored --nocapture

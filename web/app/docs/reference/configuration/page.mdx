@@ -23,7 +23,7 @@ For people running their own Jett. A contributor's settings are in [Add your com
 | `JETT_PUBLIC_URL` | `http://127.0.0.1:8787` | The address callers and nodes use. Set it to `https://` and your domain. |
 | `JETT_NODE_SHARE` | `80` | Percent of each call that goes to the node. |
 | `JETT_PAYOUT_MIN` | `1000000` | Pay a node owner once they're owed this much (0.1 USDC). |
-| `JETT_JOB_TIMEOUT_SECS` | `120` | How long a node gets before the call goes to another. |
+| `JETT_JOB_TIMEOUT_SECS` | `120` | How long a node gets before the call goes to another. Long prompts get a second more for every 50 tokens. |
 | `JETT_NETWORK` | `stellar:testnet` | The Stellar network. Off testnet, also set `JETT_PAYOUT_ASSET`, `JETT_ASSET`, `STELLAR_HORIZON_URL` and `JETT_COORDINATOR_URL`. |
 
 Payments go through the x402 facilitator at [stellar.007575.xyz](https://stellar.007575.xyz/docs). It

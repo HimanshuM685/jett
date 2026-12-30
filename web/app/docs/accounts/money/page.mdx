@@ -2,13 +2,18 @@ export const metadata = { title: "Top up, withdraw, send" };
 
 # Top up, withdraw, send
 
-Your dashboard has two balances. **Credit** is money inside Jett that pays for API calls. **Wallet** is
+Your dashboard has two balances. **Credit** is money inside Jett that pays for chats and API calls. **Wallet** is
 what's on Stellar, in your account's wallet.
 
 ## Add credit
 
 Moves USDC from your wallet to Jett's treasury, and adds the same amount to your credit. It's an x402
 payment, so it shows on Stellar. The smallest is 0.01 USDC.
+
+- **Signed in with Google:** the money comes from the wallet we hold for you. The dashboard shows how much
+  is in it. To pay from your own wallet once, open **Pay with Freighter instead**. Jett doesn't keep that
+  wallet linked.
+- **Signed in with your wallet:** you approve the payment in Freighter.
 
 ## Withdraw credit
 

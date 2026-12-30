@@ -114,7 +114,7 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo certbot --nginx -d jett.example.com
 ```
 
-certbot gets the certificate, adds the HTTPS part to the config and renews it on its own. You do this once: updating Jett never touches NGINX.
+certbot gets the certificate, adds the HTTPS part to the config and renews it on its own. You do this once: updating Jett never touches NGINX (the update row under [Operations](#operations) says what to do when this file changes).
 
 **If your domain goes through Cloudflare's proxy** (the orange cloud), NGINX sees Cloudflare's address instead of the visitor's, and every contributor gets the wrong country. Tell NGINX to trust the visitor address Cloudflare sends, with a `set_real_ip_from` line for each range on [cloudflare.com/ips](https://www.cloudflare.com/ips/) and `real_ip_header CF-Connecting-IP;` in the `server` block.
 
@@ -132,9 +132,9 @@ Open `https://jett.example.com`, sign in with Google or Freighter, and check the
 
 ## 10. Add a contributor
 
-Open **Contributors** on your site, click **Add contributor**, and paste the commands it gives you into a terminal on any computer with Docker. The page turns to **Online** when it connects. The guide for contributors is at `/docs/nodes` on your site, and the code is in [jett-node](https://github.com/HimanshuM685/jett-node).
+Open **Dashboard**, then **Contributing** on your site. Add a computer, pick its models, and paste the commands it gives you into a terminal on any computer with Docker. The page says **Connected** when it connects, and shows each model until it's **Ready**. The guide for contributors is at `/docs/nodes` on your site, and the code is in [jett-node](https://github.com/HimanshuM685/jett-node).
 
-It can also run on this same server if there's room: about 3 GB of disk and 6 GB of free memory for all three models.
+It can also run on this same server if there's room: 1 GB of disk and 4 GB of free memory for one small model.
 
 Then repeat the chat request from step 9 with an API key. A 200 response with a `jett_receipt` means the whole path works.
 
@@ -148,11 +148,11 @@ See [API.md](API.md#receipt). The key to check against is whatever `GET /pubkey`
 |---|---|
 | Logs | `docker compose logs -f app` |
 | Restart | `docker compose restart app` (node list and replay guard reset; the database still refuses a transaction that was already used) |
-| Update | `git pull && docker compose up -d --build`. Nodes reconnect on their own. If jett-node changed too, update this server first |
+| Update | `git pull && docker compose up -d --build`. Nodes reconnect on their own. If jett-node changed too, update this server first. If `deploy/nginx.conf` changed, copy the change to `/etc/nginx/sites-available/jett` by hand (certbot added lines to it), then `sudo nginx -t && sudo systemctl reload nginx` |
 | Stop | `docker compose down` (keeps certificates; data is in Neon) |
 | Pay nodes | Automatic every 5 minutes when `JETT_TREASURY_SECRET` is set. Otherwise, from a machine with the treasury's Stellar identity and a clone with `.env`: `cd web && npm ci && STELLAR_SECRET="$(stellar keys secret jett-admin)" npm run payout -- --dry-run`, then without `--dry-run`. Safe to rerun at any time. |
 | Credit a top-up stuck at 424 | Find `TOP-UP OUTCOME UNKNOWN` in the `app` log, check the hash on stellar.expert, and if it landed insert it into `topups` and add it to `accounts.balance` in one transaction. |
-| Change prices or add a model | edit `models.json`, then `docker compose up -d --build`. Nodes need a new model in jett-node's `models.json` too, with the same `id` and `context` |
+| Change prices or add a model | edit `models.json`, then `docker compose up -d --build`. A new model shows up on every contributor's page as a switch. Measure its `memory` first: load it in `llama-server` with the full `context` |
 | Change payment account | edit `JETT_PAY_TO` in `.env`, then `docker compose up -d` |
 | Revoke a node or API key | the owner does it on their page. A key stops at once; a node is disconnected within a minute |
 | Rotate signing key | change `JETT_SIGNING_KEY`; receipts issued under the old key verify only against the old public key, so record it first |

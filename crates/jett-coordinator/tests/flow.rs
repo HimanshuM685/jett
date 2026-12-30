@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use jett_coordinator::{
     catalog::Catalog,
     db::secret_hash,
-    proto::{Hello, JobResult, ToNode},
+    proto::{Hello, JobResult, ModelFile, ToNode},
     router, Config, Hub, PayCfg, S,
 };
 use serde_json::{json, Value};
@@ -45,7 +45,8 @@ const TOKENIZER: &[u8] = include_bytes!("fixtures/byte.tokenizer.json");
 
 fn model(id: &str, price: u64) -> Value {
     let sha = jett_coordinator::hex(&Sha256::digest(TOKENIZER));
-    json!({"id": id, "tokenizer": {"sha256": sha}, "context": 4096,
+    json!({"id": id, "tokenizer": {"sha256": sha}, "context": 4096, "memory": 200,
+           "gguf": {"url": format!("https://huggingface.co/{id}"), "sha256": "00".repeat(32), "size": 100},
            "max_output_tokens": 2048, "price_per_1k_tokens": price})
 }
 
@@ -254,6 +255,7 @@ async fn fake_node(e: &Env, model: &str, mode: Mode) -> Counters {
         serde_json::to_string(&Hello {
             models: model.split(',').map(String::from).collect(),
             capacity: 4,
+            reports: false,
         })
         .unwrap(),
     ))
@@ -305,6 +307,7 @@ async fn fake_node(e: &Env, model: &str, mode: Mode) -> Counters {
                 ToNode::Cancel { .. } => {
                     c2.cancels.fetch_add(1, SeqCst);
                 }
+                ToNode::Models { .. } => panic!("this node is too old for that"),
             }
         }
     });
@@ -837,6 +840,7 @@ async fn caller_cannot_widen_the_work_a_node_does() {
         serde_json::to_string(&Hello {
             models: vec!["m".into()],
             capacity: 1,
+            reports: false,
         })
         .unwrap(),
     ))
@@ -1514,10 +1518,10 @@ async fn credit_held_by_a_crashed_call_is_refunded_once() {
     let e = start(&fu, 2000).await;
     sql(
         &e,
-        "INSERT INTO holds (id, user_id, amount, created_at) VALUES
+        "INSERT INTO holds (id, user_id, amount, expires_at) VALUES
         (gen_random_uuid(), 'buyer', 300, now() - interval '1 hour'),
         (gen_random_uuid(), 'buyer', 40, now() - interval '1 hour'),
-        (gen_random_uuid(), 'buyer', 5, now())",
+        (gen_random_uuid(), 'buyer', 5, now() + interval '1 hour')",
     )
     .await;
     assert_eq!(e.hub.refund_lost_holds().await, Ok(1));
@@ -1544,7 +1548,7 @@ async fn a_call_finishing_after_its_hold_was_refunded_charges_nothing() {
     }
     sql(
         &e,
-        "UPDATE holds SET created_at = now() - interval '1 hour'",
+        "UPDATE holds SET expires_at = now() - interval '1 hour'",
     )
     .await;
     assert_eq!(e.hub.refund_lost_holds().await, Ok(1));
@@ -1836,11 +1840,235 @@ async fn bad_model_or_oversized_prompt_is_refused_before_payment() {
     assert_eq!(fac.verify.load(SeqCst), 0);
 }
 
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// A node that runs what its owner picked, connected with `token`. It answers nothing by itself.
+async fn reporting_node(e: &Env, token: &str) -> Ws {
+    let mut req = format!("ws://{}/node", e.addr)
+        .into_client_request()
+        .unwrap();
+    let auth = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+    req.headers_mut().insert("authorization", auth);
+    let (mut ws, _) = connect_async(req).await.unwrap();
+    let hello = json!({"models": ["m"], "capacity": 1, "reports": true});
+    ws.send(Message::text(hello.to_string())).await.unwrap();
+    ws
+}
+
+/// The next message that isn't a ping.
+async fn told(ws: &mut Ws) -> ToNode {
+    let next = async {
+        loop {
+            if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
+                return serde_json::from_str(t.as_str()).unwrap();
+            }
+        }
+    };
+    let next = tokio::time::timeout(Duration::from_secs(5), next).await;
+    next.expect("nothing sent to the node")
+}
+
+async fn told_models(ws: &mut Ws) -> Vec<ModelFile> {
+    match told(ws).await {
+        ToNode::Models { models } => models,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Wait until GET /v1/models shows (nodes, longest call) for a model.
+async fn wait_for_model(e: &Env, id: &str, want: (u64, u64)) {
+    let mut got = (0, 0);
+    for _ in 0..100 {
+        let r = e.http.get(format!("http://{}/v1/models", e.addr));
+        let list: Value = r.send().await.unwrap().json().await.unwrap();
+        let all = list["data"].as_array().unwrap();
+        let m = all.iter().find(|m| m["id"] == id).unwrap();
+        let n = |k: &str| m[k].as_u64().unwrap();
+        got = (n("nodes"), n("context_online"));
+        if got == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("{id} is {got:?}, want {want:?}");
+}
+
+#[tokio::test]
+async fn a_node_runs_the_models_its_owner_picks() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    sql(&e, "UPDATE accounts SET balance = 1000000").await;
+    sql(&e, "UPDATE node_tokens SET models = '{m,gone}'").await;
+    let mut ws = reporting_node(&e, TOKEN).await;
+    let files = told_models(&mut ws).await;
+    let ids: Vec<_> = files.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids, ["m"], "a model Jett stopped selling is left out");
+    assert_eq!((files[0].size, files[0].context), (100, 4096));
+    assert_eq!(files[0].url, "https://huggingface.co/m");
+
+    // what it said in Hello doesn't count, nor does a model that is still on its way
+    assert_eq!(credit_call(&e, KEY, &chat_body()).await.status(), 503);
+    let say = |r: Value| Message::text(json!({ "report": r }).to_string());
+    let loading = json!([{"id": "m", "state": "downloading", "percent": 40}]);
+    ws.send(say(loading)).await.unwrap();
+    let saved =
+        "SELECT count(*) FROM node_sessions WHERE report->0->>'percent' = '40' AND models = '{}'";
+    for _ in 0..100 {
+        if count(&e, saved).await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(count(&e, saved).await, 1);
+    wait_for_model(&e, "m", (0, 0)).await;
+
+    // ready, for shorter calls than the model could take; the other one wasn't asked for
+    let ready = json!([{"id": "m", "state": "ready", "context": 2000},
+                       {"id": "m2", "state": "ready", "context": 9000000},
+                       {"id": "nope", "state": "ready", "context": 5}]);
+    ws.send(say(ready.clone())).await.unwrap();
+    wait_for_model(&e, "m", (1, 2000)).await;
+    wait_for_model(&e, "m2", (0, 0)).await;
+    let r = credit_call(
+        &e,
+        KEY,
+        &json!({"model": "m", "max_tokens": 2048, "messages": []}),
+    )
+    .await;
+    assert_eq!(r.status(), 503);
+    assert!(r.text().await.unwrap().contains("too long for the nodes"));
+    for _ in 0..100 {
+        if balance(&e, "buyer").await == 1000000 {
+            break; // the refund runs right after the answer
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(balance(&e, "buyer").await, 1000000);
+
+    // picked on the site: the node hears of it at the next heartbeat, and the old one is off at once
+    sql(&e, "UPDATE node_tokens SET models = '{m2}'").await;
+    let files = told_models(&mut ws).await;
+    assert_eq!(files[0].id, "m2");
+    wait_for_model(&e, "m", (0, 0)).await;
+    wait_for_model(&e, "m2", (1, 4096)).await; // never more than the catalog says
+
+    // nothing picked is fine too
+    sql(&e, "UPDATE node_tokens SET models = '{}'").await;
+    assert!(told_models(&mut ws).await.is_empty());
+    wait_for_model(&e, "m2", (0, 0)).await;
+    assert_eq!(e.hub.node_count(), 1);
+}
+
+#[tokio::test]
+async fn a_conversation_stays_on_its_node() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    sql(&e, "UPDATE accounts SET balance = 1000000").await;
+    let second = secret_hash("jett_nt_second");
+    let add = format!(
+        "INSERT INTO node_tokens (user_id, hash, prefix) VALUES ('owner', '{second}', 'jett_nt')"
+    );
+    sql(&e, &add).await;
+    sql(&e, "UPDATE node_tokens SET models = '{m}'").await;
+    let counts: Vec<Arc<AtomicUsize>> = vec![Default::default(), Default::default()];
+    for (token, jobs) in [TOKEN, "jett_nt_second"].into_iter().zip(&counts) {
+        let mut ws = reporting_node(&e, token).await;
+        told_models(&mut ws).await;
+        let ready = json!({"report": [{"id": "m", "state": "ready", "context": 4096}]});
+        ws.send(Message::text(ready.to_string())).await.unwrap();
+        let jobs = jobs.clone();
+        tokio::spawn(async move {
+            while let ToNode::Job(j) = told(&mut ws).await {
+                jobs.fetch_add(1, SeqCst);
+                let body = json!({"choices": [{"message": {"content": "ok"}}]});
+                let res = json!({"id": j.id, "ok": true, "body": body});
+                ws.send(Message::text(res.to_string())).await.unwrap();
+            }
+        });
+    }
+    wait_for_model(&e, "m", (2, 4096)).await;
+    let mut talk = vec![json!({"role": "user", "content": "first"})];
+    for _ in 0..4 {
+        let body = json!({"model": "m", "max_tokens": 9, "messages": talk});
+        assert_eq!(credit_call(&e, KEY, &body).await.status(), 200);
+        talk.push(json!({"role": "assistant", "content": "ok"}));
+        talk.push(json!({"role": "user", "content": "more"}));
+    }
+    let mut got: Vec<_> = counts.iter().map(|c| c.load(SeqCst)).collect();
+    got.sort();
+    assert_eq!(got, [0, 4]);
+}
+
+#[tokio::test]
+async fn long_prompts_get_more_time_and_need_credit() {
+    let (fu, _) = start_fac().await;
+    let mut long = model("long", 1);
+    long["context"] = json!(100_000);
+    let e = start_with(parse_catalog(json!([long])).unwrap(), &fu, 2000).await;
+    sql(&e, "UPDATE accounts SET balance = 1000000").await;
+    sql(&e, "UPDATE node_tokens SET models = '{long}'").await;
+    // one token per byte: 600 seconds of reading
+    let text = "x".repeat(30_000);
+    let body =
+        json!({"model": "long", "max_tokens": 9, "messages": [{"role": "user", "content": text}]});
+    let r = e.http.post(url(&e)).json(&body).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("too long to pay per call"));
+    let short =
+        json!({"model": "long", "messages": [{"role": "user", "content": "x".repeat(8000)}]});
+    let r = e.http.post(url(&e)).json(&short).send().await.unwrap();
+    assert_eq!(r.status(), 402);
+
+    let mut ws = reporting_node(&e, TOKEN).await;
+    told_models(&mut ws).await;
+    let ready = json!({"report": [{"id": "long", "state": "ready", "context": 100_000}]});
+    ws.send(Message::text(ready.to_string())).await.unwrap();
+    wait_for_model(&e, "long", (1, 100_000)).await;
+    let e = Arc::new(e);
+    let e2 = e.clone();
+    let call = tokio::spawn(async move { credit_call(&e2, KEY, &body).await.status() });
+    let ToNode::Job(j) = told(&mut ws).await else {
+        panic!("not a job")
+    };
+    let secs = j.timeout_secs.unwrap();
+    assert!((600..610).contains(&secs), "{secs}");
+    // 3 x 2 s, 600 s to read, 120 s to spare: the hold outlives the call, and is not refunded before
+    let left = "SELECT extract(epoch FROM expires_at - now())::bigint FROM holds";
+    let left = count(&e, left).await;
+    assert!((720..=727).contains(&left), "{left}");
+    assert_eq!(e.hub.refund_lost_holds().await, Ok(0));
+    let res =
+        json!({"id": j.id, "ok": true, "body": {"choices": [{"message": {"content": "ok"}}]}});
+    ws.send(Message::text(res.to_string())).await.unwrap();
+    assert_eq!(call.await.unwrap(), 200);
+}
+
+#[tokio::test]
+async fn requests_of_several_megabytes_are_taken_but_only_with_credit() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 2000).await;
+    let of = |mb: usize| json!({"model": "m", "messages": [{"role": "user", "content": "x ".repeat(mb << 19)}]});
+    let r = e.http.post(url(&e)).json(&of(2)).send().await.unwrap();
+    assert!(r.text().await.unwrap().contains("too long to pay per call"));
+    let r = credit_call(&e, KEY, &of(3)).await;
+    assert!(r
+        .text()
+        .await
+        .unwrap()
+        .contains("exceeds the model's context"));
+    assert_eq!(credit_call(&e, KEY, &of(9)).await.status(), 413);
+}
+
 #[test]
 fn bad_catalogs_are_refused() {
     assert!(parse_catalog(json!([model("ok", 1)])).is_ok());
     let mut wrong_hash = model("a", 1);
     wrong_hash["tokenizer"]["sha256"] = json!("00");
+    let mut elsewhere = model("a", 1);
+    elsewhere["gguf"]["url"] = json!("https://example.com/a.gguf");
+    let mut no_memory = model("a", 1);
+    no_memory["memory"] = json!(100);
     let mut too_long = model("a", 1);
     too_long["max_output_tokens"] = json!(4096);
     for bad in [
@@ -1850,6 +2078,8 @@ fn bad_catalogs_are_refused() {
         json!([model("a|b", 1)]),
         json!([model("a", 0)]),
         json!([wrong_hash]),
+        json!([elsewhere]),
+        json!([no_memory]),
         json!([too_long]),
     ] {
         assert!(parse_catalog(bad.clone()).is_err(), "{bad}");
@@ -1858,11 +2088,11 @@ fn bad_catalogs_are_refused() {
 
 /// Every model in models.json answers through a real jett-node and llama-server.
 /// Only the facilitator is a stand-in. The node is its own repository, jett-node: clone it next to
-/// this one, run `cargo build` and start the models (scripts/llama.sh) there, then here:
+/// this one, run `cargo build` and `LLAMA_PORT=8080 ./scripts/llama.sh` there, then here:
 ///   JETT_LOCAL=http://127.0.0.1:8080 cargo test real_models -- --ignored --nocapture
-/// JETT_NODE_BIN names the node program if it is somewhere else.
+/// The node downloads what isn't in its models/ folder yet, about 7 GB for all of them.
 #[tokio::test]
-#[ignore = "needs llama-server running with the models from models.json"]
+#[ignore = "needs llama-server, and downloads the models from models.json"]
 async fn real_models() {
     let local = std::env::var("JETT_LOCAL").expect("set JETT_LOCAL");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1870,20 +2100,30 @@ async fn real_models() {
     let catalog = load();
     let (fu, _) = start_fac().await;
     let e = start_with(load(), &fu, 120_000).await;
-    let bin = std::env::var_os("JETT_NODE_BIN")
-        .map_or(root.join("../jett-node/target/debug/jett-node"), Into::into);
+    let home = root.join("../jett-node").canonicalize().unwrap();
+    let bin = home.join("target/debug/jett-node");
     let mut node = std::process::Command::new(&bin)
         .env("JETT_COORDINATOR", format!("ws://{}/node", e.addr))
         .env("JETT_LOCAL", &local)
         .env("JETT_NODE_TOKEN", TOKEN)
-        .env_remove("JETT_MODELS")
+        .current_dir(home) // its models/ folder is the one llama.sh uses
         .spawn()
         .unwrap_or_else(|e| panic!("{}: {e} (build jett-node first)", bin.display()));
     let check = async {
-        while e.hub.node_count() == 0 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
         for m in catalog.iter() {
+            let pick = format!("UPDATE node_tokens SET models = '{{{}}}'", m.id);
+            sql(&e, &pick).await;
+            loop {
+                let list = e.http.get(format!("http://{}/v1/models", e.addr));
+                let list: Value = list.send().await.unwrap().json().await.unwrap();
+                let mut models = list["data"].as_array().unwrap().iter();
+                let this = models.find(|x| x["id"] == m.id.as_str()).unwrap();
+                if this["nodes"] == 1 {
+                    println!("{}: calls up to {} tokens", m.id, this["context_online"]);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
             let body = json!({"model": m.id, "max_tokens": 120, "temperature": 0, "messages":
                 [{"role": "user", "content": "In one sentence, why does a blockchain need consensus? \u{1F680}"}]});
             let r = pay_for(&e, &m.id, &body).await;
@@ -1905,7 +2145,7 @@ async fn real_models() {
             assert_eq!(v["jett_receipt"]["fields"]["model"], m.id.as_str());
         }
     };
-    let done = tokio::time::timeout(Duration::from_secs(400), check);
+    let done = tokio::time::timeout(Duration::from_secs(1800), check);
     let res = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(done)).await;
     node.kill().unwrap();
     node.wait().unwrap();

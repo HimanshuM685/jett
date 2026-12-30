@@ -5,12 +5,11 @@ import { duration, region, uptime, type NodeStatus } from "@/lib/nodes";
 const ago = (d: Date | null) => (d ? (Date.now() - d.getTime()) / 1000 : 0);
 
 /** One row per node, a card each on a phone. `who` heads the column that says whose or which node it is. */
-export function NodesTable<N extends NodeStatus>({ nodes, code, who, name, action }: {
+export function NodesTable<N extends NodeStatus>({ nodes, code, who, name }: {
   nodes: N[];
   code: string;
   who: string;
   name: (n: N) => ReactNode;
-  action?: (n: N) => ReactNode;
 }) {
   return (
     <div className="panel table-wrap">
@@ -19,7 +18,6 @@ export function NodesTable<N extends NodeStatus>({ nodes, code, who, name, actio
           <tr>
             <th>Status</th><th>{who}</th><th>Region</th><th>Models</th><th>Running for</th>
             <th className="num">Uptime</th><th className="num">Downtime</th><th className="num">Calls</th><th className="num">Earned ({code})</th>
-            {action && <th><span className="sr-only">Actions</span></th>}
           </tr>
         </thead>
         <tbody>
@@ -34,13 +32,12 @@ export function NodesTable<N extends NodeStatus>({ nodes, code, who, name, actio
                 </td>
                 <td data-label={who}><span className="block max-w-44 wrap-anywhere whitespace-normal">{name(n)}</span></td>
                 <td data-label="Region">{seen ? region(n.country) : "–"}</td>
-                <td data-label="Models" className="small"><span>{n.models?.map((m) => <span key={m} className="block">{m}</span>) ?? "–"}</span></td>
+                <td data-label="Models" className="small"><span>{n.models?.length ? n.models.map((m) => <span key={m} className="block">{m}</span>) : <span className="muted">Getting ready</span>}</span></td>
                 <td data-label="Running for">{n.online ? duration(ago(n.connected_at)) : seen ? <span className="muted">stopped {duration(ago(n.last_seen))} ago</span> : "–"}</td>
                 <td data-label="Uptime" className="num">{seen ? uptime(up, window) : "–"}</td>
                 <td data-label="Downtime" className="num">{!seen ? "–" : window - up < 1 ? "none" : duration(window - up)}</td>
                 <td data-label="Calls" className="num">{Number(n.jobs ?? 0).toLocaleString("en")}</td>
                 <td data-label="Earned" className="num">{units(n.earned ?? 0)}</td>
-                {action && <td className="num">{action(n)}</td>}
               </tr>
             );
           })}

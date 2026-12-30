@@ -6,7 +6,8 @@ services:
     build: .
     restart: unless-stopped
     init: true                  # forwards SIGTERM; the coordinator then finishes requests in flight
-    stop_grace_period: 8m       # 3 attempts x JETT_JOB_TIMEOUT_SECS (120) + 2m to settle; raise together
+    stop_grace_period: 8m       # 3 attempts x JETT_JOB_TIMEOUT_SECS (120) + 2m to settle; raise together.
+                                # A long prompt can take longer. An update cuts it off, and its credit goes back.
     env_file: .env
     environment:
       JETT_PUBLIC_URL: ${JETT_PUBLIC_URL:-http://localhost:${JETT_API_PORT:-8787}}

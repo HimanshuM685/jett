@@ -6,12 +6,24 @@ export type Model = {
   max_output_tokens: number;
   pricing: { per_1k_tokens: string };
   nodes: number;
+  /** The longest call a computer that is online now takes. */
+  context_online: number;
+  download_bytes: number;
+  /** Memory for one call of `context_length` tokens. Shorter ones need less. */
+  memory_bytes: number;
 };
 
-function normalizeModel(raw: unknown): Model | null {
+/** 500000 -> "500K", 32768 -> "32K" */
+export const thousands = (tokens: number) => `${Math.round(tokens % 1024 === 0 ? tokens / 1024 : tokens / 1000)}K`;
+export const gigabytes = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
+
+/** A model as GET /v1/models or models.json has it. null: something it needs is missing. */
+export function normalizeModel(raw: unknown): Model | null {
   if (!raw || typeof raw !== "object") return null;
   const item = raw as Record<string, unknown>;
   const pricing = item.pricing as Record<string, unknown> | undefined;
+  const gguf = item.gguf as Record<string, unknown> | undefined;
+  const number = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
   const id = typeof item.id === "string" ? item.id : null;
   const context_length = Number(item.context_length ?? item.context);
   const max_output_tokens = Number(item.max_output_tokens);
@@ -24,7 +36,10 @@ function normalizeModel(raw: unknown): Model | null {
     context_length,
     max_output_tokens,
     pricing: { per_1k_tokens: String(per1k) },
-    nodes: Number.isFinite(Number(item.nodes)) ? Number(item.nodes) : 0,
+    nodes: number(item.nodes),
+    context_online: number(item.context_online),
+    download_bytes: number(item.download_bytes ?? gguf?.size),
+    memory_bytes: number(item.memory_bytes ?? item.memory),
   };
 }
 

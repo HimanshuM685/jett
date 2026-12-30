@@ -10,9 +10,10 @@ export function SiteNav({ signedIn }: { signedIn: boolean }) {
   const thumbRef = useRef<HTMLSpanElement>(null);
   const links = [
     ["/", "Jett"],
-    ["/docs", "Docs"],
+    ["/chats", "Chat"],
     ["/models", "Models"],
     ["/contributors", "Contributors"],
+    ["/docs", "Docs"],
     ...(signedIn ? [["/dashboard", "Dashboard"]] : [["/signin", "Sign in"]]),
   ];
 
@@ -50,8 +51,8 @@ export function SiteNav({ signedIn }: { signedIn: boolean }) {
         {links.map(([href, label]) => {
           const here =
             path === href ||
-            (href === "/docs" && path.startsWith("/docs/")) ||
-            (href === "/contributors" && path === "/contribute");
+            (["/docs", "/chats"].includes(href) && path.startsWith(`${href}/`)) ||
+            (href === "/dashboard" && path === "/contribute");
           return (
             <Link key={href} href={href} className={href === "/" ? "mark" : undefined} aria-current={here ? "page" : undefined}>
               {label}

@@ -46,7 +46,7 @@ Because it doesn't need an account. Any agent with a Stellar wallet can pay per 
 
 About 0.015 to 0.02 USDC an hour, and only if their node is busy the whole hour. That's the speed we measured, times 0.10 USDC per million tokens, times the node's 80% share. It's for one request at a time, counting answer tokens only.
 
-That's very little, and on a bigger machine it may not cover the electricity. We can't charge much more, because 0.10 is already what hosted APIs ask for models this small (the [README](../README.md#models-prices-and-what-a-node-earns) has the sources). So a node makes sense on a machine that's switched on anyway. Jett's point isn't high pay or the lowest price. It's that an agent can pay per call with no signup, and that anyone can serve. Bigger models would pay better. The catalog allows them, but we haven't tried any yet.
+That's very little, and on a bigger machine it may not cover the electricity. We can't charge much more, because 0.10 is already what hosted APIs ask for models this small (the [README](../README.md#models-prices-and-what-a-node-earns) has the sources). So a node makes sense on a machine that's switched on anyway. Jett's point isn't high pay or the lowest price. It's that an agent can pay per call with no signup, and that anyone can serve. Bigger models would pay better. The biggest one on offer today is `spark-x2.5-4b`.
 
 Payouts are plain USDC payments, sent once someone is owed more than `JETT_PAYOUT_MIN`.
 
@@ -57,6 +57,8 @@ We measured these speeds on 21 December 2026, on an Apple M5 laptop with 16 GB, 
 | `qwen2.5-1.5b-instruct` | 54 |
 | `smollm2-1.7b-instruct` | 52 |
 | `llama-3.2-1b-instruct` | 69 |
+
+@SPARK@
 
 ## The coordinator holds the money and the signing key. So what's decentralized?
 
@@ -70,5 +72,5 @@ These, and nothing we don't list:
 
 - the commit history, starting 20 December
 - `cargo test --workspace`, and `npm test` in `web/`, both against a local Postgres
-- the three models answering through a real node, in the `real_models` test (it needs [jett-node](https://github.com/HimanshuM685/jett-node) next to this repository)
+- the models answering through a real node, in the `real_models` test (it needs [jett-node](https://github.com/HimanshuM685/jett-node) next to this repository)
 - the testnet transactions in [onchain.md](onchain.md), once we've recorded them

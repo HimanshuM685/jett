@@ -4,13 +4,25 @@ export const metadata = { title: "Models and prices" };
 
 [Models](/models) shows the live list, with prices and how many nodes serve each model right now.
 
-| Model | Size | Licence | Price |
-|---|---|---|---|
-| `qwen2.5-1.5b-instruct` | 1.1 GB | Apache 2.0 | 0.10 USDC per million tokens |
-| `smollm2-1.7b-instruct` | 1.1 GB | Apache 2.0 | 0.10 USDC per million tokens |
-| `llama-3.2-1b-instruct` | 0.8 GB | Llama 3.2 Community | 0.10 USDC per million tokens |
+| Model | Size | Context, in tokens | Licence | Price |
+|---|---|---|---|---|
+| `spark-x2.5-1.7b` | 1.1 GB | 500,000 | Apache 2.0 | 0.10 USDC per million tokens |
+| `spark-x2.5-4b` | 2.6 GB | 500,000 | Apache 2.0 | 0.10 USDC per million tokens |
+| `llama-3.2-1b-instruct` | 0.8 GB | 131,072 | Llama 3.2 Community | 0.10 USDC per million tokens |
+| `qwen2.5-1.5b-instruct` | 1.1 GB | 32,768 | Apache 2.0 | 0.10 USDC per million tokens |
+| `smollm2-1.7b-instruct` | 1.1 GB | 8,192 | Apache 2.0 | 0.10 USDC per million tokens |
 
 You pay for prompt and answer tokens together, counted with each model's own tokenizer.
+
+## Long calls
+
+Context is the prompt and the answer together. Not every computer takes calls that long: it depends on
+its memory and its speed. `context_online` in `GET /v1/models` is the longest call that an online computer takes
+right now. A longer one gets a `503` and costs nothing.
+
+Reading a long prompt takes time, so Jett waits longer for it: a second more for every 50 tokens. Calls
+[paid without an account](/docs/api/x402) have to finish within three minutes, so their prompt is limited to 8,192 tokens. Use an API key for
+longer ones. A request can be up to 8 MB.
 
 ## Why this price
 

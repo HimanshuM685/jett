@@ -62,24 +62,25 @@ JSON `{"error": "..."}` unless noted.
 | Status | Meaning |
 |---|---|
 | 401 | API key unknown or revoked. |
-| 400 | Body is not a JSON object, `model` or `messages` is missing, a message holds anything but text, the prompt plus `max_tokens` does not fit the model's context, or `PAYMENT-SIGNATURE` is malformed or carries no signed auth entry. |
+| 400 | Body is not a JSON object, `model` or `messages` is missing, a message holds anything but text, the prompt plus `max_tokens` does not fit the model's context, a prompt without a key is over 8192 tokens, or `PAYMENT-SIGNATURE` is malformed or carries no signed auth entry. |
 | 402 | Payment required or rejected (with a fresh `PAYMENT-REQUIRED` header): missing, does not match the requirements, already used, rejected by the facilitator, or settlement failed. The node did no work unless the message says settlement failed. |
 | 404 | `model` is not in the catalog. Checked before any payment. |
-| 413 / 415 | Body too large (over 2 MB): plain text from the HTTP layer. |
+| 413 / 415 | Body too large (over 8 MB): plain text from the HTTP layer. |
 | 424 | Settlement outcome unknown: you **may have been charged**. Body has `"settlement": "unknown"` and `x402_tx` (the hash, or `null` if not known). The answer is withheld. Check the transaction or your balance before paying again. |
 | 502 | Every node tried failed (`error` holds the last node's error, if it sent one), invalid or empty node response, or the facilitator is unreachable or refusing requests. Nothing is settled. |
-| 503 | No node serves the model, or all matching nodes are busy, or the database is unreachable. Nothing is settled or charged. |
-| 504 | No node answered within `JETT_JOB_TIMEOUT_SECS`, or within 180 seconds in all for a call without a key. Nothing is settled. |
+| 503 | No node serves the model, none of them takes a call this long, all matching nodes are busy, or the database is unreachable. Nothing is settled or charged. |
+| 504 | No node answered within `JETT_JOB_TIMEOUT_SECS` (plus a second for every 50 prompt tokens), or within 180 seconds in all for a call without a key. Nothing is settled. |
 
 For x402, a payment is only settled after a node returned a valid answer. If the job fails, the same signed payment can be retried until it expires. A payment the facilitator tried to settle can never be reused, even re-wrapped in another transaction: it is identified by the address and nonce of its signed auth entry.
 
 ## `GET /v1/models`
 
-The models on sale. `nodes` is how many connected nodes serve the model now; 0 means a paid request gets a 503 (and is not charged).
+The models on sale. `nodes` is how many connected nodes serve the model now; 0 means a paid request gets a 503 (and is not charged). `context_online` is the longest call (prompt plus `max_tokens`) that one of them takes now. `download_bytes` and `memory_bytes` are for contributors: the size of the file, and the memory for one call of `context_length` tokens.
 
 ```json
 {"object": "list", "data": [{"id": "qwen2.5-1.5b-instruct", "object": "model", "owned_by": "jett",
-  "context_length": 4096, "max_output_tokens": 2048, "nodes": 1,
+  "context_length": 32768, "context_online": 32768, "max_output_tokens": 2048, "nodes": 1,
+  "download_bytes": 1117320736, "memory_bytes": 3000000000,
   "pricing": {"per_1k_tokens": "1000", "asset": "C...", "network": "stellar:testnet"}}]}
 ```
 
@@ -106,11 +107,13 @@ Buys credit for the account that owns the API key: `Authorization: Bearer jett_s
 For people writing their own node; [jett-node](https://github.com/HimanshuM685/jett-node) implements it.
 
 1. Connect with header `Authorization: Bearer <node token>` (from the contributor page). Unknown or revoked token: HTTP 401. Owner's account has no wallet yet: HTTP 403. Earnings go to that owner.
-2. Within 10 seconds send one text frame: `{"models":["qwen2.5-1.5b-instruct"],"capacity":2}` (`capacity` 1 to 64 over all models, at least one model from the coordinator's catalog, others are ignored). Otherwise the coordinator drops the socket.
+2. Within 10 seconds send one text frame, or the coordinator drops the socket: `{"models":[],"capacity":2,"reports":true}`. `capacity`, 1 to 64, is for all models together. `reports` says that you follow the owner's picks (step 3) and report on them. Without it, list the models you serve in `models`, at least one from the coordinator's catalog; they never change, and you get calls of up to 4096 tokens.
 3. Receive:
    - `{"t":"job","id":"<uuid>","body":{...},"timeout_secs":120}`: run the OpenAI chat body against your local server; `body.model` is one of the ids you sent. The coordinator stops waiting after `timeout_secs`.
    - `{"t":"cancel","id":"<uuid>"}`: stop that job; no reply needed.
-4. Answer each job with `{"id":"<uuid>","ok":true,"body":{...}}` where `body` is an OpenAI chat completion with `choices[*].message.content`. Include `usage` if you have it; the coordinator measures the answer itself. An answer with no content and no tool calls counts as a failure. Keep the message under 4 MiB or the connection is dropped. On failure send `ok:false` and a body such as `{"error":"..."}`.
-5. The coordinator pings every 20 seconds. Answer with a pong (WebSocket libraries do it for you), or it drops the connection after a minute of silence. If you hear nothing for a minute, reconnect. Binary frames are ignored.
+   - `{"t":"models","models":[{"id":"...","url":"https://huggingface.co/...","sha256":"...","size":1107457856,"context":500000,"memory":8300000000}]}`: with `reports`, what the owner picked on the site. It comes at the start and after each change, always as the whole list. Download what's new, check it, and stop serving what's gone. `memory` is what one call of `context` tokens takes in bytes, the file included.
+4. With `reports`, send `{"report":[{"id":"...","state":"downloading","percent":43}]}` when something changes, always for all picked models. `state` is `waiting`, `downloading`, `starting`, `ready` (with `context`, the longest call you take) or `failed` (with `error`, which the owner sees). Only models that are `ready` get calls.
+5. Answer each job with `{"id":"<uuid>","ok":true,"body":{...}}` where `body` is an OpenAI chat completion with `choices[*].message.content`. Include `usage` if you have it; the coordinator measures the answer itself. An answer with no content and no tool calls counts as a failure. Keep the message under 4 MiB or the connection is dropped. On failure send `ok:false` and a body such as `{"error":"..."}`.
+6. The coordinator pings every 20 seconds. Answer with a pong (WebSocket libraries do it for you), or it drops the connection after a minute of silence. If you hear nothing for a minute, reconnect. Binary frames are ignored.
 
 Do not exceed `capacity` concurrent jobs; the coordinator will not send more.
