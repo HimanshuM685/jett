@@ -1,5 +1,21 @@
 [
   {
+    "id": "qwen3.5-4b",
+    "tokenizer": {
+      "url": "https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/tokenizer.json",
+      "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+    },
+    "gguf": {
+      "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+      "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+      "size": 2740937888
+    },
+    "context": 262144,
+    "memory": 10000000000,
+    "max_output_tokens": 2048,
+    "price_per_1k_tokens": 1000
+  },
+  {
     "id": "spark-x2.5-4b",
     "tokenizer": {
       "url": "https://huggingface.co/XHToken/Spark-X2.5-4B/resolve/607bb1f124c3fa3377fdb01a636ef1b76acf7e00/tokenizer.json",

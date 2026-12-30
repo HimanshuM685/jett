@@ -40,7 +40,9 @@ function Asked({ text }: { text: string }) {
 /** The pages an answer names, or all it was given if it names none. */
 function Sources({ of: all, answer }: { of: Source[]; answer: string }) {
   const numbered = all.map((s, i) => ({ ...s, n: i + 1 }));
-  const named = numbered.filter((s) => answer.includes(`[${s.n}]`));
+  // models write [1][2] or [1, 2]
+  const used = new Set([...answer.matchAll(/\[(\d+(?:, ?\d+)*)\]/g)].flatMap((m) => m[1].split(",").map(Number)));
+  const named = numbered.filter((s) => used.has(s.n));
   return (
     <div className="sources small">
       <h3 className="muted">Sources</h3>

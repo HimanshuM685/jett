@@ -58,12 +58,15 @@ We measured these speeds on 21 December 2026, on an Apple M5 laptop with 16 GB, 
 | `smollm2-1.7b-instruct` | 52 |
 | `llama-3.2-1b-instruct` | 69 |
 
-We measured the two Spark models on 31 December 2026, on the same laptop and also on battery, with room for 100,000 tokens of context. Again it's the median of 5 answers of 400 tokens.
+We measured these three models on 31 December 2026, on the same laptop (the Spark models on battery, Qwen plugged in), with room for 100,000 tokens of context. Again it's the median of 5 answers of 400 tokens.
 
 | Model (Q4_K_M) | Tokens per second |
 |---|---|
 | `spark-x2.5-1.7b` | 45 |
 | `spark-x2.5-4b` | 19 |
+| `qwen3.5-4b` | 24 |
+
+The longest call we ran was 499,320 tokens, with `spark-x2.5-1.7b` through a real node. It took 60 minutes on that laptop, and the answer, one line hidden in the text, was right.
 
 ## The coordinator holds the money and the signing key. So what's decentralized?
 

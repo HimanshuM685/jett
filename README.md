@@ -137,6 +137,17 @@ Small models make things up about anything newer or rarer than what they learned
 
 An account has 50 free web searches a day. After that each one costs 0.005 USDC, which is what TinyFish charges. A search that fails, finds nothing, or was made in the last 24 hours is free. Your question goes to TinyFish, without your name or account. Send `"web_search": false` to keep it from being sent and to have your request reach the model exactly as you wrote it. That's also how it works without asking if you send your own system message or `tools`.
 
+We asked four of the models 50 questions with known answers, about x402, Jett, crypto, AI, general knowledge, this year's news and things that don't exist. The questions weren't used while we wrote the instructions and facts. 31 December 2026, one answer per question, judged by a script:
+
+| Model | Right without sources | Right with sources |
+|---|---|---|
+| `qwen3.5-4b` | 68% | 96% |
+| `qwen2.5-1.5b-instruct` | 50% | 92% |
+| `spark-x2.5-4b` | 60% | 90% |
+| `spark-x2.5-1.7b` | 34% | 86% |
+
+With 50 questions, each number can be off by about 10 points. What still goes wrong is mostly names that don't exist: three of the four explained how to install a Python package we had made up. You can repeat the test with [`eval/run.mjs`](eval/run.mjs).
+
 ### Pay per call
 
 Without a key, send the same request and you'll get a `402` with a `PAYMENT-REQUIRED` header. A client like [`examples/pay.mjs`](examples/pay.mjs), built on `@x402/fetch` and `@x402/stellar`, pays it and sends the request again for you. `GET /v1/models` lists the models, their prices and how many nodes are serving each one right now.
@@ -149,6 +160,7 @@ The coordinator only sells what's listed in [`models.json`](models.json). Each e
 
 | Model | Download size (Q4_K_M) | Context | Licence | Price, USDC per 1M tokens | A busy node earns per hour |
 |---|---|---|---|---|---|
+| `qwen3.5-4b` | 2.7 GB | 262,144 | Apache 2.0 | 0.10 | 0.007 USDC |
 | `spark-x2.5-4b` | 2.6 GB | 500,000 | Apache 2.0 | 0.10 | 0.005 USDC |
 | `spark-x2.5-1.7b` | 1.1 GB | 500,000 | Apache 2.0 | 0.10 | 0.013 USDC |
 | `qwen2.5-1.5b-instruct` | 1.1 GB | 32,768 | Apache 2.0 | 0.10 | 0.016 USDC |
