@@ -83,8 +83,9 @@ export function Diagram() {
         {edges.map((e) => {
           const l = lines[e.id];
           const w = e.label.length * 7.4 + 20;
+          const active = flow !== "all" && e.flows.includes(flow);
           return (
-            <g key={e.id} className="edge" data-dim={flow !== "all" && !e.flows.includes(flow)}>
+            <g key={e.id} className="edge" data-dim={flow !== "all" && !active} data-active={active}>
               <path d={l.path} markerEnd={`url(#${id}a)`} />
               <g transform={`translate(${l.x} ${l.y}) rotate(${l.rotate ?? 0})`}>
                 <rect x={-w / 2} y="-13" width={w} height="26" rx="13" />

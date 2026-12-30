@@ -66,6 +66,7 @@ export function sessionCookie(address: string, now = Date.now()): string {
 
 /** The address a session cookie belongs to, or null if it is missing, forged or expired. */
 export function sessionAddress(value: string | undefined, now = Date.now()): string | null {
+  if (!process.env.NEON_AUTH_COOKIE_SECRET) return null;
   const [address, exp, sig] = (value ?? "").split(".");
   if (!address || !exp || !sig) return null;
   if (Number(exp) * 1000 < now) return null;

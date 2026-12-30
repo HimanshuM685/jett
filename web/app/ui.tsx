@@ -41,13 +41,17 @@ const GoogleIcon = () => (
 );
 
 /** The two ways in: Google (Jett holds a wallet for you) or your own Stellar wallet. */
-export function SignInOptions({ passphrase, to }: { passphrase: string; to: string }) {
+export function SignInOptions({ passphrase, to, googleConfigured = true }: { passphrase: string; to: string; googleConfigured?: boolean }) {
   const router = useRouter();
   const [busy, setBusy] = useState<"google" | "wallet" | null>(null);
   const [error, setError] = useState("");
   const [noFreighter, setNoFreighter] = useState(false);
 
   async function google() {
+    if (!googleConfigured) {
+      setError("Google sign-in isn't configured on this server yet. Set NEON_AUTH_BASE_URL and NEON_AUTH_COOKIE_SECRET in .env.");
+      return;
+    }
     setBusy("google");
     setError("");
     const { error } = await authClient.signIn.social({ provider: "google", callbackURL: to });
@@ -160,7 +164,7 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
 /** A code block with a copy button. */
 export function Code({ children }: { children: string }) {
   return (
-    <div className="relative">
+    <div className="relative min-w-0 max-w-full">
       <pre className="pr-20">{children}</pre>
       <span className="absolute top-2.5 right-2.5"><CopyButton text={children} /></span>
     </div>

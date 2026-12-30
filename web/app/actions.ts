@@ -1,11 +1,9 @@
 "use server";
 import { revalidatePath } from "next/cache";
-import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
 import { wrapFetchWithPaymentFromConfig } from "@x402/fetch";
 import { createEd25519Signer } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
-import { removeChat } from "@/lib/chats";
 import { config } from "@/lib/config";
 import { newSecret } from "@/lib/secrets";
 import { requireUser } from "@/lib/session";
@@ -150,11 +148,4 @@ export async function sendFromWallet(value: string, to: string): Promise<Result>
   } catch (e) {
     return fail(e);
   }
-}
-
-export async function deleteChat(id: string): Promise<Result> {
-  const user = await requireUser();
-  await removeChat(db, user.id, id);
-  revalidatePath("/chats", "layout");
-  redirect("/chats");
 }

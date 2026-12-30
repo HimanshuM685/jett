@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { auth } from "./auth";
+import { auth, isAuthConfigured } from "./auth";
 import { db } from "./db";
 import { ensureHeldWallet } from "./stellar";
 import { COOKIE, sessionAddress } from "./wallet-session";
@@ -14,9 +14,14 @@ const short = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 export async function currentUser(): Promise<User | null> {
   const address = sessionAddress((await cookies()).get(COOKIE)?.value);
   if (address) return { id: `stellar:${address}`, name: short(address), email: "", wallet: address };
-  const { data: session } = await auth().getSession();
-  const u = session?.user;
-  return u ? { id: u.id, name: u.name ?? "", email: u.email ?? "" } : null;
+  if (!isAuthConfigured()) return null;
+  try {
+    const { data: session } = await auth().getSession();
+    const u = session?.user;
+    return u ? { id: u.id, name: u.name ?? "", email: u.email ?? "" } : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

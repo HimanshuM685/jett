@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { units } from "@/lib/config";
 import { duration, region, uptime, type NodeStatus } from "@/lib/nodes";
 
@@ -23,12 +23,12 @@ export function NodesTable<N extends NodeStatus>({ nodes, code, who, name, actio
           </tr>
         </thead>
         <tbody>
-          {nodes.map((n) => {
+          {nodes.map((n, i) => {
             const up = Number(n.up_secs ?? 0);
             const window = Number(n.window_secs ?? 0);
             const seen = n.connected_at !== null; // a node that never connected has no history to show
             return (
-              <tr key={n.id}>
+              <tr key={n.id} className="row-enter" style={{ "--row-i": i } as CSSProperties}>
                 <td data-label="Status">
                   <span className={n.online ? "status on" : "status"}>{n.online ? "Online" : seen ? "Offline" : "Waiting"}</span>
                 </td>
@@ -53,8 +53,8 @@ export function NodesTable<N extends NodeStatus>({ nodes, code, who, name, actio
 export function Stats({ items }: { items: [label: string, value: string, unit?: string][] }) {
   return (
     <section className="grid grid-cols-1 gap-3 sm:grid-cols-3 sm:gap-5">
-      {items.map(([label, value, unit]) => (
-        <div key={label} className="panel flex items-baseline justify-between gap-4 sm:block">
+      {items.map(([label, value, unit], i) => (
+        <div key={label} className="panel stat-card flex items-baseline justify-between gap-4 sm:block" style={{ "--row-i": i } as CSSProperties}>
           <p className="small muted">{label}</p>
           <p className="text-2xl font-semibold tabular-nums sm:text-3xl">{value} {unit && <span className="text-base text-muted">{unit}</span>}</p>
         </div>
