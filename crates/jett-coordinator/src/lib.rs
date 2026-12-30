@@ -6,6 +6,7 @@ pub mod catalog;
 mod chat;
 mod credits;
 pub mod db;
+pub mod ground;
 mod nodes;
 pub mod proto;
 pub mod x402;
@@ -74,6 +75,10 @@ pub struct Config {
     pub node_share: u64,
     /// Lets the web app act for a signed-in user (`x-jett-internal` + `x-jett-user` headers).
     pub internal_token: Option<String>,
+    /// TinyFish API key. None: no web search, only what Jett knows itself.
+    pub search_key: Option<String>,
+    /// Always `ground::TINYFISH`, except in tests.
+    pub search_url: String,
 }
 
 impl Config {
@@ -143,6 +148,8 @@ impl Config {
             countries: countries(&models_dir),
             node_share,
             internal_token: get("JETT_INTERNAL_TOKEN"),
+            search_key: get("TINYFISH_API_KEY"),
+            search_url: ground::TINYFISH.into(),
         })
     }
 }
@@ -186,6 +193,7 @@ pub struct Hub {
     /// Which node (token id) answered a conversation last. It still has it loaded, so it reads only
     /// what's new. ponytail: in memory, and emptied when it gets big.
     homes: Mutex<HashMap<String, String>>,
+    search: Option<ground::Search>,
     db: PgPool,
 }
 pub type S = Arc<Hub>;
@@ -194,6 +202,10 @@ impl Hub {
     pub fn new(cfg: Config) -> Result<S, String> {
         Ok(Arc::new(Hub {
             db: db::connect_lazy(&cfg.database_url)?,
+            search: cfg
+                .search_key
+                .as_ref()
+                .map(|key| ground::Search::new(&cfg.search_url, key)),
             cfg,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))

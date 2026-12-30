@@ -4,6 +4,7 @@ import { request as http } from "node:http";
 import { request as https } from "node:https";
 import type { Pool, PoolClient } from "pg";
 
+export type Source = { title: string; url: string };
 export type Message = {
   id: string;
   role: "user" | "assistant";
@@ -14,6 +15,12 @@ export type Message = {
   charged: string | null;
   /** The chat up to and including this answer. */
   tokens: string | null;
+  /** What the model was given to answer from. [2] in the answer is the second one. */
+  sources: Source[] | null;
+  /** What the web search cost, part of `charged`. */
+  search_fee: string | null;
+  /** The answer stopped at its length limit. */
+  cut_off: boolean;
 };
 export type Chat = { id: string; title: string };
 type Refusal = { status: number; error: string };
@@ -54,7 +61,7 @@ export async function chatOf(db: Pool, user: string, id: string, from = "0"): Pr
   const chat = await db.query("SELECT title FROM chats WHERE id = $1 AND user_id = $2", [id, user]);
   if (!chat.rows[0]) return null;
   const r = await db.query(
-    `SELECT id, role, content, model, charged, tokens,
+    `SELECT id, role, content, model, charged, tokens, sources, search_fee, cut_off,
             CASE WHEN lost THEN 'failed' ELSE status END AS status, CASE WHEN lost THEN $2 ELSE error END AS error
      FROM (SELECT *, status = 'pending' AND created_at < now() - $3::interval AS lost
            FROM chat_messages WHERE chat_id = $1 AND id >= $4) m ORDER BY id`,
@@ -149,6 +156,7 @@ export function history(messages: Pick<Message, "role" | "content" | "status">[]
 
 /** Why the coordinator gave no answer, in words for the person waiting. */
 function problem(status: number, error: string): string {
+  if (status === 402 && error.includes("web_search")) return "You don't have enough credit for this answer and its web search. Turn web search off, or add credit.";
   if (status === 402) return "You don't have enough credit for this answer.";
   if (status === 400 && error.includes("context")) return "That's too long for this model. Send less text.";
   if (error.includes("too long for the nodes")) return "This chat is too long for the computers online right now. Start a new chat, or try again later. You weren't charged.";
@@ -178,9 +186,9 @@ export async function answer(
   db: Pool,
   coordinator: { url: string; token: string },
   user: string,
-  q: { chat: string; answer: string; model: string; context: number; patience: number },
+  q: { chat: string; answer: string; model: string; context: number; patience: number; search: boolean },
 ): Promise<void> {
-  let done: { content: string; charged: string; tokens: number } | { error: string };
+  let done: { content: string; charged: string; tokens: number; sources: Source[] | null; fee: string | null; cut: boolean } | { error: string };
   const waiting = setInterval(() => {
     db.query("UPDATE chat_messages SET created_at = now() WHERE id = $1 AND status = 'pending'", [q.answer]).catch(() => {});
   }, STILL_WAITING_MS);
@@ -189,7 +197,7 @@ export async function answer(
     // The coordinator counts tokens and drops what doesn't fit. This only keeps the request within its
     // limit: text has about 4 characters per token.
     const request = JSON.stringify({
-      model: q.model, max_tokens: MAX_ANSWER_TOKENS, messages: history(messages, Math.min(q.context * 8, MAX_BYTES)),
+      model: q.model, max_tokens: MAX_ANSWER_TOKENS, web_search: q.search, messages: history(messages, Math.min(q.context * 8, MAX_BYTES)),
     });
     const headers = { "content-type": "application/json", "x-jett-internal": coordinator.token, "x-jett-user": user };
     const call = async () => {
@@ -203,8 +211,12 @@ export async function answer(
       r = await call();
     }
     if (r.status === 200) {
-      const { charged, tokens } = r.body.jett_receipt.fields;
-      done = { content: r.body.choices?.[0]?.message?.content ?? "", charged, tokens };
+      const { charged, tokens, search_fee } = r.body.jett_receipt.fields;
+      const said = r.body.choices?.[0];
+      done = {
+        content: said?.message?.content ?? "", charged, tokens,
+        sources: r.body.jett_sources ?? null, fee: search_fee ?? null, cut: said?.finish_reason === "length",
+      };
     } else done = { error: problem(r.status, String(r.body.error)) };
   } catch (e) {
     console.error(`chat ${q.chat}: ${(e as Error).message}`);
@@ -213,8 +225,8 @@ export async function answer(
   clearInterval(waiting);
   const save = "error" in done
     ? db.query("UPDATE chat_messages SET status = 'failed', error = $2 WHERE id = $1 AND status = 'pending'", [q.answer, done.error])
-    : db.query("UPDATE chat_messages SET status = 'done', content = $2, charged = $3, tokens = $4 WHERE id = $1 AND status = 'pending'", [
-        q.answer, done.content.replaceAll("\0", ""), done.charged, done.tokens,
+    : db.query("UPDATE chat_messages SET status = 'done', content = $2, charged = $3, tokens = $4, sources = $5, search_fee = $6, cut_off = $7 WHERE id = $1 AND status = 'pending'", [
+        q.answer, done.content.replaceAll("\0", ""), done.charged, done.tokens, done.sources && JSON.stringify(done.sources), done.fee, done.cut,
       ]);
   await save.catch((e) => console.error(`chat ${q.chat}: answer not saved: ${e.message}`));
 }

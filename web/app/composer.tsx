@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useState, useSyncExternalStore } from "react";
 import type { Model } from "@/lib/models";
 
 const DRAFT = "jett:draft";
@@ -23,10 +23,36 @@ function keepDraft(d: Draft) {
   } catch {} // storage is off: they type it again
 }
 
+const SEARCH = "jett:search";
+let searchOff = false; // for browsers without storage
+/** Whether to look questions up on the web. Stays as it was left: some people don't want theirs sent on. */
+export function searchWanted(): boolean {
+  try {
+    return localStorage.getItem(SEARCH) !== "off" && !searchOff;
+  } catch {
+    return !searchOff;
+  }
+}
+function setSearchWanted(on: boolean) {
+  searchOff = !on;
+  try {
+    localStorage.setItem(SEARCH, on ? "on" : "off");
+  } catch {}
+  window.dispatchEvent(new Event(SEARCH));
+}
+function onSearchChange(run: () => void) {
+  window.addEventListener(SEARCH, run);
+  window.addEventListener("storage", run); // another tab
+  return () => {
+    window.removeEventListener(SEARCH, run);
+    window.removeEventListener("storage", run);
+  };
+}
+
 /** Asks `model`. Says why if it can't; the server decides, whatever the page shows. */
 export async function askModel(q: { chat?: string; text?: string; model: string }): Promise<{ status: number; chat?: string; error?: string }> {
   try {
-    const r = await fetch("/api/chats", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(q) });
+    const r = await fetch("/api/chats", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...q, search: searchWanted() }) });
     if (r.status === 413) return { status: 413, error: "That message is too long." }; // from the server in front
     return { status: r.status, ...(await r.json()) };
   } catch {
@@ -37,9 +63,11 @@ export async function askModel(q: { chat?: string; text?: string; model: string 
 export const needsCredit = (error: string) => /credit/i.test(error);
 
 /** The prompt box. Without `chat`, a question starts a new chat. */
-export function Composer({ models, signedIn, chat, model: last, resume, busy, sent }: {
+export function Composer({ models, signedIn, canSearch, chat, model: last, resume, busy, sent }: {
   models: Pick<Model, "id" | "nodes">[];
   signedIn: boolean;
+  /** Web search is set up on this server. */
+  canSearch: boolean;
   chat?: string;
   /** The model this chat used last. */
   model?: string;
@@ -53,6 +81,7 @@ export function Composer({ models, signedIn, chat, model: last, resume, busy, se
   const [text, setText] = useState("");
   const online = models.filter((m) => m.nodes > 0);
   const [model, setModel] = useState((online.find((m) => m.id === last) ?? online[0] ?? models[0])?.id ?? "");
+  const search = useSyncExternalStore(onSearchChange, searchWanted, () => true);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
 
@@ -126,6 +155,12 @@ export function Composer({ models, signedIn, chat, model: last, resume, busy, se
             </select>
           ) : (
             <span className="error">The model list is not reachable right now.</span>
+          )}
+          {canSearch && (
+            <label className="search-switch" title="Looks your question up on the web, through TinyFish">
+              <input type="checkbox" role="switch" checked={search} onChange={(e) => setSearchWanted(e.target.checked)} />
+              Web search
+            </label>
           )}
           <button className="send" aria-label="Send" disabled={!text.trim() || !model || sending || busy}>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" /></svg>

@@ -16,6 +16,8 @@ export const config = {
   network: () => need("JETT_NETWORK"),
   /** Classic asset nodes are paid in, CODE:ISSUER; the same token as JETT_ASSET. */
   payoutAsset: () => need("JETT_PAYOUT_ASSET"),
+  /** Whether questions can be looked up on the web (the coordinator does it). */
+  search: () => !!process.env.TINYFISH_API_KEY,
   horizon: () => need("STELLAR_HORIZON_URL").replace(/\/$/, ""),
   /** 64 hex chars; encrypts the secret keys of wallets Jett generates. */
   walletKey: () => need("JETT_WALLET_KEY"),

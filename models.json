@@ -1,5 +1,21 @@
 [
   {
+    "id": "spark-x2.5-4b",
+    "tokenizer": {
+      "url": "https://huggingface.co/XHToken/Spark-X2.5-4B/resolve/607bb1f124c3fa3377fdb01a636ef1b76acf7e00/tokenizer.json",
+      "sha256": "710cce15cf3565674c499f9413997c6e8101f2bdd96245cff8f0311fb501248c"
+    },
+    "gguf": {
+      "url": "https://huggingface.co/XHToken/Spark-X2.5-4B-GGUF/resolve/54bbe6ab3cecc6e75d3890380dbd77e142b3627d/Spark-X2.5-4B-Q4_K_M.gguf",
+      "sha256": "adfcfa19a4ed6a5985da8bf565fe15f8e1a7e131d79bae2d19d48d1c40109428",
+      "size": 2600224352
+    },
+    "context": 500000,
+    "memory": 17000000000,
+    "max_output_tokens": 2048,
+    "price_per_1k_tokens": 1000
+  },
+  {
     "id": "spark-x2.5-1.7b",
     "tokenizer": {
       "url": "https://huggingface.co/XHToken/Spark-X2.5-1.7B/resolve/7552f08b85980cb9fe68c29213554293cb79bc07/tokenizer.json",
@@ -16,18 +32,18 @@
     "price_per_1k_tokens": 1000
   },
   {
-    "id": "spark-x2.5-4b",
+    "id": "qwen2.5-1.5b-instruct",
     "tokenizer": {
-      "url": "https://huggingface.co/XHToken/Spark-X2.5-4B/resolve/607bb1f124c3fa3377fdb01a636ef1b76acf7e00/tokenizer.json",
-      "sha256": "710cce15cf3565674c499f9413997c6e8101f2bdd96245cff8f0311fb501248c"
+      "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/989aa7980e4cf806f80c7fef2b1adb7bc71aa306/tokenizer.json",
+      "sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
     },
     "gguf": {
-      "url": "https://huggingface.co/XHToken/Spark-X2.5-4B-GGUF/resolve/54bbe6ab3cecc6e75d3890380dbd77e142b3627d/Spark-X2.5-4B-Q4_K_M.gguf",
-      "sha256": "adfcfa19a4ed6a5985da8bf565fe15f8e1a7e131d79bae2d19d48d1c40109428",
-      "size": 2600224352
+      "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+      "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+      "size": 1117320736
     },
-    "context": 500000,
-    "memory": 13500000000,
+    "context": 32768,
+    "memory": 3000000000,
     "max_output_tokens": 2048,
     "price_per_1k_tokens": 1000
   },
@@ -44,22 +60,6 @@
     },
     "context": 131072,
     "memory": 4800000000,
-    "max_output_tokens": 2048,
-    "price_per_1k_tokens": 1000
-  },
-  {
-    "id": "qwen2.5-1.5b-instruct",
-    "tokenizer": {
-      "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/989aa7980e4cf806f80c7fef2b1adb7bc71aa306/tokenizer.json",
-      "sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
-    },
-    "gguf": {
-      "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-      "sha256": "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
-      "size": 1117320736
-    },
-    "context": 32768,
-    "memory": 3000000000,
     "max_output_tokens": 2048,
     "price_per_1k_tokens": 1000
   },

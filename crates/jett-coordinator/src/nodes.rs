@@ -306,6 +306,13 @@ pub struct Served {
 
 type Pick = Result<(Served, mpsc::UnboundedSender<ToNode>), String>;
 
+/// Whether `pick` would find a node now.
+pub fn can_answer(h: &Hub, model: &str, tokens: u64) -> bool {
+    let nodes = h.nodes.lock().unwrap();
+    let mut nodes = nodes.values().filter(|n| n.inflight < n.capacity);
+    nodes.any(|n| n.serves(model).is_some_and(|longest| longest >= tokens))
+}
+
 /// Least-loaded node that serves `model` and takes calls of `tokens`, round-robin among ties; marks a
 /// slot busy. `home`, the node that has this conversation loaded, goes first if it has a free slot.
 /// The error is a 503.
@@ -368,6 +375,8 @@ mod tests {
             countries: None,
             node_share: 80,
             internal_token: None,
+            search_key: None,
+            search_url: String::new(),
         })
         .unwrap()
     }

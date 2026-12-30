@@ -42,7 +42,7 @@ async function person(balance) {
 }
 const model = "m";
 const good = { status: 200, body: { choices: [{ message: { content: "Hi!" } }], jett_receipt: { fields: { charged: "42", tokens: 7 } } } };
-const run = (user, q, more) => answer(db, coordinator, user, { ...q, model, context: 4096, patience: 0, ...more });
+const run = (user, q, more) => answer(db, coordinator, user, { ...q, model, context: 4096, patience: 0, search: true, ...more });
 const rows = async () => Number((await db.query("SELECT (SELECT count(*) FROM chats) + (SELECT count(*) FROM chat_messages) AS n")).rows[0].n);
 
 test("only our own pages may ask", () => {
@@ -178,4 +178,27 @@ test("an answer lost in a restart shows as failed and no longer blocks the chat"
   assert.equal(last.status, "failed");
   assert.match(last.error, /got lost/);
   assert.equal((await ask(db, user, { chat, model })).chat, chat);
+});
+
+test("sources, the search fee and a cut-off are kept with the answer, and search can be off", async () => {
+  const user = await person(1000);
+  const q = await ask(db, user, { text: "what is x402", model });
+  const sources = [{ title: "x402", url: "https://x402.org/" }];
+  const fields = { charged: "50042", search_fee: "50000", tokens: 42 };
+  reply = { status: 200, body: { choices: [{ message: { content: "A standard [1]" }, finish_reason: "length" }], jett_sources: sources, jett_receipt: { fields } } };
+  await run(user, q);
+  assert.equal(got.body.web_search, true);
+  let last = (await chatOf(db, user, q.chat)).messages.at(-1);
+  assert.deepEqual([last.sources, last.search_fee, last.cut_off], [sources, "50000", true]);
+
+  reply = good;
+  await run(user, await ask(db, user, { chat: q.chat, text: "more", model }), { search: false });
+  assert.equal(got.body.web_search, false);
+  last = (await chatOf(db, user, q.chat)).messages.at(-1);
+  assert.deepEqual([last.sources, last.search_fee, last.cut_off], [null, null, false]);
+
+  reply = { status: 402, body: { error: 'insufficient credit: ... "web_search": false' } };
+  const poor = await ask(db, user, { chat: q.chat, text: "again", model });
+  await run(user, poor);
+  assert.match((await chatOf(db, user, q.chat)).messages.at(-1).error, /Turn web search off, or add credit/);
 });

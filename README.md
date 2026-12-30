@@ -117,7 +117,7 @@ Models run on contributors' computers, so add at least one, which can be this on
 
 ## Chat
 
-Type a question on the front page. It opens in **Chat**, where past conversations are kept. You need to be signed in and have credit; each answer shows what it cost, and a long chat shows what the next message will cost. Behind it is the same call as in the API, made by the web app for the signed-in user, so the browser never holds a key.
+Type a question on the front page. It opens in **Chat**, where past conversations are kept. You need to be signed in and have credit; each answer shows its sources and what it cost, and a long chat shows what the next message will cost. Behind it is the same call as in the API, made by the web app for the signed-in user, so the browser never holds a key.
 
 ## Use the API
 
@@ -131,6 +131,14 @@ curl -s https://<your-jett-host>/v1/chat/completions \
 
 The answer is in `choices[0].message.content`, as with OpenAI. Jett adds `jett_receipt`, and `jett_receipt.fields.charged` tells you what the call cost.
 
+### Answers with sources
+
+Small models make things up about anything newer or rarer than what they learned. So Jett looks a question up before the model answers it: first in a short file of facts about Jett, x402, Stellar and USDC ([facts.md](crates/jett-coordinator/src/facts.md)), then on the web with [TinyFish](https://www.tinyfish.ai). The model gets the sources with the question, and you get their links in `jett_sources`. Greetings, sums, writing, translating and long texts aren't looked up.
+
+An account has 50 free web searches a day. After that each one costs 0.005 USDC, which is what TinyFish charges. A search that fails, finds nothing, or was made in the last 24 hours is free. Your question goes to TinyFish, without your name or account. Send `"web_search": false` to keep it from being sent and to have your request reach the model exactly as you wrote it. That's also how it works without asking if you send your own system message or `tools`.
+
+### Pay per call
+
 Without a key, send the same request and you'll get a `402` with a `PAYMENT-REQUIRED` header. A client like [`examples/pay.mjs`](examples/pay.mjs), built on `@x402/fetch` and `@x402/stellar`, pays it and sends the request again for you. `GET /v1/models` lists the models, their prices and how many nodes are serving each one right now.
 
 Everything else is in [docs/API.md](docs/API.md): top-ups, balances, receipts, every error code, and the protocol nodes speak. If you're an AI agent, [AGENTS.md](AGENTS.md) is the short version.
@@ -141,8 +149,8 @@ The coordinator only sells what's listed in [`models.json`](models.json). Each e
 
 | Model | Download size (Q4_K_M) | Context | Licence | Price, USDC per 1M tokens | A busy node earns per hour |
 |---|---|---|---|---|---|
-| `spark-x2.5-1.7b` | 1.1 GB | 500,000 | Apache 2.0 | 0.10 | @S1@ |
-| `spark-x2.5-4b` | 2.6 GB | 500,000 | Apache 2.0 | 0.10 | @S4@ |
+| `spark-x2.5-4b` | 2.6 GB | 500,000 | Apache 2.0 | 0.10 | 0.005 USDC |
+| `spark-x2.5-1.7b` | 1.1 GB | 500,000 | Apache 2.0 | 0.10 | 0.013 USDC |
 | `qwen2.5-1.5b-instruct` | 1.1 GB | 32,768 | Apache 2.0 | 0.10 | 0.016 USDC |
 | `smollm2-1.7b-instruct` | 1.1 GB | 8,192 | Apache 2.0 | 0.10 | 0.015 USDC |
 | `llama-3.2-1b-instruct` | 0.8 GB | 131,072 | Llama 3.2 Community | 0.10 | 0.020 USDC |
@@ -161,6 +169,7 @@ The earnings column is honest arithmetic. It's the speed we measured on an Apple
 
 | Variable | Default | What it does |
 |---|---|---|
+| `TINYFISH_API_KEY` | blank | Turns on web search. Without it, answers rest on the model and Jett's own facts. On TinyFish's free plan, all of Jett together gets 500 searches an hour and 30 a minute. When they're used up, questions are answered without. Their paid plan charges you for every search, also the 50 a day your users get free. |
 | `JETT_NODE_SHARE` | `80` | Percent of each call's charge that goes to the node. Jett keeps the rest. |
 | `JETT_PAYOUT_MIN` | `1000000` | Pay a contributor once they're owed this much, in USDC's smallest unit (0.1 USDC). |
 | `JETT_PUBLIC_URL` | `http://127.0.0.1:8787` | The coordinator's address as callers and nodes see it. On a server behind NGINX, set it to `https://` plus your domain. |
@@ -187,7 +196,7 @@ Payouts and withdrawals run on their own only when the server holds the treasury
 
 We can't prove a node ran the model it says it did. Receipts record a hash of the request and of the answer's text (tool calls aren't covered), but nothing checks the inference itself. We plan to add spot checks with known prompts.
 
-The coordinator is central. It sees every prompt and answer, signs the receipts, and decides who gets credited.
+The coordinator is central. It sees every prompt and answer, signs the receipts, and decides who gets credited. With web search on, the question also goes to TinyFish.
 
 If a top-up's payment outcome is unknown (the API returns `424`), it isn't credited on its own. An operator has to check the transaction on Stellar and add the credit by hand.
 

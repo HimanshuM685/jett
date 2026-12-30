@@ -12,6 +12,10 @@ comes back, you pay for the tokens actually used, and the rest is returned. A ca
 nothing. `jett_receipt.fields.charged` in the response is what the call cost, in USDC's smallest
 unit (seven decimal places).
 
+Questions are looked up on the web first, and `jett_sources` lists the pages. 50 searches a day are free, then each costs
+0.005 USDC, which is part of `charged`. Send `"web_search": false` to turn it off for a call. It's also off when you
+send a system message or `tools`, unless you set it to `true`.
+
 If your credit can't cover the hold, you get a `402` with no `PAYMENT-REQUIRED` header. Add credit
 and try again.
 

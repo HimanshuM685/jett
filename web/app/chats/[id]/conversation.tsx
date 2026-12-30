@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { Message } from "@/lib/chats";
+import type { Message, Source } from "@/lib/chats";
 import { units } from "@/lib/config";
 import type { Model } from "@/lib/models";
 import { askModel, Composer, needsCredit } from "../../composer";
@@ -37,7 +37,28 @@ function Asked({ text }: { text: string }) {
   );
 }
 
-export function Conversation({ chat, start, models, code }: { chat: string; start: Message[]; models: Model[]; code: string }) {
+/** The pages an answer names, or all it was given if it names none. */
+function Sources({ of: all, answer }: { of: Source[]; answer: string }) {
+  const numbered = all.map((s, i) => ({ ...s, n: i + 1 }));
+  const named = numbered.filter((s) => answer.includes(`[${s.n}]`));
+  return (
+    <div className="sources small">
+      <h3 className="muted">Sources</h3>
+      <ol>
+        {(named.length ? named : numbered).map((s) => (
+          <li key={s.n} value={s.n}>
+            <a className="link" href={s.url} target="_blank" rel="noopener noreferrer nofollow">{s.title || s.url}</a>{" "}
+            <span className="muted">{new URL(s.url).hostname.replace(/^www\./, "")}</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+export function Conversation({ chat, start, models, code, canSearch }: {
+  chat: string; start: Message[]; models: Model[]; code: string; canSearch: boolean;
+}) {
   const router = useRouter();
   const [messages, setMessages] = useState(start);
   const [error, setError] = useState("");
@@ -81,6 +102,8 @@ export function Conversation({ chat, start, models, code }: { chat: string; star
               : m.status === "failed" ? (
                 <p className="error">{m.error} {needsCredit(m.error ?? "") && <Link className="link" href="/dashboard">Add credit</Link>}</p>
               ) : <div className="prose"><Markdown remarkPlugins={[remarkGfm]} components={parts}>{m.content}</Markdown></div>}
+            {m.cut_off && <p className="small muted">This answer was cut off at its length limit. Ask it to continue.</p>}
+            {m.sources && <Sources of={m.sources} answer={m.content} />}
             {m.role === "assistant" && m.status !== "pending" && (
               <div className="small muted flex flex-wrap items-center gap-x-4 gap-y-2">
                 {m.status === "done" ? <CopyButton text={m.content} /> : m === last && (
@@ -98,7 +121,7 @@ export function Conversation({ chat, start, models, code }: { chat: string; star
                   </button>
                 )}
                 <span>{m.model}</span>
-                {m.charged !== null && <span className="tabular-nums">{units(m.charged)} {code}</span>}
+                {m.charged !== null && <span className="tabular-nums">{units(m.charged)} {code}{Number(m.search_fee) > 0 && ` (web search ${units(m.search_fee!)})`}</span>}
               </div>
             )}
           </li>
@@ -106,7 +129,7 @@ export function Conversation({ chat, start, models, code }: { chat: string; star
       </ol>
       <div className="reply">
         {error && <p role="alert" className="notice error">{error}</p>}
-        <Composer models={models} signedIn chat={chat} model={last?.model ?? undefined} busy={waiting} sent={load} />
+        <Composer models={models} signedIn canSearch={canSearch} chat={chat} model={last?.model ?? undefined} busy={waiting} sent={load} />
         {next && (
           <p className="small muted text-center">
             This chat is {tokens.toLocaleString("en")} tokens long. Your next message costs about {next} {code}.

@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { chatOf } from "@/lib/chats";
+import { config } from "@/lib/config";
 import { db } from "@/lib/db";
 import { models } from "@/lib/models";
 import { requireUser } from "@/lib/session";
@@ -21,7 +22,7 @@ export default async function ChatPage({ params }: PageProps<"/chats/[id]">) {
         <h1 className="min-w-0 truncate text-[1.35rem]">{chat.title}</h1>
         <ActionButton run={deleteChat.bind(null, id)} label="Delete" confirm="Delete this chat for good? This can't be undone." />
       </div>
-      <Conversation key={id} chat={id} start={chat.messages} models={list ?? []} code={payoutAsset().getCode()} />
+      <Conversation key={id} chat={id} start={chat.messages} models={list ?? []} code={payoutAsset().getCode()} canSearch={config.search()} />
     </section>
   );
 }

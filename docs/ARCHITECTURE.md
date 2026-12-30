@@ -80,6 +80,7 @@ sequenceDiagram
         C->>J: same request + PAYMENT-SIGNATURE
         J->>F: verify the payment
     end
+    J->>J: add facts and web search results to the question
     J->>N: job over WebSocket
     N-->>J: answer
     J->>J: count the answer's tokens itself
@@ -104,15 +105,17 @@ Here's the same thing in words.
 
    Either way, no node has done any work yet.
 
-4. **It picks a node.** It looks for a node that serves the model and has a free slot, and takes the one with the fewest jobs running. Ties go round-robin.
+4. **It looks the question up.** Unless the caller switched it off, the coordinator adds sources to the question (`ground.rs`): its own facts about Jett, x402, Stellar and USDC, and what a TinyFish web search finds. This happens after the money is secured, so nobody can use our searches for free. The price was worked out with room for 2,000 more tokens, so it doesn't depend on what's found. Text from web pages loses its angle brackets, because every model's control tokens start with one. The sources go next to the newest question, and the node is chosen by the original messages, so a follow-up still goes to the node that has the chat loaded. If the search fails, the question is answered without it.
 
-5. **It sends the job.** If the node returns an error, drops its connection or doesn't answer within `JETT_JOB_TIMEOUT_SECS`, the coordinator tries another node, up to three in all. Without an API key, all the tries together get 180 seconds, because the facilitator only takes payments signed for 300 seconds or less, and 120 of those are kept for verifying and settling. Nothing has been charged yet, so trying again is safe.
+5. **It picks a node.** It looks for a node that serves the model and has a free slot, and takes the one with the fewest jobs running. Ties go round-robin.
 
-6. **It counts the answer.** An answer with no text and no tool calls counts as a failure. Otherwise the coordinator counts the answer's tokens with the model's tokenizer: the text plus any tool calls. That count, plus the prompt, is what gets billed, capped at the reservation. The node reports its own count too. We only compare it and log the node if the two differ by more than 20%; it never changes the bill. If counting fails for some reason, the caller gets a 500 and pays nothing.
+6. **It sends the job.** If the node returns an error, drops its connection or doesn't answer within `JETT_JOB_TIMEOUT_SECS`, the coordinator tries another node, up to three in all. Without an API key, all the tries together get 180 seconds, because the facilitator only takes payments signed for 300 seconds or less, and 120 of those are kept for verifying and settling. Nothing has been charged yet, so trying again is safe.
 
-7. **It charges.** With an API key, the charge is the price of the tokens counted, and the rest of the hold goes back. Without a key, the coordinator asks the facilitator to settle. That's the moment the USDC actually moves, and it returns a Stellar transaction hash. The x402 charge is the full reservation, because that's what the caller signed.
+7. **It counts the answer.** An answer with no text and no tool calls counts as a failure. Otherwise the coordinator counts the answer's tokens with the model's tokenizer: the text plus any tool calls. That count, plus the prompt, is what gets billed, capped at the reservation. The node reports its own count too. We only compare it and log the node if the two differ by more than 20%; it never changes the bill. If counting fails for some reason, the caller gets a 500 and pays nothing.
 
-8. **It writes the receipt and the record.** The coordinator signs this line with its ed25519 key:
+8. **It charges.** With an API key, the charge is the price of the tokens counted, plus the search fee after the first 50 searches of the day, and the rest of the hold goes back. Without a key, the coordinator asks the facilitator to settle. That's the moment the USDC actually moves, and it returns a Stellar transaction hash. The x402 charge is the full reservation, because that's what the caller signed.
+
+9. **It writes the receipt and the record.** The coordinator signs this line with its ed25519 key:
 
    ```
    jett-receipt-v3|job|payer|node payout address|model|tokens|sha256(request)|sha256(answer)|x402 tx|time

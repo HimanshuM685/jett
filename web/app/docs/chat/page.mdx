@@ -5,11 +5,23 @@ export const metadata = { title: "Chat" };
 Ask something on the [front page](/) or in [Chat](/chats). You need to be signed in and have some
 credit, but no API key.
 
+## Where answers come from
+
+Before the model answers, Jett looks your question up: in its own facts about Jett, x402, Stellar and USDC, and
+on the web. The pages are listed under the answer, and a number like [2] in the text says which one was used.
+Follow the link when it matters. Small models still get things wrong, even with the right page in front of them.
+
+Greetings, sums, writing, translating and long texts aren't looked up. You can turn **Web search** off in the message box, and it stays off
+until you turn it on again.
+
 ## What it costs
 
 The same as a call to the API: the tokens of what is sent and of the answer, at the model's
 [price](/models). The cost is shown under each answer and comes out of your credit. An answer that
 fails costs nothing, and **Try again** asks once more.
+
+You have 50 free web searches a day. After that each costs 0.005 USDC, shown next to the answer's cost. A search
+that finds nothing is free.
 
 Each question is sent with the conversation before it, so the same question costs more in a long
 chat than in a new one. Under the box you see how long the chat is and about what the next message costs.
@@ -37,4 +49,5 @@ You can close the page while you wait. The answer will be there when you come ba
 
 Your chats are saved in Jett's database until you delete them, and only your account can open them.
 They aren't encrypted there, so whoever runs this Jett can read them. The contributor whose computer
-answers sees what is sent to the model. Don't put secrets in a chat.
+answers sees what is sent to the model. With web search on, your question also goes to
+[TinyFish](https://www.tinyfish.ai), the search service, without your name or account. Don't put secrets in a chat.

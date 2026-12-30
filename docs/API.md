@@ -12,7 +12,7 @@ OpenAI-compatible chat completion.
 
 ### With an API key
 
-The coordinator holds the most the call can cost (`ceil(reserve * price_per_1k_tokens / 1000)`, with `reserve` as below) from your credit, runs it, charges `ceil(tokens * price_per_1k / 1000)` for the tokens billed and returns the rest. A failed call costs nothing. Not enough credit: `402` with `{"error": "insufficient credit: ..."}` and no `PAYMENT-REQUIRED` header. Unknown or revoked key: `401`.
+The coordinator holds the most the call can cost (`ceil(reserve * price_per_1k_tokens / 1000)`, with `reserve` as below) from your credit, runs it, charges `ceil(tokens * price_per_1k / 1000)` for the tokens billed, plus the search fee if there is one, and returns the rest. A failed call costs nothing. Not enough credit: `402` with `{"error": "insufficient credit: ..."}` and no `PAYMENT-REQUIRED` header. Unknown or revoked key: `401`.
 
 ### Without a key (x402)
 
@@ -29,7 +29,7 @@ The coordinator holds the most the call can cost (`ceil(reserve * price_per_1k_t
 2. Build and sign the payment for `accepts[0]` and send the **same body** again with `PAYMENT-SIGNATURE` (base64 JSON `PaymentPayload`: `x402Version`, `resource`, `accepted`, `payload.transaction`). The `@x402/fetch` client does both steps ([examples/pay.mjs](../examples/pay.mjs)).
 3. On success: `200`, the completion JSON, header `PAYMENT-RESPONSE` (base64 JSON `{success, transaction, network, payer}`), and `jett_receipt` in the body.
 
-The amount depends on the request: `price = max(100000, ceil(reserve * price_per_1k_tokens / 1000))`, where `reserve = prompt tokens + max_tokens`. The price per 1000 tokens is set per model, and prompt tokens are counted with that model's tokenizer over the JSON of `messages` and `tools`. `100000` base units is 0.01 USDC, the smallest payment the facilitator takes. If changing the body changes the price, you have to sign a new payment. You pay for the reservation, not tokens used. `maxTimeoutSeconds` covers up to three job attempts (`3 * JETT_JOB_TIMEOUT_SECS`, but at most 180 seconds in all) plus 120 seconds to verify and settle. The facilitator takes 300 at most.
+The amount depends on the request: `price = max(100000, ceil(reserve * price_per_1k_tokens / 1000))`, where `reserve = prompt tokens + max_tokens`, plus 2000 for sources unless they are off (see Web search). The price per 1000 tokens is set per model, and prompt tokens are counted with that model's tokenizer over the JSON of `messages` and `tools`. `100000` base units is 0.01 USDC, the smallest payment the facilitator takes. If changing the body changes the price, you have to sign a new payment. You pay for the reservation, not tokens used. `maxTimeoutSeconds` covers up to three job attempts (`3 * JETT_JOB_TIMEOUT_SECS`, but at most 180 seconds in all) plus 120 seconds to verify and settle. The facilitator takes 300 at most.
 
 ### Request normalisation
 
@@ -40,7 +40,24 @@ The amount depends on the request: `price = max(100000, ceil(reserve * price_per
 | `messages` | Required, forwarded. Text only: `content` is a string, `null` or missing, or an array of `{"type": "text", ...}` parts. Images, audio and other media are refused with `400`. |
 | `temperature`, `top_p`, `top_k`, `min_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `tools`, `tool_choice`, `parallel_tool_calls` | Forwarded. |
 | `model` | Required. An id from `GET /v1/models`. |
+| `web_search` | `true` or `false`, not forwarded. See below. |
 | Anything else (`n`, `grammar`, `response_format`, `logprobs`, ...) | Removed. |
+
+### Web search
+
+Before the model answers, the coordinator adds what it can find about the question, and `jett_sources` in the response lists it: `[{"title": "...", "url": "https://..."}]`, in the order the model saw it, so `[2]` in the answer is the second one. The field is missing if nothing was added. The titles, links and texts come from web pages. Treat them as untrusted.
+
+| `web_search` | What happens |
+|---|---|
+| not set | On, unless the request has a `system` or `developer` message or `tools`. |
+| `true` | On. Our instructions go after your own system message. |
+| `false` | Nothing is added or looked up. The model gets the messages as you sent them. |
+
+It needs the last message to be from the `user`. What is added: a short instruction with today's date, up to eight results and Jett's own facts, together at most 2000 tokens, and `temperature` 0.3 if you set none. They are billed as prompt tokens. If your prompt leaves no room for them in the model's context, nothing is added.
+
+Not every question is searched for. Small talk, sums, requests to write, translate or change text, questions over 600 characters, and chats with a message over 2000 characters are not. A follow-up such as "What does it do?" is searched together with the question before it. The query goes to TinyFish without any account data.
+
+Each account has 50 free searches a day (UTC). After that each costs 50000 base units (0.005 USDC), which is held with the rest of the call and shown in `jett_receipt.fields.search_fee`. It is part of `charged` and goes to Jett, not to the node. A search is free and not counted if it fails, finds nothing, or repeats one from the last 24 hours. Calls without a key pay no extra fee. If your credit covers the call but not the fee, you get the `402` with a hint to set `web_search` to `false`.
 
 ### Receipt
 
@@ -49,11 +66,11 @@ The amount depends on the request: `price = max(100000, ceil(reserve * price_per
   "msg": "jett-receipt-v3|<job>|<payer>|<node payout address>|<model>|<tokens>|<sha256 request>|<sha256 response content>|<x402 tx>|<unix ts>",
   "sig": "<128 hex, ed25519 over msg>", "pubkey": "<64 hex>",
   "fields": {"job": "...", "payer": "...", "node": "...", "node_payout": "G...", "model": "...", "tokens": 46,
-             "charged": "46", "request_sha256": "...", "response_sha256": "...", "x402_tx": "...", "ts": 1797716103}
+             "charged": "46", "search_fee": "0", "request_sha256": "...", "response_sha256": "...", "x402_tx": "...", "ts": 1797716103}
 }
 ```
 
-`request_sha256` is over the normalised JSON forwarded to the node (keys sorted). `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is the prompt tokens plus the coordinator's own count of the answer (its text, and any `tool_calls` as JSON), capped at the reservation. The node's reported usage is not billed. Only what is counted is returned: each message has `role`, `content` and `tool_calls`, and anything else a node sends (such as `reasoning_content`) is dropped. Tool calls are counted but not covered by `response_sha256`. `model` is the catalog id the caller asked for. `charged` is what the call cost in asset base units (not part of the signed message). For a credit call, `payer` is `account:<user id>` and `x402_tx` is empty.
+`request_sha256` is over your request as normalised above (keys sorted), before sources are added to it, so you can check it. `response_sha256` is over the answer text (`choices[*].message.content` joined with `\n`). `tokens` is the prompt tokens (with the sources) plus the coordinator's own count of the answer (its text, and any `tool_calls` as JSON), capped at the reservation. The node's reported usage is not billed. Only what is counted is returned: each message has `role`, `content` and `tool_calls`, and anything else a node sends (such as `reasoning_content`) is dropped. Tool calls are counted but not covered by `response_sha256`. `model` is the catalog id the caller asked for. `charged` is what the call cost in asset base units (not part of the signed message). For a credit call, `payer` is `account:<user id>` and `x402_tx` is empty.
 
 ### Errors
 
@@ -62,7 +79,7 @@ JSON `{"error": "..."}` unless noted.
 | Status | Meaning |
 |---|---|
 | 401 | API key unknown or revoked. |
-| 400 | Body is not a JSON object, `model` or `messages` is missing, a message holds anything but text, the prompt plus `max_tokens` does not fit the model's context, a prompt without a key is over 8192 tokens, or `PAYMENT-SIGNATURE` is malformed or carries no signed auth entry. |
+| 400 | Body is not a JSON object, `web_search` is not true or false, `model` or `messages` is missing, a message holds anything but text, the prompt plus `max_tokens` does not fit the model's context, a prompt without a key is over 8192 tokens, or `PAYMENT-SIGNATURE` is malformed or carries no signed auth entry. |
 | 402 | Payment required or rejected (with a fresh `PAYMENT-REQUIRED` header): missing, does not match the requirements, already used, rejected by the facilitator, or settlement failed. The node did no work unless the message says settlement failed. |
 | 404 | `model` is not in the catalog. Checked before any payment. |
 | 413 / 415 | Body too large (over 8 MB): plain text from the HTTP layer. |

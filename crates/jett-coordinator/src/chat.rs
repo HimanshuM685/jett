@@ -2,8 +2,10 @@
 use crate::{
     account,
     catalog::Model,
-    db, db_down, err, hex,
-    nodes::{pick, Dispatch, Served},
+    db, db_down, err,
+    ground::{self, Source},
+    hex,
+    nodes::{can_answer, pick, Dispatch, Served},
     proto::{Job, ToNode},
     x402::{self, check_payment, PayGuard, Settlement, CHAT},
     Hub, MAX_ATTEMPTS, S,
@@ -100,8 +102,12 @@ enum Pay {
 struct Ctx {
     body_hash: String,
     model: String,
+    /// What the caller wrote and what `ground` added.
     prompt_tokens: u64,
     reserve: u64,
+    /// What `ground` added sources from, and what the search cost (part of `amount`).
+    sources: Vec<Source>,
+    search_fee: u64,
     /// The most this call can cost: what was held or what the x402 payment is for.
     amount: u64,
     pay: Pay,
@@ -153,6 +159,14 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
             "message content must be text: a string, or parts of type \"text\"",
         );
     }
+    if !matches!(
+        obj.get("web_search"),
+        None | Some(Value::Null | Value::Bool(_))
+    ) {
+        return err(StatusCode::BAD_REQUEST, "web_search must be true or false");
+    }
+    let mut plan = ground::plan(&obj);
+    let room = if plan.is_some() { ground::ROOM } else { 0 };
     // We set the cost ceiling; callers cannot widen it. Streaming isn't supported yet.
     let max = ["max_tokens", "max_completion_tokens"]
         .iter()
@@ -169,19 +183,23 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     let counted = tokio::task::spawn_blocking(move || {
         let model = all.get(&id).unwrap();
         if let (true, Some(m)) = (trim, obj.get_mut("messages").and_then(Value::as_array_mut)) {
-            forget_oldest(model, m, model.context.saturating_sub(max))?;
+            forget_oldest(model, m, model.context.saturating_sub(max + room))?;
         }
         let n = prompt_tokens(model, &obj)?;
         Ok::<_, String>((obj, n))
     });
-    let (obj, prompt_tokens) = match counted.await.unwrap_or_else(|e| Err(e.to_string())) {
+    let (obj, mut prompt_tokens) = match counted.await.unwrap_or_else(|e| Err(e.to_string())) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("{e}");
             return err(StatusCode::INTERNAL_SERVER_ERROR, "cannot count tokens");
         }
     };
-    let reserve = prompt_tokens + max;
+    let mut reserve = prompt_tokens + max + room;
+    if plan.is_some() && reserve > model.context {
+        plan = None; // the caller's own text comes first
+        reserve -= room;
+    }
     if reserve > model.context {
         let m = format!(
             "prompt ({prompt_tokens} tokens) plus max_tokens ({max}) exceeds the model's context of {}",
@@ -189,15 +207,33 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
         );
         return err(StatusCode::BAD_REQUEST, &m);
     }
-    let body = Value::Object(obj);
-    let body_hash = hex(&Sha256::digest(body.to_string())); // serde_json maps are sorted, so this is deterministic
+    let mut body = Value::Object(obj);
+    // Before we add sources, so the caller can check it. serde_json maps are sorted, so this is deterministic.
+    let body_hash = hex(&Sha256::digest(body.to_string()));
     let reading = Duration::from_secs(prompt_tokens / READ_PER_SEC);
     let patience = h.cfg.job_timeout + reading; // for one node
     let mut budget = h.cfg.job_timeout.saturating_mul(MAX_ATTEMPTS as u32) + reading;
     let mut amount = x402::price(reserve, model.price_per_1k);
+    let query = plan.as_ref().and_then(|p| p.query.clone());
+    let mut found = match (&h.search, &query) {
+        (Some(s), Some(q)) => s.remembered(q),
+        _ => None,
+    };
+    // Nobody pays for a search whose question no node can answer now.
+    let search = h.search.as_ref().zip(query);
+    let search = search.filter(|_| found.is_none() && can_answer(&h, &model.id, reserve));
+    let mut search_fee = 0;
     let mut talk = None;
     let pay = match account {
         Some(user) => {
+            if search.is_some() {
+                match db::take_search(&h.db, &user).await {
+                    Ok(n) if n > ground::FREE_PER_DAY => search_fee = ground::SEARCH_FEE,
+                    Ok(_) => {}
+                    Err(e) => return db_down(e),
+                }
+                amount += search_fee;
+            }
             let messages = body["messages"].as_array();
             talk = messages.map(|m| conversation(&user, &model.id, m));
             let id = uuid::Uuid::new_v4().to_string();
@@ -212,7 +248,14 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
                     },
                 },
                 Ok(false) => {
-                    let m = format!("insufficient credit: this call can cost up to {amount} base units; top up at /v1/credits/topup");
+                    if search.is_some() {
+                        uncount(&h, &user).await;
+                    }
+                    let without = match search_fee {
+                        0 => "",
+                        _ => " (or send \"web_search\": false to save the search fee)",
+                    };
+                    let m = format!("insufficient credit: this call can cost up to {amount} base units; top up at /v1/credits/topup{without}");
                     return err(StatusCode::PAYMENT_REQUIRED, &m);
                 }
                 Err(e) => return db_down(e),
@@ -238,11 +281,39 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
             }
         }
     };
+    let started = tokio::time::Instant::now();
+    if let Some((s, q)) = search {
+        let sources = s.ask(&q).await.unwrap_or_else(|e| {
+            eprintln!("web search failed, answering without: {e}");
+            vec![]
+        });
+        // Finding nothing is free. The rest of the hold goes back with the charge.
+        if let (true, Pay::Credit { hold }) = (sources.is_empty(), &pay) {
+            uncount(&h, &hold.user).await;
+            search_fee = 0;
+        }
+        found = Some(sources);
+    }
+    let mut sources = vec![];
+    if let Some(p) = plan {
+        match p.apply(model, &mut body, &found.unwrap_or_default()) {
+            Ok((used, added)) => {
+                sources = used;
+                prompt_tokens += added;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "cannot count tokens");
+            }
+        }
+    }
     let ctx = Ctx {
         body_hash,
         model: model.id.clone(),
         prompt_tokens,
         reserve,
+        sources,
+        search_fee,
         amount,
         pay,
     };
@@ -252,7 +323,6 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     let mut tried = vec![];
     let mut timed_out = false;
     let mut node_error = None;
-    let started = tokio::time::Instant::now();
     for _ in 0..MAX_ATTEMPTS {
         let wait = patience.min(budget.saturating_sub(started.elapsed()));
         if wait.is_zero() {
@@ -321,6 +391,12 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
         }
     }
     all_failed(timed_out, node_error)
+}
+
+async fn uncount(h: &Hub, user: &str) {
+    if let Err(e) = db::return_search(&h.db, user).await {
+        eprintln!("a search that found nothing stays counted: {e}");
+    }
 }
 
 /// Whether a message carries only text. A model server may fetch the URL in an `image_url` part, which
@@ -491,7 +567,8 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
             (c.amount, payer.clone(), tx, Some(paid))
         }
         Pay::Credit { hold } => {
-            let charged = x402::price(tokens, model.price_per_1k).min(c.amount);
+            let charged = x402::price(tokens, model.price_per_1k) + c.search_fee;
+            let charged = charged.min(c.amount);
             (
                 charged,
                 format!("account:{}", hold.user),
@@ -514,7 +591,9 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
         c.model,
         c.body_hash
     );
-    let node_share = (charged as u128 * h.cfg.node_share as u128 / 100) as u64;
+    // The node did no searching.
+    let earned = charged - c.search_fee;
+    let node_share = (earned as u128 * h.cfg.node_share as u128 / 100) as u64;
     let held = match &c.pay {
         Pay::Credit { hold } => Some((hold.id.as_str(), hold.user.as_str())),
         Pay::X402 { .. } => None,
@@ -558,11 +637,16 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
             "EARNINGS NOT SAVED: job {job_id}, x402 tx {tx}, {node_share} to account {owner}: {e}"
         ),
     }
+    if !c.sources.is_empty() {
+        let list = c.sources.iter();
+        let list = list.map(|s| json!({"title": s.title, "url": s.url}));
+        out["jett_sources"] = list.collect();
+    }
     let sig = hex(&h.cfg.key.sign(msg.as_bytes()).to_bytes());
     out["jett_receipt"] = json!({
         "msg": msg, "sig": sig, "pubkey": h.pubkey(),
         "fields": {"job": job_id, "payer": payer, "node": nid, "node_payout": payout, "model": c.model, "tokens": tokens,
-                   "charged": charged.to_string(), "request_sha256": c.body_hash, "response_sha256": resp_hash,
+                   "charged": charged.to_string(), "search_fee": c.search_fee.to_string(), "request_sha256": c.body_hash, "response_sha256": resp_hash,
                    "x402_tx": tx, "ts": ts},
     });
     let mut resp = (StatusCode::OK, Json(out)).into_response();

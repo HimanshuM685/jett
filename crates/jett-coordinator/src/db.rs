@@ -126,6 +126,32 @@ pub async fn balance(db: &PgPool, user: &str) -> sqlx::Result<i64> {
     Ok(b.unwrap_or(0))
 }
 
+/// Count a web search, and return which one of the day (UTC) it is for this account.
+pub async fn take_search(db: &PgPool, user: &str) -> sqlx::Result<i32> {
+    let n: Option<i32> = sqlx::query_scalar(
+        "UPDATE accounts SET search_day = d.today,
+                searches = CASE WHEN search_day = d.today THEN searches + 1 ELSE 1 END
+         FROM (SELECT (now() AT TIME ZONE 'utc')::date AS today) d
+         WHERE user_id = $1 RETURNING searches",
+    )
+    .bind(user)
+    .fetch_optional(db)
+    .await?;
+    Ok(n.unwrap_or(1)) // no account yet: it has no credit for a call either
+}
+
+/// Uncount a search that found nothing.
+pub async fn return_search(db: &PgPool, user: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE accounts SET searches = searches - 1
+         WHERE user_id = $1 AND searches > 0 AND search_day = (now() AT TIME ZONE 'utc')::date",
+    )
+    .bind(user)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Take `amount` from the balance if it is all there, and remember it under `id` until the call is
 /// recorded or refunded. A call that isn't over after `secs` never will be. false: not enough credit.
 pub async fn hold(db: &PgPool, id: &str, user: &str, amount: u64, secs: u64) -> sqlx::Result<bool> {

@@ -166,6 +166,15 @@ pre { background: rgba(0,0,0,.35); border: 1px solid var(--line); border-radius:
 .composer textarea { display: block; width: 100%; min-height: 27px; max-height: 200px; outline: none; resize: none; field-sizing: content; font-size: 17px; line-height: 1.55; caret-color: currentColor; }
 .composer textarea::placeholder { color: var(--muted); opacity: 1; }
 .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.search-switch { display: flex; align-items: center; gap: 7px; min-height: 36px; margin-left: auto; color: var(--text-soft); font-size: .85rem; white-space: nowrap; cursor: pointer; }
+.search-switch input { appearance: none; flex: none; width: 28px; height: 16px; border-radius: 99px; background: rgba(232,235,247,.22); cursor: pointer; transition: background-color .15s; }
+.search-switch input::before { content: ""; display: block; width: 12px; height: 12px; margin: 2px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.search-switch input:checked { background: #5f86f2; }
+.search-switch input:checked::before { transform: translateX(12px); }
+.sources h3 { font-family: inherit; font-size: inherit; font-weight: 500; letter-spacing: 0; }
+.sources ol { list-style: decimal; padding-left: 1.4rem; margin-top: .35rem; }
+.sources li { overflow-wrap: anywhere; }
+.sources li + li { margin-top: .2rem; }
 .send { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; background: #e9eaf0; color: #1c1c1c; transition: background .2s, color .2s; }
 .send:hover:not(:disabled) { background: #fff; }
 .send:disabled { background: #333; color: #8c8c8c; }

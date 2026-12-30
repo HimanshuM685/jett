@@ -112,7 +112,8 @@ export function AddComputer({ create, coordinator, offers, online }: {
   online: string[];
 }) {
   const [label, setLabel] = useState("");
-  const [models, setModels] = useState(offers.slice(0, 1).map((m) => m.id));
+  // The first small one. The best model comes first in the list, but it needs more memory and time.
+  const [models, setModels] = useState(() => [offers.find((m) => m.download_bytes < 2e9) ?? offers[0]].flatMap((m) => m?.id ?? []));
   const [r, setR] = useState<Result | null>(null);
   const [pending, start] = useTransition();
   const token = r?.ok ? r.value : undefined;

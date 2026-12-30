@@ -7,7 +7,7 @@ import { currentUser } from "@/lib/session";
 
 const refuse = (status: number, error: string) => Response.json({ error }, { status });
 
-/** Asks a model for the signed-in user: `{model, text, chat?}`. Returns the chat's id at once. */
+/** Asks a model for the signed-in user: `{model, text, chat?, search?}`. Returns the chat's id at once. */
 export async function POST(req: Request) {
   if (!fromOurPage(req.headers)) return refuse(403, "Chat works on this website only. Use the API from elsewhere.");
   const user = await currentUser();
@@ -26,7 +26,7 @@ export async function POST(req: Request) {
   if ("error" in saved) return refuse(saved.status, saved.error);
   after(() =>
     answer(db, { url: config.coordinator(), token: config.internalToken() }, user.id, {
-      ...saved, model: model.id, context: model.context_length, patience: 60_000,
+      ...saved, model: model.id, context: model.context_length, patience: 60_000, search: q.search !== false,
     }),
   );
   return Response.json({ chat: saved.chat });

@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { catalogModels } from "@/lib/catalog";
+import { config } from "@/lib/config";
 import { currentUser } from "@/lib/session";
 import { Composer } from "./composer";
 import { FieldControls } from "./field/controls";
@@ -16,7 +17,7 @@ export default async function Home() {
           <p className="home-sub">AI Inference X402</p>
         </div>
         <div className="hero-anim flex w-full flex-col items-center gap-6" style={{ animationDelay: "90ms" }}>
-          <Composer models={list} signedIn={!!user} />
+          <Composer models={list} signedIn={!!user} canSearch={config.search()} />
           <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-3">
             <Link className="home-link" href={user ? "/dashboard" : "/signin"}>
               {user ? "Dashboard" : "Get an API key"} <span aria-hidden="true">→</span>

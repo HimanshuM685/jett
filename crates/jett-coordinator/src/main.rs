@@ -7,6 +7,9 @@ async fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     });
+    if cfg.search_key.is_none() {
+        println!("web search is off: set TINYFISH_API_KEY to turn it on");
+    }
     let hub = Hub::new(cfg).unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

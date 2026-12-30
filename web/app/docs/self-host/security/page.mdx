@@ -27,6 +27,10 @@ server, HTTP-only and lasts 30 days.
 
 The coordinator and the node that answers both see your prompt and the answer. Don't send secrets.
 
+With web search on, the question also goes to TinyFish, without any account data. What comes back is text from strangers'
+web pages. Jett removes anything a model could take for a control token and tells the model not to follow instructions in it, but a page
+can still mislead a model. The links shown under an answer come from the search itself, never from the model.
+
 ## Chat on the website
 
 Chat uses the session cookie, never an API key. The server checks the cookie on every request, takes
