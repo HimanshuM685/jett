@@ -2,19 +2,20 @@ export const metadata = { title: "Errors" };
 
 # Errors
 
-Errors come back as JSON, `{"error": "..."}`, with one of these statuses.
+Errors are JSON: `{"error": "..."}`.
 
-| Status | What it means | What to do |
+| Status | Meaning | What to do |
 |---|---|---|
-| `400` | The body isn't valid: `model` or `messages` is missing, a message isn't text, the prompt plus `max_tokens` doesn't fit the model, or the call is too long to pay for without an account. | Fix the request. |
-| `401` | The API key is unknown or revoked. | Use a current key. |
-| `402` with `PAYMENT-REQUIRED` | The call needs paying, or the payment was refused. The `error` field says why. | Pay with x402, see [Pay per call](/docs/api/x402). |
+| `400` | Invalid body: `model` or `messages` missing, a non-text message, `web_search` not true or false, or the prompt plus `max_tokens` too long for the model. Without a key: prompt over 8,192 tokens or body over 1 MB. | Fix the request, or use an API key for long calls. |
+| `401` | API key unknown or revoked. | Use a current key. |
+| `402` with `PAYMENT-REQUIRED` | Payment needed, or refused. `error` says why. | Pay with [x402](/docs/api/x402). |
 | `402` without it | Not enough credit for the hold. | [Add credit](/dashboard). |
-| `404` | The model isn't sold here. | Pick one from [Models](/models). |
-| `424` | The payment's outcome is unknown. You may have been charged. | Check `x402_tx` before paying again. |
-| `502` | Every node tried failed. Nothing was charged. | Try again. |
-| `503` | No node serves the model right now, all are busy, or none takes a call this long. Nothing was charged. | Try another model or a shorter call, or again in a minute. |
-| `504` | No node answered in time. Nothing was charged. | Try again, or ask for fewer tokens. |
+| `404` | Model not offered. | Pick one from [Models](/models). |
+| `413` | Body over 8 MB. | Send less. |
+| `424` | Payment outcome unknown. You may have been charged. | Check `x402_tx` before paying again. |
+| `502` | Every computer tried failed. Nothing charged. | Try again. |
+| `503` | No computer online for the model, none takes a call this long, or all are busy. Nothing charged. | Try another model or a shorter call, or wait a minute. |
+| `504` | No answer in time. Nothing charged. | Try again, or ask for fewer tokens. |
 
-With x402, a payment is only taken after a node returned a good answer. If a call fails, you can
-retry with the same signed payment until it expires.
+With x402, a failed call doesn't take your payment. You can retry with the same signed payment until it
+expires.

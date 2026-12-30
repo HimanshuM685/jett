@@ -2,8 +2,8 @@ export const metadata = { title: "Receipts" };
 
 # Receipts
 
-Every answer comes with `jett_receipt`, a record of the call that Jett signed with its ed25519 key.
-You can check it later, without trusting the database.
+Every answer includes `jett_receipt`, signed by Jett with ed25519. You can check it without trusting our
+database.
 
 ```json
 "jett_receipt": {
@@ -16,15 +16,15 @@ You can check it later, without trusting the database.
 
 ## What it proves
 
-- Jett charged this payer for this many tokens of this model, at this time.
-- The request and the answer hash to these values. Change one character and the hash changes. The request is
-  hashed as you sent it, before Jett adds sources.
-- This node's wallet was credited for the work.
+- This payer was charged for this many tokens of this model, at this time.
+- The request and the answer hash to these values. The request is hashed as you sent it, before sources
+  are added.
+- This wallet was credited for the work.
 
-It doesn't prove the node ran the model it claims. Nothing checks the inference itself yet.
+It doesn't prove the computer ran the model it claims. Nothing checks the inference itself.
 
-## Checking one
+## Verify one
 
-Get Jett's public key from `GET $JETT_URL/pubkey`, then verify the signature over `msg`.
+Get the public key from `GET https://jett.007575.xyz/pubkey` and verify `sig` over `msg`.
 [`examples/verify_receipt.mjs`](https://github.com/HimanshuM685/jett/blob/main/examples/verify_receipt.mjs)
-does it in a few lines. `charged` and `search_fee` are in `fields` but not in the signed message.
+does it. `charged` and `search_fee` are in `fields` but not in the signed message.

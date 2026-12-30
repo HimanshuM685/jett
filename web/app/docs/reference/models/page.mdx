@@ -2,41 +2,44 @@ export const metadata = { title: "Models and prices" };
 
 # Models and prices
 
-[Models](/models) shows the live list, with prices and how many nodes serve each model right now.
+[Models](/models) shows the live list, with how many computers serve each model now.
 
-| Model | Size | Context, in tokens | Licence | Price |
-|---|---|---|---|---|
-| `qwen3.5-4b` | 2.7 GB | 262,144 | Apache 2.0 | 0.10 USDC per million tokens |
-| `spark-x2.5-4b` | 2.6 GB | 500,000 | Apache 2.0 | 0.10 USDC per million tokens |
-| `spark-x2.5-1.7b` | 1.1 GB | 500,000 | Apache 2.0 | 0.10 USDC per million tokens |
-| `llama-3.2-1b-instruct` | 0.8 GB | 131,072 | Llama 3.2 Community | 0.10 USDC per million tokens |
-| `qwen2.5-1.5b-instruct` | 1.1 GB | 32,768 | Apache 2.0 | 0.10 USDC per million tokens |
-| `smollm2-1.7b-instruct` | 1.1 GB | 8,192 | Apache 2.0 | 0.10 USDC per million tokens |
+| Model | Download | Context, tokens | Licence |
+|---|---|---|---|
+| `qwen3.5-4b` | 2.7 GB | 262,144 | Apache 2.0 |
+| `spark-x2.5-4b` | 2.6 GB | 500,000 | Apache 2.0 |
+| `spark-x2.5-1.7b` | 1.1 GB | 500,000 | Apache 2.0 |
+| `llama-3.2-1b-instruct` | 0.8 GB | 131,072 | Llama 3.2 Community |
+| `qwen2.5-1.5b-instruct` | 1.1 GB | 32,768 | Apache 2.0 |
+| `smollm2-1.7b-instruct` | 1.1 GB | 8,192 | Apache 2.0 |
 
-You pay for prompt and answer tokens together, counted with each model's own tokenizer.
+Every model costs **0.10 USDC per million tokens**, prompt and answer together, counted with the model's
+own tokenizer. An answer is at most 2,048 tokens.
 
-## Which one to pick
+## Choosing a model
 
-`qwen3.5-4b` gave the most right answers in our test: 96% of 50 questions, with web search on. The smaller ones got 86% to 92% and
-answer faster. We didn't test `llama-3.2-1b-instruct` and `smollm2-1.7b-instruct`. For texts over 262,144 tokens, take a Spark model. All of them can still make things up, most of all about
-names that don't exist.
+On 50 questions with known answers, with web search on:
+
+| Model | Correct |
+|---|---|
+| `qwen3.5-4b` | 96% |
+| `qwen2.5-1.5b-instruct` | 92% |
+| `spark-x2.5-4b` | 90% |
+| `spark-x2.5-1.7b` | 86% |
+
+With 50 questions, each figure can be off by about 10 points. `llama-3.2-1b-instruct` and
+`smollm2-1.7b-instruct` weren't tested. For texts over 262,144 tokens, use a Spark model. Every model
+can still make things up, most often about names that don't exist.
 
 ## Long calls
 
-Context is the prompt and the answer together. Not every computer takes calls that long: it depends on
-its memory and its speed. `context_online` in `GET /v1/models` is the longest call that an online computer takes
-right now. A longer one gets a `503` and costs nothing.
+Context is prompt plus answer. Not every computer takes a model's full context. `context_online` in
+`GET /v1/models` is the longest call an online computer takes now. A longer call gets `503` and costs
+nothing.
 
-Reading a long prompt takes time, so Jett waits longer for it: a second more for every 50 tokens. Calls
-[paid without an account](/docs/api/x402) have to finish within three minutes, so their prompt is limited to 8,192 tokens. Use an API key for
-longer ones. A request can be up to 8 MB.
-
-## Why this price
-
-0.10 per million is what hosted APIs charge for models this size. Jett isn't cheaper than them, and we
-don't claim it is. What it offers is paying from a wallet with no signup, and letting anyone serve.
+Jett waits one extra second for every 50 prompt tokens. With an API key, a request can be up to 8 MB.
+[Calls without an account](/docs/api/x402) are limited to 8,192 prompt tokens.
 
 ## Units
 
-Amounts in the API are in USDC's smallest unit. USDC has seven decimal places, so `10000000` is 1 USDC
-and `100000` is 0.01.
+Amounts are in USDC base units, 7 decimals: `10000000` is 1 USDC and `100000` is 0.01 USDC.

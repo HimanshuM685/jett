@@ -1,0 +1,34 @@
+export const metadata = { title: "Privacy and security" };
+
+# Privacy and security
+
+## Who sees your prompts
+
+- **Jett's server** sees every prompt and answer.
+- **The contributor** whose computer answers sees what is sent to the model. The node keeps prompts in
+  memory and doesn't write them to disk, but we can't check what a contributor's machine does.
+- **TinyFish**, our search provider, gets your question when web search runs, without your name or
+  account. Turn it off with `"web_search": false` or the **Web search** switch.
+
+Don't send passwords, keys or anything confidential.
+
+## Chats
+
+Saved chats stay until you delete them. Only your account can open them. They aren't encrypted in our
+database, so Jett's operators can read them.
+
+## Keys and money
+
+- Wallet keys for Google accounts are encrypted on our server. Whoever holds both our database and our
+  encryption key controls those wallets.
+- With wallet sign-in, we never see your key.
+- API keys and node tokens are stored as hashes. We can't show them again.
+- Jett's server holds the treasury key to pay out automatically. Credit and unpaid earnings sit in the
+  treasury until they're paid out.
+
+## What Jett can't prove
+
+[Receipts](/docs/api/receipts) prove what you were charged and what was answered. They don't prove which
+model the computer ran.
+
+Jett runs on Stellar testnet. It isn't ready for real money.

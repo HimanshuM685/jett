@@ -2,30 +2,28 @@ export const metadata = { title: "Top up, withdraw, send" };
 
 # Top up, withdraw, send
 
-Your dashboard has two balances. **Credit** is money inside Jett that pays for chats and API calls. **Wallet** is
-what's on Stellar, in your account's wallet.
+The [dashboard](/dashboard) shows two balances. **Credit** is held by Jett and pays for chats and API
+calls. **Wallet** is what your Stellar wallet holds.
 
 ## Add credit
 
-Moves USDC from your wallet to Jett's treasury, and adds the same amount to your credit. It's an x402
-payment, so it shows on Stellar. The smallest is 0.01 USDC.
+Pays USDC from your wallet to Jett's treasury with x402, and adds the same amount to your credit. The
+minimum is 0.01 USDC.
 
-- **Signed in with Google:** the money comes from the wallet we hold for you. The dashboard shows how much
-  is in it. To pay from your own wallet once, open **Pay with Freighter instead**. Jett doesn't keep that
-  wallet linked.
-- **Signed in with your wallet:** you approve the payment in Freighter.
+- Google account: paid from the wallet we hold. **Pay with Freighter instead** pays once from your own
+  wallet, without linking it.
+- Wallet sign-in: approve it in Freighter.
 
 ## Withdraw credit
 
-Moves unspent credit back to your wallet. The credit leaves your balance first, then the treasury
-pays you. If the network refuses the payment, the credit comes back. If we can't tell at first, the
-row shows **Confirming** until it settles, usually within ten minutes.
+Pays unspent credit back to your wallet. The credit leaves your balance, then the treasury sends the
+payment.
 
-Credit held for a call that's still running can't be withdrawn until the call ends.
-
-Some servers turn withdrawals off. The dashboard says so when they're off.
+- If the network refuses it, the credit comes back.
+- If the result isn't known at once, the row shows **Confirming**, usually for less than 10 minutes.
+- Credit held for a call in progress can't be withdrawn until the call ends.
 
 ## Send (Google accounts)
 
-Sends USDC from the wallet we hold to any Stellar address that holds USDC. Check the address: like any
-Stellar payment, it can't be undone. With your own wallet, send from Freighter instead.
+Sends USDC from the wallet we hold to any Stellar address that can hold USDC. Stellar payments can't be
+reversed, so check the address.

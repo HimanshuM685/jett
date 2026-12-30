@@ -2,44 +2,47 @@ export const metadata = { title: "API keys and credit" };
 
 # API keys and credit
 
-An API key lets you pay for calls from your credit. It's the cheapest way to use Jett for more than
-a few calls.
-
-## How a call is charged
-
-Before a call runs, Jett sets aside enough credit for the prompt plus `max_tokens`. When the answer
-comes back, you pay for the tokens actually used, and the rest is returned. A call that fails costs
-nothing. `jett_receipt.fields.charged` in the response is what the call cost, in USDC's smallest
-unit (seven decimal places).
-
-Questions are looked up on the web first, and `jett_sources` lists the pages. 50 searches a day are free, then each costs
-0.005 USDC, which is part of `charged`. Send `"web_search": false` to turn it off for a call. It's also off when you
-send a system message or `tools`, unless you set it to `true`.
-
-If your credit can't cover the hold, you get a `402` with no `PAYMENT-REQUIRED` header. Add credit
-and try again.
+With an API key, calls are paid from your credit and you pay only for the tokens used.
 
 ## Keys
 
-Create keys on the [dashboard](/dashboard). We show a key once and keep only a hash of it. Send it
-as a bearer token:
+Create keys on the [dashboard](/dashboard). A key is shown once, and we keep only its hash. Revoking a
+key stops it on the next call.
 
 ```bash
-curl $JETT_URL/v1/chat/completions \
+curl https://jett.007575.xyz/v1/chat/completions \
   -H "authorization: Bearer $JETT_API_KEY" \
   -H "content-type: application/json" \
   -d '{"model": "llama-3.2-1b-instruct", "max_tokens": 100,
        "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-Revoke a key on the dashboard and it stops working on the next call.
+## How a call is charged
+
+1. Before the call, Jett holds enough credit for the prompt plus `max_tokens`. Without `max_tokens`,
+   it holds for 1,024 answer tokens.
+2. After the answer, you pay for the tokens used. The rest of the hold comes back.
+3. A failed call costs nothing.
+
+`jett_receipt.fields.charged` is the cost, in USDC base units (7 decimals: `10000000` is 1 USDC).
+
+If your credit can't cover the hold, you get `402` without a `PAYMENT-REQUIRED` header.
+
+## Web search
+
+Questions are looked up on the web before the model answers, and `jett_sources` lists the pages. Each
+account gets 50 searches a day free (UTC). After that a search costs 0.005 USDC, included in `charged`
+and shown in `fields.search_fee`. A search that fails or finds nothing is free.
+
+- `"web_search": false` sends your request to the model exactly as written.
+- Requests with a `system` message or `tools` aren't searched unless you set `"web_search": true`.
 
 ## Credit from code
 
 ```bash
-curl $JETT_URL/v1/credits -H "authorization: Bearer $JETT_API_KEY"
+curl https://jett.007575.xyz/v1/credits -H "authorization: Bearer $JETT_API_KEY"
 ```
 
 To top up from a script, `POST /v1/credits/topup` with `{"amount": "<base units>"}` and pay the `402`
-with x402, as in [`examples/topup.mjs`](https://github.com/HimanshuM685/jett/blob/main/examples/topup.mjs).
-The smallest top-up is `100000`, which is 0.01 USDC.
+with x402. The minimum is `100000` (0.01 USDC).
+[`examples/topup.mjs`](https://github.com/HimanshuM685/jett/blob/main/examples/topup.mjs) does it.

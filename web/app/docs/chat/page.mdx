@@ -2,52 +2,48 @@ export const metadata = { title: "Chat" };
 
 # Chat
 
-Ask something on the [front page](/) or in [Chat](/chats). You need to be signed in and have some
-credit, but no API key.
+Ask from the [front page](/) or in [Chat](/chats). You need to be signed in and have credit. No API key
+is needed.
 
-## Where answers come from
+## Sources
 
-Before the model answers, Jett looks your question up: in its own facts about Jett, x402, Stellar and USDC, and
-on the web. The pages are listed under the answer, and a number like [2] in the text says which one was used.
-Follow the link when it matters. Small models still get things wrong, even with the right page in front of them.
+Before the model answers, Jett looks the question up in its own notes about Jett, x402, Stellar and USDC,
+and on the web. The pages used are listed under the answer, and a number like [2] in the text points to
+one. Small models still make mistakes, so check the source when it matters.
 
-Greetings, sums, writing, translating and long texts aren't looked up. You can turn **Web search** off in the message box, and it stays off
-until you turn it on again.
+Greetings, sums, writing, translation and long texts aren't looked up. The **Web search** switch in the
+message box turns search off until you turn it back on.
 
-## What it costs
+## Cost
 
-The same as a call to the API: the tokens of what is sent and of the answer, at the model's
-[price](/models). The cost is shown under each answer and comes out of your credit. An answer that
-fails costs nothing, and **Try again** asks once more.
+Each answer costs the tokens sent and received, at the model's [price](/docs/reference/models), taken from
+your credit. The cost is shown under the answer. A failed answer costs nothing, and **Try again** asks
+again.
 
-You have 50 free web searches a day. After that each costs 0.005 USDC, shown next to the answer's cost. A search
-that finds nothing is free.
+- 50 web searches a day are free. After that, each costs 0.005 USDC, shown next to the answer's cost.
+  A search that finds nothing is free.
+- Every message is sent with the conversation before it, so later messages in a long chat cost more.
+  The box shows the chat's length and the rough cost of the next message.
 
-Each question is sent with the conversation before it, so the same question costs more in a long
-chat than in a new one. Under the box you see how long the chat is and about what the next message costs.
-
-## What it remembers
-
-A chat remembers itself, not your other chats. When it gets too long for the model, the oldest
-messages are left out of what the model gets. They stay on your screen. Start a new chat when you
-change the subject: it's cheaper, and small models get confused less.
+Start a new chat for a new subject. It's cheaper, and small models do better with less to read.
 
 ## Limits
 
-- One answer at a time in a chat, and three over all your chats.
-- A message can be as long as the model takes. Spark takes 500,000 tokens, about 370,000 English words.
-  An answer has about 750 words at most.
-- Long texts take time. A recent laptop reads 30,000 tokens in one or two minutes, and 500,000 in about an
-  hour. The next question in the same chat is quick, if the same computer is still online.
-- Someone has to be online whose computer takes a chat that long. If nobody is, Jett says so and you aren't
-  charged.
-- Text only. An answer appears when it is complete.
+| Limit | Value |
+|---|---|
+| Answers you can wait for at once | 1 per chat, 3 across all chats |
+| Answer length | 1,024 tokens, about 750 words |
+| Message length | Up to the model's context, for example 500,000 tokens for Spark models |
+| Content | Text only. The answer appears when it's complete. |
 
-You can close the page while you wait. The answer will be there when you come back.
+When a chat outgrows the model, the oldest messages are left out of what the model reads. They stay on
+your screen.
 
-## Who can read it
+Long texts take time. On an Apple M5 laptop, `spark-x2.5-1.7b` took 60 minutes for a 499,320-token
+prompt. Calls only go to computers that take a call that long. If none is online, Jett says so and
+nothing is charged. You can close the page while you wait: the answer is saved.
 
-Your chats are saved in Jett's database until you delete them, and only your account can open them.
-They aren't encrypted there, so whoever runs this Jett can read them. The contributor whose computer
-answers sees what is sent to the model. With web search on, your question also goes to
-[TinyFish](https://www.tinyfish.ai), the search service, without your name or account. Don't put secrets in a chat.
+## Who can read your chats
+
+Chats are kept until you delete them, and only your account can open them. They aren't encrypted in our
+database. See [Privacy and security](/docs/accounts/security).

@@ -2,61 +2,56 @@ export const metadata = { title: "Getting started" };
 
 # Getting started
 
-This takes you from nothing to your first answer. You need a browser, and either a Google account
-or the [Freighter](https://www.freighter.app) wallet extension.
+From no account to your first API answer, in five steps.
 
 ## 1. Sign in
 
-Open [Sign in](/signin) and pick one:
+Open [Sign in](/signin) and choose one:
 
-- **Continue with Google.** We create a Stellar wallet for you and keep its key, encrypted, on our
-  server. On testnet it comes funded with test XLM and ready to hold USDC.
-- **Use wallet.** Freighter asks you to sign a short message that proves the address is yours. It
-  moves no money. Your own wallet becomes your account's wallet, and we never see its key.
+- **Continue with Google.** We create a Stellar wallet for your account and keep its key, encrypted. It
+  comes with test XLM for network fees and can hold USDC from the start.
+- **Use wallet.** [Freighter](https://www.freighter.app) signs a short message to prove the address is
+  yours. That address becomes your account's wallet. We never see its key.
 
-Either way, your account has one wallet. It's where top-ups come from, where withdrawals go, and
-where node earnings are paid. [Sign-in and wallets](/docs/accounts) explains the difference.
+[Sign-in and wallets](/docs/accounts) compares the two.
 
-## 2. Get some test USDC
+## 2. Get test USDC
 
-On testnet, get free USDC from [Circle's faucet](https://faucet.circle.com): choose Stellar and
-paste your wallet address from the dashboard.
+Copy your wallet address from the [dashboard](/dashboard). Paste it into
+[Circle's faucet](https://faucet.circle.com) with Stellar testnet selected.
 
 ## 3. Add credit
 
-On the [dashboard](/dashboard), enter an amount under **Add credit**. With a Google account we pay
-from the wallet we hold for you, or once from your own if you open **Pay with Freighter instead**. If
-you signed in with a wallet, you approve the payment in Freighter. The
-smallest top-up is 0.01 USDC, and a few cents of credit buys thousands of calls.
+On the [dashboard](/dashboard), enter an amount under **Add credit**. The smallest top-up is 0.01 USDC.
 
-That's all you need to [chat](/chats) on this site. The next steps are for calling the API from your
-own code.
+- Google account: paid from the wallet we hold. To pay once from your own wallet, open **Pay with
+  Freighter instead**.
+- Wallet sign-in: approve the payment in Freighter.
+
+Credit is all you need to use [Chat](/chats).
 
 ## 4. Create an API key
 
-Under **API keys**, click **Create API key**. Copy it straight away: we show it once and only keep a
-hash of it.
+Under **API keys**, click **Create API key** and copy it. It's shown once. We keep only a hash.
 
 ## 5. Make a call
 
-Set two variables in your terminal, then send a request. `JETT_URL` is the address of this site.
-
 ```bash
-export JETT_URL=https://jett.example.com
 export JETT_API_KEY=jett_sk_...
-curl $JETT_URL/v1/chat/completions \
+curl https://jett.007575.xyz/v1/chat/completions \
   -H "authorization: Bearer $JETT_API_KEY" \
   -H "content-type: application/json" \
-  -d '{"model": "qwen2.5-1.5b-instruct", "max_tokens": 200,
-       "messages": [{"role": "user", "content": "Write a haiku about ledgers."}]}'
+  -d '{"model": "qwen3.5-4b", "max_tokens": 200,
+       "messages": [{"role": "user", "content": "What is x402?"}]}'
 ```
 
-The answer is in `choices[0].message.content`. Next to it is `jett_receipt`, a signed record of what
-the call cost. Your dashboard shows the call under **Usage**.
+The answer is in `choices[0].message.content`. `jett_sources` lists the web pages it used, and
+`jett_receipt` is a signed record of the cost. The call shows under **Usage** on the dashboard.
 
-Any OpenAI client works too. Point its base URL at `$JETT_URL/v1` and use your key as the API key.
+Any OpenAI client works: set its base URL to `https://jett.007575.xyz/v1` and its API key to yours.
 
-## Next
+## What it costs
 
-- See which models are online on [Models](/models).
-- Learn what a call costs in [API keys and credit](/docs/api/keys).
+Every model costs 0.10 USDC per million tokens, prompt and answer together. Each account gets 50 web
+searches a day free; after that a search costs 0.005 USDC. Send `"web_search": false` to skip it.
+Details: [API keys and credit](/docs/api/keys).

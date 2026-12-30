@@ -2,34 +2,40 @@ export const metadata = { title: "Pay per call with x402" };
 
 # Pay per call with x402
 
-[x402](https://www.x402.org) is a way to pay for a web request. The server answers
-`402 Payment Required` with a price, and the client sends the same request again with a signed
-payment. With it, a program that has a Stellar wallet can use Jett without an account.
+[x402](https://www.x402.org) lets a program with a Stellar wallet pay for a single request. No account
+or API key is needed.
 
-## The flow
+## Flow
 
-1. Send a chat request with no API key.
-2. You get `402` and a `PAYMENT-REQUIRED` header. Its `accepts[0]` says what to pay: scheme `exact`,
-   network `stellar:testnet`, the USDC contract, the amount and the address.
-3. Sign that payment and send the same request again with a `PAYMENT-SIGNATURE` header.
-4. Jett checks the payment, runs the job, and only takes the payment once a good answer came back.
-   The settlement hash is in the `PAYMENT-RESPONSE` header.
+1. Send `POST /v1/chat/completions` without an API key.
+2. You get `402` with a `PAYMENT-REQUIRED` header. `accepts[0]` gives the terms: scheme `exact`,
+   network `stellar:testnet`, the USDC contract, the amount and the address to pay.
+3. Sign the payment and send the same request again with a `PAYMENT-SIGNATURE` header.
+4. Jett settles the payment only after a node returns a good answer. The transaction hash is in the
+   `PAYMENT-RESPONSE` header.
 
-[`@x402/fetch`](https://www.npmjs.com/package/@x402/fetch) with `@x402/stellar` does all of this
-for you. [`examples/pay.mjs`](https://github.com/HimanshuM685/jett/blob/main/examples/pay.mjs) is a
-working client, for Node 22 or later.
+[`@x402/fetch`](https://www.npmjs.com/package/@x402/fetch) with `@x402/stellar` handles steps 2 and 3.
+[`examples/pay.mjs`](https://github.com/HimanshuM685/jett/blob/main/examples/pay.mjs) is a working
+client for Node 22 or later.
 
-## What it costs
+## Cost
 
-An x402 payment is a fixed amount signed in advance, so you pay for the full reservation, the
-prompt plus `max_tokens`, not just the tokens used. The payment service doesn't take payments under
-0.01 USDC, so that's the least a call costs. With today's small models, nearly every call comes to
-less, and is charged 0.01.
+You pay for the full reservation, prompt plus `max_tokens`, because the amount is signed before the call.
+The minimum payment is 0.01 USDC, and most calls cost less than that, so most are charged 0.01. A web
+search past your 50 free a day adds 0.005 USDC. For more than a few calls, [credit](/docs/api/keys) is
+much cheaper.
 
-For more than a few calls, [credit](/docs/api/keys) is far cheaper.
+## Limits
 
-## If the outcome is unknown
+| Limit | Value |
+|---|---|
+| Prompt | 8,192 tokens |
+| Request body | 1 MB |
+| Time for the whole call | 3 minutes |
 
-A `424` means the payment may have gone through but Jett couldn't confirm it. The body has
-`x402_tx`. Look it up on [Stellar Expert](https://stellar.expert/explorer/testnet) before you pay
-again.
+Longer calls need an API key with credit.
+
+## Unknown outcome
+
+`424` means the payment may have gone through but Jett couldn't confirm it. Look up `x402_tx` from the
+body on [Stellar Expert](https://stellar.expert/explorer/testnet) before you pay again.

@@ -4,72 +4,40 @@ export const metadata = { title: "How Jett works" };
 
 # How Jett works
 
-Jett is distributed inference: small open models run on many people's computers, behind one API. The
-server decides who does what and keeps the books. Contributors do the computing.
+Contributors' computers run the models. The Jett server routes calls, counts tokens, charges and pays
+out. Money moves on Stellar.
 
 <Diagram />
 
-## The three layers
+## One call
 
-| Layer | What runs there | Its job |
-|---|---|---|
-| Control | The Jett server: coordinator and web app | Accounts, prices, choosing a node, counting tokens, charging, receipts |
-| Compute | Contributors' computers: jett-node and a model server | Running the model, nothing else |
-| Money | Stellar and Postgres | USDC moves on Stellar. What each call cost is recorded in Postgres |
+1. Jett counts the prompt's tokens and sets aside the most the call can cost: prompt plus `max_tokens`.
+   With x402, it checks your signed payment instead.
+2. It sends the job to the least busy computer that serves the model and takes a call that long. A
+   follow-up in a conversation goes back to the computer that answered before.
+3. If that computer fails or goes quiet, Jett tries another, up to three in all.
+4. Jett counts the answer's tokens itself. It never uses the computer's count.
+5. You pay for the tokens used, and the rest comes back. A failed call costs nothing.
+6. The answer comes with a signed [receipt](/docs/api/receipts).
 
-## One call, start to finish
+## Computers in the network
 
-1. The coordinator counts your prompt's tokens and works out the most the call could cost: the
-   prompt plus `max_tokens`.
-2. It sets that amount aside from your credit. If you pay per call from a wallet, it checks your
-   signed payment instead.
-3. It sends the job to the least busy node that serves the model and takes a call that long. If that
-   node fails or goes quiet, it tries another, up to three in all. A conversation goes back to the node
-   that answered before, because that one has already read it.
-4. When the answer comes back, the coordinator counts its tokens itself. It never takes the node's
-   word for the number.
-5. You're charged. With credit, you pay for the tokens used and get the rest back. If the call
-   failed, you pay nothing.
-6. You get the answer with a signed receipt you can check later.
+- A contributor adds a computer on [Contributing](/contribute) and picks its models.
+- The computer connects out to Jett, downloads the models from Hugging Face, checks each file's SHA-256
+  and reports how long a call it can take.
+- Jett pings it every 20 seconds and drops it after a minute of silence. Calls move to other computers.
+- It reconnects by itself after a restart or network change.
+- Jett records each connection. [Contributors](/contributors) shows uptime and country, never an address.
 
-## The life of a node
+## Money
 
-1. **Added.** Someone adds it under [Contributing](/contribute), picks its models, and gets a token that ties the computer to
-   their account.
-2. **Online.** The node connects out to Jett and is told which models to run. It downloads them from
-   Hugging Face, checks them, and says when each is ready and how long a call it takes. We look up its country from
-   its address, and keep only the country.
-3. **Checked.** Jett pings it every 20 seconds. If nothing comes back for a minute, Jett drops it and
-   sends calls elsewhere. That's how it notices a laptop that went to sleep.
-4. **Back again.** The node reconnects on its own after a restart, a network change or a Jett update.
-5. **Removed.** Its owner removes it, and it's disconnected at the next ping.
-
-Every connection is recorded with its start and end. The uptime on [Contributors](/contributors) comes
-from those records.
-
-## Where the money goes
-
-| What happens | Where it's recorded |
+| Event | Where it's recorded |
 |---|---|
 | You add credit: your wallet pays Jett's treasury | Stellar |
-| A call costs tokens: credit moves to the contributor's earnings | Postgres |
+| A call is charged: credit moves to the contributor's earnings | Jett's database |
 | A contributor is paid: the treasury pays their wallet | Stellar |
 | You withdraw credit: the treasury pays your wallet | Stellar |
 
-The contributor earns 80% of each call and Jett keeps 20%. Payouts go out every few minutes to
-everyone owed at least 0.1 USDC, up to 100 people in one transaction. There's no smart contract:
-paying people is a list of transfers, and Stellar already does that well.
-
-## The ideas behind it
-
-- **The server counts, not the node.** A node can't raise its pay by reporting more tokens.
-- **Contributors only dial out.** They open no ports and need no public address.
-- **You pay for an answer or you don't pay.** Anything set aside comes back when a call fails.
-- **Nodes can come and go.** Another one takes the job, and the caller doesn't notice.
-- **Payments are public.** Every top-up and payout links to its Stellar transaction.
-
-## What Jett can't prove yet
-
-We can't prove that a node ran the model it says it did. Receipts include a hash of the request
-and of the answer, but nothing checks the inference itself. The coordinator and the node that answers
-both see your prompt. Don't send Jett anything you wouldn't want a stranger to read.
+The contributor earns 80% of each call, not counting search fees. Jett keeps the rest. Every 5 minutes,
+everyone owed at least 0.1 USDC is paid, up to 100 people in one transaction. There's no smart contract,
+only plain USDC payments.

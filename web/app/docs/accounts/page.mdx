@@ -2,33 +2,21 @@ export const metadata = { title: "Sign-in and wallets" };
 
 # Sign-in and wallets
 
-Every Jett account has exactly one Stellar wallet. It's where your top-ups come from, where
-withdrawals go, and where node earnings are paid. How you sign in decides who holds its key.
-
-## Use wallet (Freighter)
-
-You sign in by signing a short message in Freighter. The message names this site, your address and a
-time it expires, and it can't move money. We check the signature and keep you signed in for 30 days.
-
-Your own address becomes the account's wallet. We never see its key, so you approve every top-up in
-Freighter, and you move money out the way you always do.
-
-## Continue with Google
-
-The first time you sign in, we create a Stellar wallet for you. Its secret key is encrypted with a key
-only our server has. On testnet we fund it with test XLM, for network fees, and set it up to hold
-USDC, so it works straight away.
-
-Because we hold the key, the dashboard can top up, withdraw and send for you in one click.
-
-## Which to choose
+Each account has one Stellar wallet. Top-ups come from it, and withdrawals and earnings go to it. How you
+sign in decides who holds its key.
 
 | | Use wallet | Continue with Google |
 |---|---|---|
-| Who holds the key | You | Jett, encrypted |
-| Approving payments | In Freighter, each time | One click on the dashboard |
-| Losing access | Lose your Freighter key, lose the wallet | Lose your Google account, lose the account |
-| Best for | People who already use Stellar | Trying Jett quickly |
+| Who holds the key | You, in Freighter | Jett, encrypted on our server |
+| Approving a payment | In Freighter, each time | One click on the dashboard |
+| Moving money out | From Freighter | **Send** on the dashboard |
 
-If we hold money for you, you're trusting us with it. On testnet that costs nothing. We'd want much
-more in place before doing it with real money.
+## Use wallet
+
+Freighter signs a message that names this site and your address, and expires in 5 minutes. It can't move
+money. You stay signed in for 30 days.
+
+## Continue with Google
+
+On first sign-in, we create a wallet and encrypt its key. On testnet we fund it with test XLM for fees
+and set it up to hold USDC. If setup fails, the dashboard shows **Try again** under Wallet.

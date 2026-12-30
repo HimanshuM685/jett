@@ -2,18 +2,17 @@ export const metadata = { title: "For agents" };
 
 # For agents
 
-Jett is built to be used by programs, not just people. An agent with a Stellar wallet can find the
-models, pay and get an answer with no account and no human in the loop.
+An agent with a Stellar wallet can use Jett with no account and no human in the loop.
 
-1. `GET $JETT_URL/v1/models` lists the models, their prices and how many nodes serve each.
-2. `POST $JETT_URL/v1/chat/completions` with `model`, `messages` and `max_tokens`.
-3. Pay the `402` with x402 as described in [Pay per call](/docs/api/x402), and retry.
-4. Read `choices[0].message.content`. `jett_sources` lists the web pages it rests on. Keep `jett_receipt` if you need proof of what you paid for.
+1. `GET https://jett.007575.xyz/v1/models` lists models, prices, `nodes` online and `context_online`, the
+   longest call (prompt plus `max_tokens`) an online computer takes now.
+2. `POST /v1/chat/completions` with `model`, `messages` and `max_tokens`.
+3. Pay the `402` with [x402](/docs/api/x402) and send the same request again.
+4. Read `choices[0].message.content`. Keep `jett_receipt` as proof of what you paid for.
 
-For an agent that makes many calls, give it an API key and credit instead: each call then costs only
-the tokens it used.
+For many calls, give the agent an [API key](/docs/api/keys) with credit: it then pays only for tokens used.
 
-The repository's [`AGENTS.md`](https://github.com/HimanshuM685/jett/blob/main/AGENTS.md) has the same
-steps in a form you can hand to an agent.
+[`AGENTS.md`](https://github.com/HimanshuM685/jett/blob/main/AGENTS.md) has these steps in a form you can
+hand to an agent.
 
-Never give an agent your main wallet's secret key. Make a separate wallet with only what it needs.
+Give an agent its own wallet with only what it needs, never your main wallet's key.

@@ -2,79 +2,80 @@ export const metadata = { title: "Add your computer" };
 
 # Add your computer
 
-Your computer answers calls with small open models, and you earn 80% of what each of those calls
-costs, in USDC. You pick the models here on the site. The computer downloads and runs them by itself.
+Your computer runs small open models and answers calls. You earn 80% of what each call costs, paid in
+USDC to your account's wallet.
 
-## What you need
+## Requirements
 
-- [Docker](https://docs.docker.com/get-started/get-docker/) with Compose, and git. On Windows, use a
-  WSL terminal.
-- 4 GB of free memory, and about 1 GB of disk for a small model.
-- Any internet connection. The node only dials out, so there are no ports to open.
+- [Docker](https://docs.docker.com/get-started/get-docker/) with Compose, and git. On Windows, use a WSL
+  terminal.
+- 4 GB of free memory, and about 1 GB of disk for a small model. [Models](/docs/reference/models) lists
+  every size.
+- Any internet connection. The computer only connects out, so there are no ports to open.
 
-If [llama.cpp](https://github.com/ggml-org/llama.cpp) is installed, it's used, and with it your
-graphics chip. If not, Docker brings its own copy, which runs on the processor. On a Mac,
-`brew install llama.cpp` makes a big difference, because Docker there can't use the graphics chip.
+**Faster with llama.cpp.** If [llama.cpp](https://github.com/ggml-org/llama.cpp) build 10828 or newer is
+installed, it's used, along with your graphics chip. Otherwise Docker brings its own copy, which runs on
+the processor. On a Mac, run `brew install llama.cpp`: Docker there can't use the graphics chip.
 
-## Start it
+## Set up
 
-1. Open [Contributing](/contribute). Under **Add a computer**, name it, switch on the models it should
-   run and click **Add this computer**.
-2. Paste the commands it shows into a terminal on that computer. The last one is `./start.sh`.
-3. The page says **Connected**. Under **Your computers** you see each model download, load and turn
-   **Ready**.
+1. Open [Contributing](/contribute). Under **Add a computer**, name it, switch on its models and click
+   **Add this computer**.
+2. Run the commands shown, in a terminal on that computer. They clone
+   [jett-node](https://github.com/HimanshuM685/jett-node), write its `.env` and end with `./start.sh`.
+3. The page shows **Connected**. Under **Your computers**, each model downloads, loads and shows **Ready**.
 
-## Pick models
+## Models
 
-Each computer has a switch for every model Jett offers, with its download size and the memory it
-needs. A change reaches the computer within about 20 seconds.
+Each computer has a switch per model, with its download size and memory. Changes reach the computer
+within about 20 seconds.
 
-- **On:** it downloads the model, checks it and starts taking calls for it.
-- **Off:** calls for it stop. The file stays, so switching it on again is quick. To free the disk, delete
-  the file from the `models/` folder.
+- **On:** the model downloads, is checked against its SHA-256 and starts taking calls.
+- **Off:** calls stop. The file stays in `models/`, so turning it on again is quick. Delete the file to
+  free the disk.
 
-Memory grows with the length of a call. A computer with less than a model needs still runs it, but
-takes shorter calls. Without a graphics chip, it takes calls up to 32K tokens. With one, it times
-itself when a model loads, and takes calls as long as it can read in time. The page shows the
-length it settled on. Models that don't fit in memory together take turns, which makes calls slower.
+Longer calls need more memory. Each computer works out how long a call it can take:
 
-## Look after it
+- On the processor: up to 32,768 tokens, using at most three quarters of Docker's memory.
+- On a graphics chip: its memory less 1 GB, and as long a prompt as it can read before Jett stops waiting.
 
-Run these in the `jett-node` folder:
+The page shows the length for each model. Models that don't fit in memory together take turns, which
+adds a few seconds per switch.
+
+## Commands
+
+Run these in the `jett-node` folder.
 
 | To | Run |
 |---|---|
 | Update | `git pull && ./start.sh` |
-| See what it's doing | `docker compose logs -f node` |
+| See its log | `docker compose logs -f node` |
 | Stop | `./start.sh stop` |
 | Start again | `./start.sh` |
 
-After the computer restarts, run `./start.sh` again if it uses your own llama.cpp. If Docker brought it, it
-comes back when Docker does.
+After a reboot, run `./start.sh` if you use your own llama.cpp. Docker's copy restarts with Docker.
 
 ## Settings
 
-They're in the `.env` file in that folder. After a change, run `./start.sh`.
+In `.env`, without quotes. Run `./start.sh` after a change.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `JETT_COORDINATOR` | filled in for you | Where Jett is. It ends in `/node`. |
-| `JETT_NODE_TOKEN` | filled in for you | Ties the computer to your account. Keep it secret. |
-| `JETT_CAPACITY` | `1` | How many calls to answer at once, 1 to 64. Each needs its own memory. |
+| `JETT_COORDINATOR` | filled in | Jett's address, ending in `/node`. |
+| `JETT_NODE_TOKEN` | filled in | Ties the computer to your account. |
+| `JETT_CAPACITY` | `1` | Calls answered at once, 1 to 64. Each needs its own memory. |
 
-Anyone with your token can serve as your computer and read the prompts sent to it. If it leaks, remove
-the computer on [Contributing](/contribute) and add it again.
+Keep the token secret: anyone with it can serve as your computer and read the prompts sent to it. If it
+leaks, remove the computer on [Contributing](/contribute) and add it again.
 
-## Uptime
+## Earnings
 
-[Contributors](/contributors) shows how long each computer has been connected, over the last 30 days or
-since it first connected. Sleep counts as downtime. So does a restart, for the few seconds it takes.
+- You earn 80% of each call your computer answers, not counting search fees.
+- Every 5 minutes, Jett pays everyone owed at least 0.1 USDC.
+- With your own wallet, add USDC as an asset in Freighter first. A payout that can't go through waits for
+  the next run. Earnings are never paid twice.
+- Measured on an Apple M5 laptop, a computer kept busy for an hour earns about 0.005 to 0.02 test USDC,
+  depending on the model.
 
-## Getting paid
-
-Every few minutes, Jett pays everyone who is owed at least 0.1 USDC, straight to their account's
-wallet. If you signed in with your own wallet, add USDC as an asset in Freighter first. If a payout
-can't go through, the money waits and we try again. We never pay the same earnings twice.
-
-Is it worth it? Honestly, not for the money yet: a busy computer earns about a cent or two of test USDC
-an hour. Do it because the machine is on anyway, or because you're curious how a network like this works.
+[Contributors](/contributors) shows each computer's uptime over the last 30 days. Sleep and restarts count
+as downtime.
