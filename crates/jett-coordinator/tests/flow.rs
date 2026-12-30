@@ -1861,6 +1861,78 @@ async fn bad_model_or_oversized_prompt_is_refused_before_payment() {
     assert_eq!(fac.verify.load(SeqCst), 0);
 }
 
+#[tokio::test]
+async fn a_strict_template_gets_one_system_message_at_the_start() {
+    let (fu, _) = start_fac().await;
+    let mut strict = model("m", 1000);
+    strict["strict_template"] = json!(true);
+    let e = start_with(
+        parse_catalog(json!([strict, model("m2", 1000)])).unwrap(),
+        &fu,
+        2000,
+    )
+    .await;
+    let node = fake_node(&e, "m,m2", Mode::Echo).await;
+    sql(
+        &e,
+        "UPDATE accounts SET balance = 100000 WHERE user_id = 'buyer'",
+    )
+    .await;
+    let say = |role: &str, content: Value| json!({"role": role, "content": content});
+    let user = say("user", json!("hi"));
+    let sent = json!([
+        user,
+        say("system", json!("A")),
+        say("assistant", json!("yo")),
+        say("developer", json!([{"type": "text", "text": "B"}])),
+        user
+    ]);
+    let ask = |m: &str, messages: &Value, search: bool| json!({"model": m, "max_tokens": 1000, "messages": messages, "web_search": search});
+    let mut hashes = vec![];
+    for (m, want) in [
+        (
+            "m",
+            json!([
+                say("system", json!("A\n\nB")),
+                user,
+                say("assistant", json!("yo")),
+                user
+            ]),
+        ),
+        ("m2", sent.clone()),
+    ] {
+        let r = credit_call(&e, KEY, &ask(m, &sent, false)).await;
+        let (r, seen) = answered(r).await;
+        assert_eq!(seen["messages"], want, "{m}");
+        hashes.push(r["jett_receipt"]["fields"]["request_sha256"].clone());
+    }
+    // the receipt is for the request as it was sent
+    let mut body = ask("m", &sent, false);
+    body["stream"] = json!(false);
+    body.as_object_mut().unwrap().remove("web_search");
+    let hash = jett_coordinator::hex(&Sha256::digest(body.to_string()));
+    assert_eq!(hashes[0], json!(hash));
+
+    // Jett's own instructions join the caller's
+    let (_, seen) = answered(credit_call(&e, KEY, &ask("m", &sent, true)).await).await;
+    let roles: Vec<_> = seen["messages"].as_array().unwrap().iter().collect();
+    let system = |v: &&&Value| v["role"] == "system" || v["role"] == "developer";
+    assert_eq!(roles.iter().filter(system).count(), 1);
+    let text = roles[0]["content"].as_str().unwrap();
+    assert!(
+        text.contains("Today is ") && text.ends_with("A\n\nB"),
+        "{text}"
+    );
+
+    let before = node.jobs.load(SeqCst);
+    let none = json!([say("system", json!("A"))]);
+    let r = credit_call(&e, KEY, &ask("m", &none, false)).await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(node.jobs.load(SeqCst), before);
+    let r = credit_call(&e, KEY, &ask("m2", &none, false)).await;
+    assert_eq!(r.status(), 200);
+}
+
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 

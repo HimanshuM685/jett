@@ -37,7 +37,7 @@ The amount depends on the request: `price = max(100000, ceil(reserve * price_per
 |---|---|
 | `stream` | Forced to `false`. |
 | `max_tokens` | Falls back to `max_completion_tokens`, then 1024. Capped at the model's `max_output_tokens`. |
-| `messages` | Required, forwarded. Text only: `content` is a string, `null` or missing, or an array of `{"type": "text", ...}` parts. Images, audio and other media are refused with `400`. |
+| `messages` | Required, forwarded. Text only: `content` is a string, `null` or missing, or an array of `{"type": "text", ...}` parts. Images, audio and other media are refused with `400`. `qwen3.5-4b` needs at least one `user` message (else `400`), and its system messages are joined into one at the start. |
 | `temperature`, `top_p`, `top_k`, `min_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `tools`, `tool_choice`, `parallel_tool_calls` | Forwarded. |
 | `model` | Required. An id from `GET /v1/models`. |
 | `web_search` | `true` or `false`, not forwarded. See below. |

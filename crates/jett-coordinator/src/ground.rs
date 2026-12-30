@@ -62,8 +62,7 @@ pub struct Plan {
 /// model their own instructions or tools, because ours could break what they built.
 pub fn plan(body: &serde_json::Map<String, Value>) -> Option<Plan> {
     let messages = body.get("messages")?.as_array()?;
-    let own = |m: &Value| m["role"] == "system" || m["role"] == "developer";
-    let theirs = messages.iter().any(own) || body.get("tools").is_some_and(|t| !t.is_null());
+    let theirs = messages.iter().any(instructs) || body.get("tools").is_some_and(|t| !t.is_null());
     let wanted = body.get("web_search").and_then(Value::as_bool);
     if !wanted.unwrap_or(!theirs) {
         return None;
@@ -87,8 +86,13 @@ pub fn plan(body: &serde_json::Map<String, Value>) -> Option<Plan> {
     Some(Plan { facts, query })
 }
 
+/// Whether a message is the caller's instructions to the model.
+pub fn instructs(m: &Value) -> bool {
+    m["role"] == "system" || m["role"] == "developer"
+}
+
 /// A message's text, whether a string or parts.
-fn text_of(m: &Value) -> String {
+pub fn text_of(m: &Value) -> String {
     match &m["content"] {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts
@@ -333,7 +337,7 @@ impl Plan {
         let rules = format!("{rules}\nToday is {}.", today());
         // Many chat templates take instructions only in one message, at the very start.
         match messages.first_mut() {
-            Some(m) if m["role"] == "system" || m["role"] == "developer" => {
+            Some(m) if instructs(m) => {
                 let theirs = text_of(m);
                 m["content"] = json!(format!("{theirs}\n\n{rules}"));
             }

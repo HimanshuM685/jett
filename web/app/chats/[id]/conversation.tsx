@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Message, Source } from "@/lib/chats";
+import { cited } from "@/lib/citations";
 import { units } from "@/lib/config";
 import type { Model } from "@/lib/models";
 import { askModel, Composer, needsCredit } from "../../composer";
@@ -40,8 +41,7 @@ function Asked({ text }: { text: string }) {
 /** The pages an answer names, or all it was given if it names none. */
 function Sources({ of: all, answer }: { of: Source[]; answer: string }) {
   const numbered = all.map((s, i) => ({ ...s, n: i + 1 }));
-  // models write [1][2] or [1, 2]
-  const used = new Set([...answer.matchAll(/\[(\d+(?:, ?\d+)*)\]/g)].flatMap((m) => m[1].split(",").map(Number)));
+  const used = cited(answer, all.length);
   const named = numbered.filter((s) => used.has(s.n));
   return (
     <div className="sources small">

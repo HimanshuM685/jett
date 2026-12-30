@@ -29,6 +29,10 @@ struct Entry {
     memory: u64,
     max_output_tokens: u64,
     price_per_1k_tokens: u64,
+    /// The model's chat template fails unless there is a user message and at most one system
+    /// message, at the start.
+    #[serde(default)]
+    strict_template: bool,
 }
 
 pub struct Model {
@@ -38,6 +42,8 @@ pub struct Model {
     pub max_output_tokens: u64,
     /// Asset base units per 1000 reserved tokens.
     pub price_per_1k: u64,
+    /// Its chat template takes one system message, at the start, and needs a user message.
+    pub strict_template: bool,
     /// What a node is told when its owner picks this model.
     pub file: ModelFile,
     tokenizer: Tokenizer,
@@ -124,6 +130,7 @@ impl Catalog {
                 context: e.context,
                 max_output_tokens: e.max_output_tokens,
                 price_per_1k: e.price_per_1k_tokens,
+                strict_template: e.strict_template,
                 tokenizer,
             });
         }

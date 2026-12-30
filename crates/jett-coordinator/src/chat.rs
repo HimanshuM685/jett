@@ -159,6 +159,12 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
             "message content must be text: a string, or parts of type \"text\"",
         );
     }
+    if model.strict_template && !messages.iter().any(|m| m["role"] == "user") {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "this model needs at least one message with the role \"user\"",
+        );
+    }
     if !matches!(
         obj.get("web_search"),
         None | Some(Value::Null | Value::Bool(_))
@@ -307,6 +313,9 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
             }
         }
     }
+    if let (true, Some(m)) = (model.strict_template, body["messages"].as_array_mut()) {
+        join_instructions(m);
+    }
     let ctx = Ctx {
         body_hash,
         model: model.id.clone(),
@@ -407,6 +416,17 @@ fn text_only(message: &Value) -> bool {
         Some(Value::Array(parts)) => parts.iter().all(|p| p["type"] == "text"),
         Some(_) => false,
     }
+}
+
+/// Puts all system messages into one at the start, in their order. It never takes more tokens than
+/// the messages did as JSON, which is how they were counted.
+fn join_instructions(messages: &mut Vec<Value>) {
+    let (rules, mut rest): (Vec<_>, Vec<_>) = messages.drain(..).partition(ground::instructs);
+    if !rules.is_empty() {
+        let text: Vec<_> = rules.iter().map(ground::text_of).collect();
+        rest.insert(0, json!({"role": "system", "content": text.join("\n\n")}));
+    }
+    *messages = rest;
 }
 
 /// Every node we tried failed. Nothing was settled.

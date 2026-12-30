@@ -13,7 +13,8 @@
     "context": 262144,
     "memory": 10000000000,
     "max_output_tokens": 2048,
-    "price_per_1k_tokens": 1000
+    "price_per_1k_tokens": 1000,
+    "strict_template": true
   },
   {
     "id": "spark-x2.5-4b",

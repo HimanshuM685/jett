@@ -156,7 +156,7 @@ Everything else is in [docs/API.md](docs/API.md): top-ups, balances, receipts, e
 
 ## Models, prices and what a node earns
 
-The coordinator only sells what's listed in [`models.json`](models.json). Each entry has a price, limits and a tokenizer, which is pinned to an exact version and checked against its SHA-256. It also says where nodes download the model (`gguf`, on huggingface.co only) and how much `memory` one call of the full `context` takes. To add a model, add an entry and run `docker compose up -d --build`. It then shows up as a switch on every contributor's page, and nodes need no update.
+The coordinator only sells what's listed in [`models.json`](models.json). Each entry has a price, limits and a tokenizer, which is pinned to an exact version and checked against its SHA-256. It also says where nodes download the model (`gguf`, on huggingface.co only) and how much `memory` one call of the full `context` takes. Set `strict_template` to `true` if the model's chat template fails on a system message that isn't first. To add a model, add an entry and run `docker compose up -d --build`. It then shows up as a switch on every contributor's page, and nodes need no update.
 
 | Model | Download size (Q4_K_M) | Context | Licence | Price, USDC per 1M tokens | A busy node earns per hour |
 |---|---|---|---|---|---|
