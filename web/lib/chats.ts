@@ -29,7 +29,8 @@ type Refusal = { status: number; error: string };
 export const MAX_CHARS = 4_000_000;
 /** The coordinator takes requests of 8 MB (MAX_BODY_BYTES in lib.rs). */
 const MAX_BYTES = 7_000_000;
-const MAX_ANSWER_TOKENS = 1024;
+/** The most every model in models.json allows. */
+const MAX_ANSWER_TOKENS = 2048;
 /** Answers one account can wait for at the same time, over all its chats. */
 const AT_ONCE = 3;
 /** Whoever waits for an answer says so every minute. After this long without, a restart lost it. */

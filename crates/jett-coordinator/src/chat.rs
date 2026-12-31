@@ -28,6 +28,8 @@ const DEFAULT_MAX_TOKENS: u64 = 1024;
 /// A node gets this much longer for long prompts: one second for every so many tokens. jett-node knows
 /// this number and offers only calls it can read in time, so change both together.
 const READ_PER_SEC: u64 = 50;
+/// And for long answers: one second for every so many tokens it may write beyond `DEFAULT_MAX_TOKENS`.
+const WRITE_PER_SEC: u64 = 10;
 /// The longest prompt to pay for without an account, whose payment expires within minutes.
 const MAX_ANONYMOUS_TOKENS: u64 = 8192;
 /// Largest request without an account. Its tokens are counted before anyone pays, and a longer one
@@ -216,9 +218,10 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     let mut body = Value::Object(obj);
     // Before we add sources, so the caller can check it. serde_json maps are sorted, so this is deterministic.
     let body_hash = hex(&Sha256::digest(body.to_string()));
-    let reading = Duration::from_secs(prompt_tokens / READ_PER_SEC);
-    let patience = h.cfg.job_timeout + reading; // for one node
-    let mut budget = h.cfg.job_timeout.saturating_mul(MAX_ATTEMPTS as u32) + reading;
+    let writing = max.saturating_sub(DEFAULT_MAX_TOKENS) / WRITE_PER_SEC;
+    let extra = Duration::from_secs(prompt_tokens / READ_PER_SEC + writing);
+    let patience = h.cfg.job_timeout + extra; // for one node
+    let mut budget = h.cfg.job_timeout.saturating_mul(MAX_ATTEMPTS as u32) + extra;
     let mut amount = x402::price(reserve, model.price_per_1k);
     let query = plan.as_ref().and_then(|p| p.query.clone());
     let mut found = match (&h.search, &query) {

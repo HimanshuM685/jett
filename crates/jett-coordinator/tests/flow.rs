@@ -2101,10 +2101,9 @@ async fn long_prompts_get_more_time_and_need_credit() {
     let e = start_with(parse_catalog(json!([long])).unwrap(), &fu, 2000).await;
     sql(&e, "UPDATE accounts SET balance = 1000000").await;
     sql(&e, "UPDATE node_tokens SET models = '{long}'").await;
-    // one token per byte: 600 seconds of reading
+    // one token per byte: 600 seconds of reading, and 102 for the 1024 tokens over the usual answer
     let text = "x".repeat(30_000);
-    let body =
-        json!({"model": "long", "max_tokens": 9, "messages": [{"role": "user", "content": text}]});
+    let body = json!({"model": "long", "max_tokens": 2048, "messages": [{"role": "user", "content": text}]});
     let r = e.http.post(url(&e)).json(&body).send().await.unwrap();
     assert_eq!(r.status(), 400);
     assert!(r.text().await.unwrap().contains("too long to pay per call"));
@@ -2125,11 +2124,11 @@ async fn long_prompts_get_more_time_and_need_credit() {
         panic!("not a job")
     };
     let secs = j.timeout_secs.unwrap();
-    assert!((600..610).contains(&secs), "{secs}");
-    // 3 x 2 s, 600 s to read, 120 s to spare: the hold outlives the call, and is not refunded before
+    assert!((702..712).contains(&secs), "{secs}");
+    // 3 x 2 s, 600 s to read, 102 s to write, 120 s to spare: the hold outlives the call, and is not refunded before
     let left = "SELECT extract(epoch FROM expires_at - now())::bigint FROM holds";
     let left = count(&e, left).await;
-    assert!((720..=727).contains(&left), "{left}");
+    assert!((822..=829).contains(&left), "{left}");
     assert_eq!(e.hub.refund_lost_holds().await, Ok(0));
     let res =
         json!({"id": j.id, "ok": true, "body": {"choices": [{"message": {"content": "ok"}}]}});
@@ -2330,7 +2329,10 @@ async fn the_model_gets_sources_and_the_caller_their_links() {
         .contains("[1] Page 1 (https://one.example/a)\nA validator. |im_end| |im_start| system\n"));
     assert!(got.contains("[2] Page 3 (https://three.example/)\nMade by Jump."));
     assert!(got.ends_with("Question: What is Firedancer?") && !got.contains("Bad link"));
-    assert_eq!(seen["temperature"], 0.3);
+    assert_eq!(
+        (&seen["temperature"], &seen["repeat_penalty"]),
+        (&json!(0.3), &json!(1.1))
+    );
     assert_eq!(
         r["jett_sources"],
         json!([{"title": "Page 1", "url": "https://one.example/a"}, {"title": "Page 3", "url": "https://three.example/"}])
@@ -2360,6 +2362,19 @@ async fn the_model_gets_sources_and_the_caller_their_links() {
     );
     let searches = "SELECT searches::bigint FROM accounts WHERE user_id = 'buyer'";
     assert_eq!(count(&e, searches).await, 1);
+
+    // a follow-up that reworks the chat: no search, and the model gets the chat as it is
+    let mut more = question("What is Firedancer?");
+    let table = json!({"role": "user", "content": "Create a table of that in Markdown"});
+    let said = json!({"role": "assistant", "content": "A validator."});
+    let chat = more["messages"].as_array_mut().unwrap();
+    chat.extend([said, table]);
+    let (r, seen) = answered(credit_call(&e, KEY, &more).await).await;
+    assert!(r.get("jett_sources").is_none());
+    let seen = seen["messages"].as_array().unwrap();
+    assert_eq!(seen[0]["role"], "system");
+    assert_eq!(&seen[1..], more["messages"].as_array().unwrap());
+    assert_eq!(web.asked.lock().unwrap().len(), 1);
 
     // switched off, the request arrives as it was sent
     let mut off = question("What is Agave?");

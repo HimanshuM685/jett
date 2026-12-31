@@ -53,9 +53,9 @@ Before the model answers, the coordinator adds what it can find about the questi
 | `true` | On. Our instructions go after your own system message. |
 | `false` | Nothing is added or looked up. The model gets the messages as you sent them. |
 
-It needs the last message to be from the `user`. What is added: a short instruction with today's date, up to eight results and Jett's own facts, together at most 2000 tokens, and `temperature` 0.3 if you set none. They are billed as prompt tokens. If your prompt leaves no room for them in the model's context, nothing is added.
+It needs the last message to be from the `user`. What is added: a short instruction with today's date, up to eight results and Jett's own facts, together at most 2000 tokens, and `temperature` 0.3 and `repeat_penalty` 1.1 if you set none. They are billed as prompt tokens. If your prompt leaves no room for them in the model's context, nothing is added.
 
-Not every question is searched for. Small talk, sums, requests to write, translate or change text, questions over 600 characters, and chats with a message over 2000 characters are not. A follow-up such as "What does it do?" is searched together with the question before it. The query goes to TinyFish without any account data.
+Not every question is searched for. Small talk, sums, requests to write, translate or change text, questions over 600 characters, and chats with a message over 2000 characters are not. Neither is a follow-up that reworks the conversation, such as "Make a table of that": the model gets the conversation as it is. If it names a year or asks for something current, it is searched. A follow-up such as "What does it do?" is searched together with the question before it. The query goes to TinyFish without any account data.
 
 Each account has 50 free searches a day (UTC). After that each costs 50000 base units (0.005 USDC), which is held with the rest of the call and shown in `jett_receipt.fields.search_fee`. It is part of `charged` and goes to Jett, not to the node. A search is free and not counted if it fails, finds nothing, or repeats one from the last 24 hours. Calls without a key pay no extra fee. If your credit covers the call but not the fee, you get the `402` with a hint to set `web_search` to `false`.
 
@@ -86,7 +86,7 @@ JSON `{"error": "..."}` unless noted.
 | 424 | Settlement outcome unknown: you **may have been charged**. Body has `"settlement": "unknown"` and `x402_tx` (the hash, or `null` if not known). The answer is withheld. Check the transaction or your balance before paying again. |
 | 502 | Every node tried failed (`error` holds the last node's error, if it sent one), invalid or empty node response, or the facilitator is unreachable or refusing requests. Nothing is settled. |
 | 503 | No node serves the model, none of them takes a call this long, all matching nodes are busy, or the database is unreachable. Nothing is settled or charged. |
-| 504 | No node answered within `JETT_JOB_TIMEOUT_SECS` (plus a second for every 50 prompt tokens), or within 180 seconds in all for a call without a key. Nothing is settled. |
+| 504 | No node answered within `JETT_JOB_TIMEOUT_SECS` (plus a second for every 50 prompt tokens and for every 10 tokens of `max_tokens` above 1024), or within 180 seconds in all for a call without a key. Nothing is settled. |
 
 For x402, a payment is only settled after a node returned a valid answer. If the job fails, the same signed payment can be retried until it expires. A payment the facilitator tried to settle can never be reused, even re-wrapped in another transaction: it is identified by the address and nonce of its signed auth entry.
 

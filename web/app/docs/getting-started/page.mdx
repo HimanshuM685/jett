@@ -41,7 +41,7 @@ export JETT_API_KEY=jett_sk_...
 curl https://jett.007575.xyz/v1/chat/completions \
   -H "authorization: Bearer $JETT_API_KEY" \
   -H "content-type: application/json" \
-  -d '{"model": "qwen2.5-1.5b-instruct", "max_tokens": 200,
+  -d '{"model": "qwen2.5-1.5b-instruct", "max_tokens": 1000,
        "messages": [{"role": "user", "content": "What is x402?"}]}'
 ```
 

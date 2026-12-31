@@ -93,6 +93,7 @@ test("a question is answered, charged and remembered", async () => {
   assert.equal(second.chat, first.chat);
   await run(user, second);
   assert.deepEqual(got.body.messages.map((m) => m.content), ["Hello\nthere", "Hi!", "And?"]);
+  assert.equal(got.body.max_tokens, 2048);
   assert.deepEqual(await chatsOf(db, user), [{ id: first.chat, title: "Hello" }]);
 });
 
