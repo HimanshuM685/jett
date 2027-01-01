@@ -218,10 +218,15 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     let mut body = Value::Object(obj);
     // Before we add sources, so the caller can check it. serde_json maps are sorted, so this is deterministic.
     let body_hash = hex(&Sha256::digest(body.to_string()));
-    let writing = max.saturating_sub(DEFAULT_MAX_TOKENS) / WRITE_PER_SEC;
-    let extra = Duration::from_secs(prompt_tokens / READ_PER_SEC + writing);
-    let patience = h.cfg.job_timeout + extra; // for one node
-    let mut budget = h.cfg.job_timeout.saturating_mul(MAX_ATTEMPTS as u32) + extra;
+    let reading = Duration::from_secs(prompt_tokens / READ_PER_SEC);
+    // Not without an account: that time is limited, and a second node should get some of it.
+    let writing = match account {
+        Some(_) => max.saturating_sub(DEFAULT_MAX_TOKENS) / WRITE_PER_SEC,
+        None => 0,
+    };
+    let answering = h.cfg.job_timeout + Duration::from_secs(writing);
+    let patience = answering + reading; // for one node
+    let mut budget = answering.saturating_mul(MAX_ATTEMPTS as u32) + reading;
     let mut amount = x402::price(reserve, model.price_per_1k);
     let query = plan.as_ref().and_then(|p| p.query.clone());
     let mut found = match (&h.search, &query) {

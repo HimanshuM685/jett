@@ -3,6 +3,7 @@
 import { request as http } from "node:http";
 import { request as https } from "node:https";
 import type { Pool, PoolClient } from "pg";
+import { uncited } from "./citations.ts";
 
 export type Source = { title: string; url: string };
 export type Message = {
@@ -31,6 +32,8 @@ export const MAX_CHARS = 4_000_000;
 const MAX_BYTES = 7_000_000;
 /** The most every model in models.json allows. */
 const MAX_ANSWER_TOKENS = 2048;
+/** As in ground.rs, which leaves chats without web search alone: small models can repeat themselves up to the limit. */
+const REPEAT_PENALTY = 1.1;
 /** Answers one account can wait for at the same time, over all its chats. */
 const AT_ONCE = 3;
 /** Whoever waits for an answer says so every minute. After this long without, a restart lost it. */
@@ -142,15 +145,20 @@ async function save(c: PoolClient, user: string, chat: string | null, text: stri
   return { chat, answer: answer.rows[0].id as string };
 }
 
-/** What the model gets: the newest messages, with roles taking turns, which some models insist on. */
-export function history(messages: Pick<Message, "role" | "content" | "status">[], maxBytes: number) {
+/**
+ * What the model gets: the newest messages, with roles taking turns, which some models insist on.
+ * Without source numbers: the sources aren't sent again, and a model that sees numbers makes links up for them.
+ */
+export function history(messages: (Pick<Message, "role" | "content" | "status"> & { sources?: Source[] | null })[], maxBytes: number) {
   const out: { role: string; content: string }[] = [];
   let size = 0;
   for (const m of messages.filter((m) => m.status === "done").reverse()) {
-    size += Buffer.byteLength(m.content);
+    // Its answer failed and something else was asked. Joined, the coordinator would take both for one question.
+    if (out[0]?.role === m.role) continue;
+    const content = m.sources ? uncited(m.content, m.sources.length) : m.content;
+    size += Buffer.byteLength(content);
     if (out.length && size > maxBytes) break;
-    if (out[0]?.role === m.role) out[0].content = `${m.content}\n\n${out[0].content}`; // its answer failed
-    else out.unshift({ role: m.role, content: m.content });
+    out.unshift({ role: m.role, content });
   }
   return out;
 }
@@ -198,7 +206,8 @@ export async function answer(
     // The coordinator counts tokens and drops what doesn't fit. This only keeps the request within its
     // limit: text has about 4 characters per token.
     const request = JSON.stringify({
-      model: q.model, max_tokens: MAX_ANSWER_TOKENS, web_search: q.search, messages: history(messages, Math.min(q.context * 8, MAX_BYTES)),
+      model: q.model, max_tokens: MAX_ANSWER_TOKENS, repeat_penalty: REPEAT_PENALTY, web_search: q.search,
+      messages: history(messages, Math.min(q.context * 8, MAX_BYTES)),
     });
     const headers = { "content-type": "application/json", "x-jett-internal": coordinator.token, "x-jett-user": user };
     const call = async () => {

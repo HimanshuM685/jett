@@ -1,8 +1,11 @@
 "use client";
-import Link from "next/link";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useEffect, useEffectEvent, useState, useSyncExternalStore } from "react";
 import type { Model } from "@/lib/models";
+
+// Loaded when it opens: it brings the Stellar SDK.
+const TopUpDialog = dynamic(() => import("./topup").then((m) => m.TopUpDialog), { ssr: false });
 
 const DRAFT = "jett:draft";
 /** A question kept while its writer signs in (`send`: ask it on arrival) or adds credit. */
@@ -62,8 +65,19 @@ export async function askModel(q: { chat?: string; text?: string; model: string 
 
 export const needsCredit = (error: string) => /credit/i.test(error);
 
+/** A link that opens the top-up box here. `paid` runs once credit is added. */
+export function AddCredit({ paid, start = false }: { paid?: () => void; start?: boolean }) {
+  const [open, setOpen] = useState(start);
+  return (
+    <>
+      <button type="button" className="link" onClick={() => setOpen(true)}>Add credit</button>
+      {open && <TopUpDialog close={() => setOpen(false)} paid={() => { setOpen(false); paid?.(); }} />}
+    </>
+  );
+}
+
 /** The prompt box. Without `chat`, a question starts a new chat. */
-export function Composer({ models, signedIn, canSearch, chat, model: last, resume, busy, sent }: {
+export function Composer({ models, signedIn, canSearch, chat, model: last, low, resume, busy, sent }: {
   models: Pick<Model, "id" | "nodes">[];
   signedIn: boolean;
   /** Web search is set up on this server. */
@@ -71,6 +85,8 @@ export function Composer({ models, signedIn, canSearch, chat, model: last, resum
   chat?: string;
   /** The model this chat used last. */
   model?: string;
+  /** The credit left, when it's nearly gone. */
+  low?: string | null;
   /** Pick up a question written before signing in. */
   resume?: boolean;
   /** An answer is on its way. */
@@ -101,6 +117,7 @@ export function Composer({ models, signedIn, canSearch, chat, model: last, resum
       setSending(false);
       return;
     }
+    takeDraft(); // kept when credit ran out, and asked now
     if (chat) {
       setText("");
       setSending(false);
@@ -169,8 +186,11 @@ export function Composer({ models, signedIn, canSearch, chat, model: last, resum
       </form>
       {error && (
         <p role="alert" className="notice error">
-          {error} {needsCredit(error) && <Link className="link" href="/dashboard">Add credit</Link>}
+          {error} {needsCredit(error) && <AddCredit start paid={() => void send(text.trim(), model)} />}
         </p>
+      )}
+      {low && !needsCredit(error) && (
+        <p className="small muted">Your credit is low: {low}. <AddCredit paid={() => router.refresh()} /></p>
       )}
     </div>
   );

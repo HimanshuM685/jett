@@ -240,6 +240,15 @@ select.field { max-width: 100%; text-overflow: ellipsis; }
 select.field option { background: #14161e; color: var(--ink); }
 
 /* ---------- content ---------- */
+/* One choice of a few, such as an amount. */
+.pick { border: 1px solid var(--chip-edge); border-radius: 999px; padding: .5rem .95rem; background: var(--chip); color: var(--text-soft); font-size: .9rem; line-height: 1.5; font-variant-numeric: tabular-nums; transition: background-color .2s, border-color .2s, color .2s; }
+.pick:hover:not(:disabled) { background: var(--chip-hover); color: var(--ink); }
+.pick[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--ink); }
+.pick:disabled, .field:disabled { opacity: .5; }
+/* A box over the page. */
+.sheet { width: min(28rem, calc(100vw - 32px)); max-height: calc(100dvh - 32px); margin: auto; padding: 22px; overflow-y: auto; border: 1px solid var(--glass-edge); border-radius: 24px; background: #0e111a; color: var(--ink); box-shadow: var(--glass-shadow); text-align: left; }
+.sheet[open] { display: flex; flex-direction: column; gap: 18px; }
+.sheet::backdrop { background: rgba(3,4,8,.7); }
 .notice { border: 1px solid rgba(122,162,255,.3); border-radius: var(--radius); padding: .85rem 1rem; font-size: .9rem; }
 .notice-warn { border-color: rgba(240,194,122,.35); background-color: rgba(46,35,16,.48); color: #f6ddb1; }
 .error { color: var(--danger); font-size: .9rem; }

@@ -2,15 +2,15 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
-import { wrapFetchWithPaymentFromConfig } from "@x402/fetch";
 import { createEd25519Signer } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
 import { catalogModels } from "@/lib/catalog";
 import { removeChat } from "@/lib/chats";
-import { config, units } from "@/lib/config";
+import { config, toUnits } from "@/lib/config";
 import { newSecret } from "@/lib/secrets";
 import { requireUser } from "@/lib/session";
-import { balances, ensureHeldWallet, heldKey, payment, payoutProblem, submit, toUnits } from "@/lib/stellar";
+import { balances, ensureHeldWallet, heldKey, payment, payoutProblem, submit } from "@/lib/stellar";
+import { MIN_TOPUP, payTopUp, type TopUp } from "@/lib/topup";
 import { withdraw } from "@/lib/withdraw";
 
 // Every action checks the session itself: Server Functions can be called by direct POST.
@@ -121,33 +121,26 @@ export async function withdrawCredit(value: string): Promise<Result> {
 }
 
 /** Buys credit with the USDC in the wallet Jett holds, paying over x402 like any other client. */
-export async function topUpFromWallet(value: string): Promise<Result> {
+export async function topUpFromWallet(value: string): Promise<TopUp> {
   const user = await requireUser();
   const n = amount(value);
   if (typeof n === "string") return { ok: false, error: n };
-  if (n < BigInt(100_000)) return { ok: false, error: "the smallest top-up is 0.01" }; // MIN_PAYMENT in x402.rs
-  const kp = await heldKey(user.id);
-  if (!kp) return { ok: false, error: "top up from your own wallet with Freighter" };
-  const have = await balances(kp.publicKey());
-  if (have && have.asset < n) return { ok: false, error: "That is more than your wallet holds." };
-  const network = config.network() as `${string}:${string}`;
-  const pay = wrapFetchWithPaymentFromConfig(fetch, {
-    schemes: [{ network, client: new ExactStellarScheme(createEd25519Signer(kp.secret(), network)) }],
-    spendControls: { maxAmountPerPayment: units(n) }, // never more than was typed; the library's own limit is $1
+  if (n < MIN_TOPUP) return { ok: false, error: "the smallest top-up is 0.01" };
+  const kp = await heldKey(user.id).catch((e) => {
+    console.error(`wallet of ${user.id}: ${e.message}`); // JETT_WALLET_KEY changed, or no database
   });
-  try {
-    const r = await pay(`${config.coordinator()}/v1/credits/topup`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-jett-internal": config.internalToken(), "x-jett-user": user.id },
-      body: JSON.stringify({ amount: n.toString() }),
-    });
-    const body = await r.json();
-    if (!r.ok) return { ok: false, error: body.error ?? `HTTP ${r.status}` };
-    revalidatePath("/dashboard");
-    return { ok: true, value: body.x402_tx };
-  } catch (e) {
-    return fail(e);
-  }
+  if (kp === undefined) return { ok: false, error: "Jett can't open your wallet right now. You weren't charged." };
+  if (!kp) return { ok: false, error: "top up from your own wallet with Freighter" };
+  const network = config.network() as `${string}:${string}`;
+  const r = await payTopUp({
+    url: `${config.coordinator()}/v1/credits/topup`,
+    amount: n,
+    network,
+    client: new ExactStellarScheme(createEd25519Signer(kp.secret(), network)),
+    headers: { "x-jett-internal": config.internalToken(), "x-jett-user": user.id },
+  });
+  revalidatePath("/dashboard");
+  return r;
 }
 
 /** Sends USDC from the wallet Jett holds to any Stellar address. */
@@ -159,11 +152,11 @@ export async function sendFromWallet(value: string, to: string): Promise<Result>
   if (!kp) return { ok: false, error: "send from your own wallet with Freighter" };
   const dest = to.trim();
   if (dest === kp.publicKey()) return { ok: false, error: "that is this wallet" };
-  const problem = await payoutProblem(dest);
-  if (problem) return { ok: false, error: problem };
-  const have = await balances(kp.publicKey());
-  if (!have || have.asset < n) return { ok: false, error: "that is more than the wallet holds" };
   try {
+    const problem = await payoutProblem(dest);
+    if (problem) return { ok: false, error: problem };
+    const have = await balances(kp.publicKey());
+    if (!have || have.asset < n) return { ok: false, error: "that is more than the wallet holds" };
     const { tx, hash } = await payment(kp, dest, n);
     const outcome = await submit(tx);
     revalidatePath("/dashboard");

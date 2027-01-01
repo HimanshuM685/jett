@@ -2,27 +2,13 @@
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import * as freighter from "@stellar/freighter-api";
-import { wrapFetchWithPaymentFromConfig } from "@x402/fetch";
-import { ExactStellarScheme } from "@x402/stellar/exact/client";
 import { authClient } from "@/lib/auth-client";
-import { units } from "@/lib/config";
+import { connect, installed } from "@/lib/freighter";
 import type { Result } from "./actions";
 
 function Problem({ r }: { r: Result | null }) {
   if (!r || r.ok) return null;
   return <p role="alert" className="error">{r.error}</p>;
-}
-
-/** A Freighter address on the expected network. */
-async function connectFreighter(passphrase: string): Promise<string> {
-  if (!(await freighter.isConnected()).isConnected) throw new Error("Freighter isn't installed in this browser.");
-  const access = await freighter.requestAccess();
-  if (access.error || !access.address) throw new Error(access.error?.message ?? "Freighter didn't share an account.");
-  const net = await freighter.getNetworkDetails();
-  if (net.networkPassphrase !== passphrase) {
-    throw new Error(`Switch Freighter to ${passphrase.includes("Test") ? "Testnet" : "Mainnet"}, then try again.`);
-  }
-  return access.address;
 }
 
 function base64(sig: string | Uint8Array): string {
@@ -67,11 +53,11 @@ export function SignInOptions({ passphrase, to, googleConfigured = true }: { pas
     setError("");
     setNoFreighter(false);
     try {
-      if (!(await freighter.isConnected()).isConnected) {
+      if (!(await installed())) {
         setNoFreighter(true);
         return;
       }
-      const address = await connectFreighter(passphrase);
+      const address = await connect(passphrase);
       const c = await fetch(`/api/wallet/challenge?address=${address}`).then((r) => r.json());
       if (c.error) throw new Error(c.error);
       const signed = await freighter.signMessage(c.message, { networkPassphrase: passphrase, address });
@@ -267,75 +253,6 @@ export function AmountForm({
         </p>
       )}
       <Problem r={r} />
-    </form>
-  );
-}
-
-/** Pays for credit with x402 from the user's own Freighter wallet. Jett doesn't remember the wallet. */
-export function FreighterTopUp({ network, passphrase, explorer }: { network: string; passphrase: string; explorer: string }) {
-  const router = useRouter();
-  const [amount, setAmount] = useState("1");
-  const [status, setStatus] = useState<{ ok: boolean; text: string; tx?: string } | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [missing, setMissing] = useState(false);
-  return (
-    <form
-      className="flex flex-col gap-2"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        setBusy(true);
-        setStatus(null);
-        setMissing(false);
-        try {
-          if (!(await freighter.isConnected()).isConnected) return setMissing(true);
-          const base = Math.round(Number(amount) * 1e7);
-          if (!(base >= 100_000)) throw new Error("The smallest top-up is 0.01 USDC."); // MIN_PAYMENT in x402.rs
-          const address = await connectFreighter(passphrase);
-          const signer = {
-            address,
-            signAuthEntry: async (xdr: string, opts?: { networkPassphrase?: string }) => {
-              const r = await freighter.signAuthEntry(xdr, { networkPassphrase: opts?.networkPassphrase ?? passphrase, address });
-              if (r.error || !r.signedAuthEntry) throw new Error(r.error?.message ?? "Freighter didn't sign the payment.");
-              return { signedAuthEntry: r.signedAuthEntry, signerAddress: r.signerAddress };
-            },
-          };
-          const pay = wrapFetchWithPaymentFromConfig(fetch, {
-            schemes: [{ network: network as `${string}:${string}`, client: new ExactStellarScheme(signer) }],
-            spendControls: { maxAmountPerPayment: units(base) }, // never more than was typed; the library's own limit is $1
-          });
-          setStatus({ ok: true, text: "Approve the payment in Freighter…" });
-          const res = await pay("/api/topup", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ amount: String(base) }),
-          });
-          const body = await res.json();
-          if (!res.ok) throw new Error(body.error ?? `The top-up failed (HTTP ${res.status}).`);
-          setStatus({ ok: true, text: "Credit added.", tx: body.x402_tx });
-          router.refresh();
-        } catch (err) {
-          const why = (err as Error).message;
-          setStatus({ ok: false, text: /insufficient balance/i.test(why) ? "Your wallet doesn't hold that much USDC." : why });
-        } finally {
-          setBusy(false);
-        }
-      }}
-    >
-      <div className="flex flex-wrap items-center gap-2">
-        <input className="field w-32" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} aria-label="Amount in USDC" />
-        <button className="btn" disabled={busy}>{busy ? "Paying…" : "Pay with Freighter"}</button>
-      </div>
-      {missing && (
-        <p role="alert" className="small">
-          Don&apos;t have Freighter? <a className="link" href="https://www.freighter.app" target="_blank" rel="noreferrer">Get it</a>, then try again.
-        </p>
-      )}
-      {status && (
-        <p role={status.ok ? "status" : "alert"} className={status.ok ? "small" : "error"}>
-          {status.text}{" "}
-          {status.tx && <a className="tx" href={`${explorer}${status.tx}`} target="_blank" rel="noreferrer">See the transaction</a>}
-        </p>
-      )}
     </form>
   );
 }

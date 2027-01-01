@@ -218,6 +218,23 @@ The node and its model server run in ordinary Docker containers. We haven't lock
 
 Answers aren't streamed. You get the whole answer at once.
 
+## What was built when
+
+We started on 20 December 2026. The tag [`baseline-2026-12-25`](https://github.com/HimanshuM685/jett/tree/baseline-2026-12-25) marks the project as it was on 25 December, after 11 commits. [Everything since then](https://github.com/HimanshuM685/jett/compare/baseline-2026-12-25...main) is in the commits after it.
+
+**Already there on 25 December:** the coordinator with credit, holds, x402 payments and signed receipts, the node program, a web app with Google sign-in, top-ups, API keys and contributor pages, the payout script, the example clients and the tests.
+
+**Added since:**
+
+- chat on the website, with saved conversations
+- answers with sources, from a web search and our own notes
+- sign-in with a Stellar wallet, credit withdrawals, and payouts every 5 minutes
+- our own x402 facilitator in place of OpenZeppelin's
+- models that contributors switch on and off from the website, uptime records, and calls of up to 500,000 tokens
+- the Spark models and `qwen3.5-4b`
+- the documentation pages, and an NGINX setup for the public server in place of Caddy
+- the node program moved to [its own repository](https://github.com/HimanshuM685/jett-node)
+
 ## Development
 
 ```bash

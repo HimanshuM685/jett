@@ -1,5 +1,4 @@
 "use client";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
@@ -8,7 +7,7 @@ import type { Message, Source } from "@/lib/chats";
 import { cited } from "@/lib/citations";
 import { units } from "@/lib/config";
 import type { Model } from "@/lib/models";
-import { askModel, Composer, needsCredit } from "../../composer";
+import { AddCredit, askModel, Composer, needsCredit } from "../../composer";
 import { CopyButton } from "../../ui";
 
 // Answers come from strangers' computers. HTML in them is shown as text (react-markdown's default), and an
@@ -58,8 +57,8 @@ function Sources({ of: all, answer }: { of: Source[]; answer: string }) {
   );
 }
 
-export function Conversation({ chat, start, models, code, canSearch }: {
-  chat: string; start: Message[]; models: Model[]; code: string; canSearch: boolean;
+export function Conversation({ chat, start, models, code, canSearch, low }: {
+  chat: string; start: Message[]; models: Model[]; code: string; canSearch: boolean; low: string | null;
 }) {
   const router = useRouter();
   const [messages, setMessages] = useState(start);
@@ -82,6 +81,14 @@ export function Conversation({ chat, start, models, code, canSearch }: {
     if (now ? now.at(-1)?.status !== "pending" : r?.status === 401 || r?.status === 404) router.refresh();
   }, [chat, from, router]);
 
+  /** Asks the last question again, after a failed answer. */
+  async function again() {
+    const model = models.find((x) => x.id === last?.model && x.nodes > 0) ?? models.find((x) => x.nodes > 0);
+    const r = await askModel({ chat, model: model?.id ?? last?.model ?? "" });
+    setError(r.error ?? "");
+    await load();
+  }
+
   useEffect(() => {
     if (!waiting) return;
     const t = setInterval(load, 1000);
@@ -102,7 +109,7 @@ export function Conversation({ chat, start, models, code, canSearch }: {
             {m.role === "user" ? <Asked text={m.content} />
               : m.status === "pending" ? <p className="thinking muted">{long ? "Reading a chat this long can take many minutes. You can leave and come back." : "Waiting for an answer"}</p>
               : m.status === "failed" ? (
-                <p className="error">{m.error} {needsCredit(m.error ?? "") && <Link className="link" href="/dashboard">Add credit</Link>}</p>
+                <p className="error">{m.error} {m === last && needsCredit(m.error ?? "") && <AddCredit paid={again} />}</p>
               ) : <div className="prose"><Markdown remarkPlugins={[remarkGfm]} components={parts}>{m.content}</Markdown></div>}
             {m.cut_off && <p className="small muted">This answer was cut off at its length limit. Ask it to continue.</p>}
             {m.sources && <Sources of={m.sources} answer={m.content} />}
@@ -112,12 +119,7 @@ export function Conversation({ chat, start, models, code, canSearch }: {
                   <button
                     type="button"
                     className="btn-quiet px-2.5 py-1 text-sm"
-                    onClick={async () => {
-                      const model = models.find((x) => x.id === m.model && x.nodes > 0) ?? models.find((x) => x.nodes > 0);
-                      const r = await askModel({ chat, model: model?.id ?? m.model ?? "" });
-                      setError(r.error ?? "");
-                      await load();
-                    }}
+                    onClick={again}
                   >
                     Try again
                   </button>
@@ -130,8 +132,8 @@ export function Conversation({ chat, start, models, code, canSearch }: {
         ))}
       </ol>
       <div className="reply">
-        {error && <p role="alert" className="notice error">{error}</p>}
-        <Composer models={models} signedIn canSearch={canSearch} chat={chat} model={last?.model ?? undefined} busy={waiting} sent={load} />
+        {error && <p role="alert" className="notice error">{error} {needsCredit(error) && <AddCredit paid={again} />}</p>}
+        <Composer models={models} signedIn canSearch={canSearch} chat={chat} model={last?.model ?? undefined} low={low} busy={waiting} sent={load} />
         {next && (
           <p className="small muted text-center">
             This chat is {tokens.toLocaleString("en")} tokens long. Your next message costs about {next} {code}.

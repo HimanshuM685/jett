@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { config } from "./config";
+import { config } from "./config.ts";
 
 /** A new API key or node token: shown once, stored as its sha256 (what the coordinator looks up). */
 export function newSecret(prefix: "jett_sk_" | "jett_nt_") {

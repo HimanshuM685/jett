@@ -78,7 +78,7 @@ What anyone can check is the money. Every top-up and every payout is a public St
 
 These, and nothing we don't list:
 
-- the commit history, starting 20 December
+- the commit history, starting 20 December. The tag `baseline-2026-12-25` separates what existed on 25 December from what came after ([summary](../README.md#what-was-built-when))
 - `cargo test --workspace`, and `npm test` in `web/`, both against a local Postgres
 - the models answering through a real node, in the `real_models` test (it needs [jett-node](https://github.com/HimanshuM685/jett-node) next to this repository)
 - the testnet transactions in [onchain.md](onchain.md), once we've recorded them

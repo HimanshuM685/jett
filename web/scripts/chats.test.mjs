@@ -59,13 +59,15 @@ test("only our own pages may ask", () => {
   assert.ok(!from({ host: "jett.example.com" }));
 });
 
-test("history keeps the newest messages, takes turns, and leaves failed answers out", () => {
+test("history keeps the newest messages, takes turns, and leaves out failed answers with their questions", () => {
   const m = (role, content, status = "done") => ({ role, content, status });
   assert.deepEqual(
     history([m("user", "a"), m("assistant", "", "failed"), m("user", "b"), m("assistant", "c"), m("user", "d"), m("assistant", "", "pending")], 100),
-    [{ role: "user", content: "a\n\nb" }, { role: "assistant", content: "c" }, { role: "user", content: "d" }],
+    [{ role: "user", content: "b" }, { role: "assistant", content: "c" }, { role: "user", content: "d" }],
   );
   assert.deepEqual(history([m("user", "xxxx"), m("assistant", "y"), m("user", "zz")], 3).map((x) => x.content), ["y", "zz"]);
+  const answered = { ...m("assistant", "Yes [1]."), sources: [{ title: "", url: "" }] };
+  assert.deepEqual(history([m("user", "x"), answered, m("user", "y [1]")], 100).map((x) => x.content), ["x", "Yes.", "y [1]"]);
   assert.equal(history([m("user", "too long by itself")], 3).length, 1);
   assert.equal(history([m("user", "x"), m("assistant", "y"), m("user", "नमस्ते")], 18).length, 1, "bytes count, not letters");
 });
@@ -194,7 +196,7 @@ test("sources, the search fee and a cut-off are kept with the answer, and search
 
   reply = good;
   await run(user, await ask(db, user, { chat: q.chat, text: "more", model }), { search: false });
-  assert.equal(got.body.web_search, false);
+  assert.deepEqual([got.body.web_search, got.body.repeat_penalty], [false, 1.1]);
   last = (await chatOf(db, user, q.chat)).messages.at(-1);
   assert.deepEqual([last.sources, last.search_fee, last.cut_off], [null, null, false]);
 

@@ -763,9 +763,12 @@ async fn request_is_retried_on_another_node_when_one_drops() {
     let e = start(&fu, 3000).await;
     let bad = fake_node(&e, "m", Mode::Drop).await;
     let good = fake_node(&e, "m", reply("second")).await;
-    // Round-robin guarantees the dropping node is picked within two requests; both must still succeed.
-    for n in ["retry1", "retry2"] {
-        let r = pay(&e, n).await;
+    // Nodes are picked at random: pay until the dropping one has had a turn. Every request must succeed.
+    let mut paid = 0;
+    while bad.jobs.load(SeqCst) == 0 {
+        assert!(paid < 40, "the dropping node was never picked");
+        paid += 1;
+        let r = pay(&e, &format!("retry{paid}")).await;
         assert_eq!(r.status(), 200);
         assert_eq!(
             r.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
@@ -777,8 +780,8 @@ async fn request_is_retried_on_another_node_when_one_drops() {
         1,
         "the dropping node was tried once, then the request moved on"
     );
-    assert_eq!(good.jobs.load(SeqCst), 2);
-    assert_eq!(fac.settle.load(SeqCst), 2);
+    assert_eq!(good.jobs.load(SeqCst), paid);
+    assert_eq!(fac.settle.load(SeqCst), paid);
 }
 
 #[tokio::test]
@@ -799,13 +802,38 @@ async fn node_error_is_retried_on_another_node() {
     let e = start(&fu, 3000).await;
     let bad = fake_node(&e, "m", Mode::Fail).await;
     let good = fake_node(&e, "m", reply("second")).await;
-    // Four requests: round-robin picks the failing node first in at least one.
-    for n in ["err1", "err2", "err3", "err4"] {
-        assert_eq!(pay(&e, n).await.status(), 200);
+    // Nodes are picked at random: pay until the failing one has had a turn.
+    let mut paid = 0;
+    while bad.jobs.load(SeqCst) == 0 {
+        assert!(paid < 40, "the failing node was never picked");
+        paid += 1;
+        assert_eq!(pay(&e, &format!("err{paid}")).await.status(), 200);
     }
-    assert!(bad.jobs.load(SeqCst) >= 1);
-    assert_eq!(good.jobs.load(SeqCst), 4);
-    assert_eq!(fac.settle.load(SeqCst), 4);
+    assert_eq!(good.jobs.load(SeqCst), paid);
+    assert_eq!(fac.settle.load(SeqCst), paid);
+}
+
+#[tokio::test]
+async fn a_long_answer_paid_per_call_still_gets_a_second_node() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 300).await;
+    let hung = fake_node(&e, "m", Mode::Hang).await;
+    fake_node(&e, "m", reply("hello")).await;
+    let mut body = chat_body();
+    body["max_tokens"] = json!(2048);
+    let pr = payment_required(&e).await; // both cost the smallest payment
+
+    // Nodes are picked at random: pay until the hung one has had a turn.
+    let mut paid = 0;
+    while hung.jobs.load(SeqCst) == 0 {
+        assert!(paid < 40, "the hung node was never picked");
+        paid += 1;
+        let call = e.http.post(url(&e)).json(&body);
+        let nonce = format!("long{paid}");
+        let call = call.header("payment-signature", signature(&pr, &nonce, None));
+        let r = tokio::time::timeout(Duration::from_secs(5), call.send()).await;
+        assert_eq!(r.expect("waits for the hung node").unwrap().status(), 200);
+    }
 }
 
 #[tokio::test]
@@ -2125,10 +2153,10 @@ async fn long_prompts_get_more_time_and_need_credit() {
     };
     let secs = j.timeout_secs.unwrap();
     assert!((702..712).contains(&secs), "{secs}");
-    // 3 x 2 s, 600 s to read, 102 s to write, 120 s to spare: the hold outlives the call, and is not refunded before
+    // 3 x (2 s + 102 s to write), 600 s to read, 120 s to spare: the hold outlives the call, and is not refunded before
     let left = "SELECT extract(epoch FROM expires_at - now())::bigint FROM holds";
     let left = count(&e, left).await;
-    assert!((822..=829).contains(&left), "{left}");
+    assert!((1026..=1033).contains(&left), "{left}");
     assert_eq!(e.hub.refund_lost_holds().await, Ok(0));
     let res =
         json!({"id": j.id, "ok": true, "body": {"choices": [{"message": {"content": "ok"}}]}});
@@ -2363,16 +2391,17 @@ async fn the_model_gets_sources_and_the_caller_their_links() {
     let searches = "SELECT searches::bigint FROM accounts WHERE user_id = 'buyer'";
     assert_eq!(count(&e, searches).await, 1);
 
-    // a follow-up that reworks the chat: no search, and the model gets the chat as it is
+    // a follow-up that reworks the chat: no search, and the model gets the chat, less the source numbers
     let mut more = question("What is Firedancer?");
     let table = json!({"role": "user", "content": "Create a table of that in Markdown"});
-    let said = json!({"role": "assistant", "content": "A validator."});
+    let said = json!({"role": "assistant", "content": "A validator [1]."});
     let chat = more["messages"].as_array_mut().unwrap();
     chat.extend([said, table]);
     let (r, seen) = answered(credit_call(&e, KEY, &more).await).await;
     assert!(r.get("jett_sources").is_none());
     let seen = seen["messages"].as_array().unwrap();
     assert_eq!(seen[0]["role"], "system");
+    more["messages"][1]["content"] = json!("A validator.");
     assert_eq!(&seen[1..], more["messages"].as_array().unwrap());
     assert_eq!(web.asked.lock().unwrap().len(), 1);
 

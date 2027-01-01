@@ -9,3 +9,15 @@ export function cited(answer: string, count: number): Set<number> {
   const groups = [...answer.replace(CODE, " ").matchAll(/\[(\d+(?:, ?\d+)*)\]/g)].map((m) => m[1].split(",").map(Number));
   return new Set(groups.filter((g) => g.every((n) => n >= 1 && n <= count)).flat());
 }
+
+/** An answer without the numbers of its `count` sources. Code and other lists of numbers stay. */
+export function uncited(answer: string, count: number): string {
+  const real = (list: string) => list.split(",").map(Number).every((n) => n >= 1 && n <= count);
+  const drop = (text: string) => text.replace(/ *\[(\d+(?:, ?\d+)*)\](?!\()/g, (all, list) => (real(list) ? "" : all));
+  let out = "", from = 0;
+  for (const m of answer.matchAll(CODE)) {
+    out += drop(answer.slice(from, m.index)) + m[0];
+    from = m.index + m[0].length;
+  }
+  return out + drop(answer.slice(from));
+}

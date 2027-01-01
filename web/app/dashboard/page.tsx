@@ -1,12 +1,13 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { config, explorerTx, units } from "@/lib/config";
+import { explorerTx, units } from "@/lib/config";
 import { db } from "@/lib/db";
 import { requireUser } from "@/lib/session";
-import { balances, passphrase, payoutAsset } from "@/lib/stellar";
+import { accountOf } from "@/lib/wallet";
 import { AccountTabs } from "../account-tabs";
-import { createApiKey, retryWallet, revokeApiKey, sendFromWallet, topUpFromWallet, withdrawCredit } from "../actions";
-import { ActionButton, AmountForm, CopyButton, FreighterTopUp, NewSecret } from "../ui";
+import { createApiKey, revokeApiKey } from "../actions";
+import { ActionButton, NewSecret } from "../ui";
+import { Money } from "./money";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Dashboard" };
@@ -16,8 +17,8 @@ const short = (h: string) => `${h.slice(0, 6)}…${h.slice(-4)}`;
 
 export default async function Dashboard() {
   const user = await requireUser();
-  const [acct, keys, jobs, moves] = await Promise.all([
-    db.query("SELECT payout_address, wallet_secret_enc IS NOT NULL AS held, balance FROM accounts WHERE user_id = $1", [user.id]),
+  const [account, keys, jobs, moves] = await Promise.all([
+    accountOf(user.id),
     db.query("SELECT id, prefix, name, created_at FROM api_keys WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC", [user.id]),
     db.query("SELECT model, tokens, charged, created_at FROM jobs WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50", [user.id]),
     db.query(
@@ -27,12 +28,6 @@ export default async function Dashboard() {
       [user.id],
     ),
   ]);
-  const { payout_address: address, held, balance = 0 } = acct.rows[0] ?? {};
-  const wallet = address ? await balances(address) : null;
-  const code = payoutAsset().getCode();
-  const explorer = explorerTx("");
-  const freighter = <FreighterTopUp network={config.network()} passphrase={passphrase()} explorer={explorer} />;
-  const withdrawals = Boolean(process.env.JETT_TREASURY_SECRET);
 
   return (
     <div className="flex flex-col gap-12">
@@ -42,89 +37,7 @@ export default async function Dashboard() {
         <p className="muted">Credit pays for your chats and API calls. Add some from your wallet, and take back what you don&apos;t spend.</p>
       </section>
 
-      <section className="grid gap-5 lg:grid-cols-[1.1fr_1fr]">
-        <div className="panel flex flex-col gap-5">
-          <div className="flex items-baseline justify-between gap-4">
-            <h2>Credit</h2>
-            <span className="small muted">Pays for chats and API calls</span>
-          </div>
-          <p className="text-[2.6rem] leading-none font-semibold tracking-tight tabular-nums">
-            {units(balance)} <span className="text-xl font-medium text-muted">{code}</span>
-          </p>
-          <div className="flex flex-col gap-2">
-            <h3>Add credit</h3>
-            {held ? (
-              <>
-                <p className="small muted">
-                  In your wallet: <span className="text-ink tabular-nums">{wallet ? units(wallet.asset) : "0"} {code}</span>.
-                  {!(wallet && wallet.asset > BigInt(0)) && ` Send ${code} to its address first, or pay with Freighter.`}
-                </p>
-                <AmountForm run={topUpFromWallet} label="Add credit" busyLabel="Paying…" done="Credit added." explorer={explorer} max={wallet ? units(wallet.asset) : undefined} />
-                <details className="more">
-                  <summary>Pay with Freighter instead</summary>
-                  {freighter}
-                  <p className="small muted">Pays this one amount from your own wallet. Jett doesn&apos;t keep it linked.</p>
-                </details>
-              </>
-            ) : (
-              freighter
-            )}
-            <p className="small muted">The smallest top-up is 0.01 {code}.</p>
-          </div>
-          <div className="flex flex-col gap-2 border-t border-line pt-5">
-            <h3>Withdraw credit</h3>
-            {withdrawals ? (
-              <>
-                <AmountForm run={withdrawCredit} label="Withdraw" busyLabel="Sending…" done="Sent to your wallet." explorer={explorer} max={units(balance)} />
-                <p className="small muted">Unspent credit goes back to your wallet. Credit held for a call that is still running stays put.</p>
-              </>
-            ) : (
-              <p className="small muted">Withdrawals are off on this server.</p>
-            )}
-          </div>
-        </div>
-
-        <div className="panel flex flex-col gap-5">
-          <div className="flex items-baseline justify-between gap-4">
-            <h2>Wallet</h2>
-            <span className="small muted">{held ? "Held by Jett for you" : "Your Freighter wallet"}</span>
-          </div>
-          {address ? (
-            <>
-              <div className="flex items-center gap-2">
-                <code className="min-w-0 flex-1 truncate" title={address}>{address}</code>
-                <CopyButton text={address} />
-              </div>
-              <dl className="grid grid-cols-2 gap-4">
-                <div>
-                  <dt className="small muted">{code}</dt>
-                  <dd className="text-2xl font-semibold tabular-nums">{wallet ? units(wallet.asset) : "–"}</dd>
-                </div>
-                <div>
-                  <dt className="small muted">XLM, for network fees</dt>
-                  <dd className="text-2xl font-semibold tabular-nums">{wallet ? units(wallet.xlm) : "–"}</dd>
-                </div>
-              </dl>
-              {!wallet && <p className="small muted">This wallet isn&apos;t on the network yet. It needs some XLM before it can hold {code}.</p>}
-              {held && (
-                <div className="flex flex-col gap-2 border-t border-line pt-5">
-                  <h3>Send {code}</h3>
-                  <AmountForm run={sendFromWallet} withAddress label="Send" busyLabel="Sending…" done="Sent." explorer={explorer} />
-                  <p className="small muted">To any Stellar account that holds {code}. Check the address: payments can&apos;t be undone.</p>
-                </div>
-              )}
-              <p className="small muted">
-                Node earnings are paid here. <a className="link" href={`https://stellar.expert/explorer/${config.network() === "stellar:pubnet" ? "public" : "testnet"}/account/${address}`} target="_blank" rel="noreferrer">See it on Stellar Expert</a>
-              </p>
-            </>
-          ) : (
-            <div className="flex flex-col items-start gap-3">
-              <p>We&apos;re still setting up your wallet. It usually takes a few seconds.</p>
-              <ActionButton run={retryWallet} label="Try again" />
-            </div>
-          )}
-        </div>
-      </section>
+      <Money start={account} withdrawals={Boolean(process.env.JETT_TREASURY_SECRET)} />
 
       <section className="flex flex-col gap-4">
         <div className="flex flex-col gap-1">

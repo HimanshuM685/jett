@@ -32,6 +32,13 @@ export function units(n: string | number | bigint): string {
   return frac ? `${whole}.${frac}` : whole.toString();
 }
 
+/** "12.5" or "12.5000000" as base units. */
+export function toUnits(s: string): bigint {
+  const [whole, frac = ""] = s.trim().split(".");
+  if (!/^\d+$/.test(whole) || !/^\d{0,7}$/.test(frac)) throw new Error("not an amount");
+  return BigInt(whole) * BigInt(10_000_000) + BigInt(frac.padEnd(7, "0"));
+}
+
 export function explorerTx(hash: string): string {
   const net = process.env.JETT_NETWORK === "stellar:pubnet" ? "public" : "testnet";
   return `https://stellar.expert/explorer/${net}/tx/${hash}`;

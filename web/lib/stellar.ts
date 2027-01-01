@@ -1,9 +1,9 @@
 import {
   Asset, Horizon, Keypair, Networks, NotFoundError, Operation, StrKey, Transaction, TransactionBuilder,
 } from "@stellar/stellar-sdk";
-import { config } from "./config";
-import { db } from "./db";
-import { decrypt, encrypt } from "./secrets";
+import { config, toUnits } from "./config.ts";
+import { db } from "./db.ts";
+import { decrypt, encrypt } from "./secrets.ts";
 
 export function passphrase(): string {
   const n = config.network();
@@ -22,22 +22,49 @@ export function horizon() {
   return new Horizon.Server(url, { allowHttp: url.startsWith("http://") });
 }
 
-/** Why `address` cannot receive payouts, or null if it can. */
+/** The network failed or didn't answer in time. That says nothing about the account asked for. */
+export class Unreachable extends Error {
+  constructor() {
+    super("Stellar's network didn't answer. Try again in a minute.");
+  }
+}
+
+const notFound = (e: unknown) =>
+  (e as { response?: { status?: number } })?.response?.status === 404 || e instanceof NotFoundError;
+
+/** An account as the network has it, or null if it isn't there. Asks twice before giving up. */
+async function load(address: string) {
+  for (let again = true; ; again = false) {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const late = new Promise<never>((_, no) => {
+        timer = setTimeout(() => no(new Error("no answer in 8 seconds")), 8000);
+      });
+      return await Promise.race([horizon().loadAccount(address), late]);
+    } catch (e) {
+      if (notFound(e)) return null;
+      if (again) continue;
+      console.error(`horizon: ${(e as Error).message}`);
+      throw new Unreachable();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/** Why `address` cannot receive payouts, or null if it can. Throws Unreachable. */
 export async function payoutProblem(address: string): Promise<string | null> {
   if (!StrKey.isValidEd25519PublicKey(address)) return "not a Stellar G... address";
   const asset = payoutAsset();
-  try {
-    const acct = await horizon().loadAccount(address);
-    const ok = acct.balances.some(
-      (b) => "asset_code" in b && b.asset_code === asset.getCode() && b.asset_issuer === asset.getIssuer(),
-    );
-    if (!ok) return `the account has no ${asset.getCode()} trustline yet`;
-    // exchanges set this; payouts carry no memo, so the money could not be credited to you
-    if (acct.data_attr["config.memo_required"] === "MQ==") return "the account only accepts payments with a memo";
-    return null;
-  } catch {
-    return "the account does not exist on the network yet";
-  }
+  const acct = await load(address);
+  if (!acct) return "the account does not exist on the network yet";
+  const ok = acct.balances.some(
+    (b) => "asset_code" in b && b.asset_code === asset.getCode() && b.asset_issuer === asset.getIssuer(),
+  );
+  if (!ok) return `the account has no ${asset.getCode()} trustline yet`;
+  // exchanges set this; payouts carry no memo, so the money could not be credited to you
+  if (acct.data_attr["config.memo_required"] === "MQ==") return "the account only accepts payments with a memo";
+  return null;
 }
 
 /** Testnet only: a new funded account with the payout trustline. Returns its secret. */
@@ -57,27 +84,19 @@ export async function createTestnetWallet(): Promise<Keypair> {
   return kp;
 }
 
-/** What an account holds, in base units (7 decimals); null if it is not on the network yet. */
-export async function balances(address: string): Promise<{ xlm: bigint; asset: bigint } | null> {
-  const acct = await horizon().loadAccount(address).catch(() => null);
+/**
+ * What an account holds, in base units (7 decimals); null if it is not on the network yet.
+ * `trusts`: it is set up to hold the asset. Throws Unreachable.
+ */
+export async function balances(address: string): Promise<{ xlm: bigint; asset: bigint; trusts: boolean } | null> {
+  const acct = await load(address);
   if (!acct) return null;
   const asset = payoutAsset();
-  const list = acct.balances;
-  const find = (match: (b: (typeof list)[number]) => boolean) => {
-    const b = list.find(match);
-    return b ? toUnits(b.balance) : BigInt(0);
-  };
-  return {
-    xlm: find((b) => b.asset_type === "native"),
-    asset: find((b) => "asset_code" in b && b.asset_code === asset.getCode() && b.asset_issuer === asset.getIssuer()),
-  };
-}
-
-/** "12.5" or "12.5000000" as base units. */
-export function toUnits(s: string): bigint {
-  const [whole, frac = ""] = s.trim().split(".");
-  if (!/^\d+$/.test(whole) || !/^\d{0,7}$/.test(frac)) throw new Error("not an amount");
-  return BigInt(whole) * BigInt(10_000_000) + BigInt(frac.padEnd(7, "0"));
+  const xlm = acct.balances.find((b) => b.asset_type === "native");
+  const line = acct.balances.find(
+    (b) => "asset_code" in b && b.asset_code === asset.getCode() && b.asset_issuer === asset.getIssuer(),
+  );
+  return { xlm: toUnits(xlm?.balance ?? "0"), asset: toUnits(line?.balance ?? "0"), trusts: !!line };
 }
 
 /** Base units as the 7-decimal string Stellar operations take. */
@@ -138,7 +157,7 @@ export async function landed(hash: string): Promise<boolean | null> {
     const tx = await horizon().transactions().transaction(hash).call();
     return tx.successful;
   } catch (e) {
-    if ((e as { response?: { status?: number } })?.response?.status === 404 || e instanceof NotFoundError) return null;
+    if (notFound(e)) return null;
     throw e;
   }
 }
