@@ -59,11 +59,11 @@ test("only our own pages may ask", () => {
   assert.ok(!from({ host: "jett.example.com" }));
 });
 
-test("history keeps the newest messages, takes turns, and leaves out failed answers with their questions", () => {
+test("history keeps the newest messages, takes turns, and says where an answer failed", () => {
   const m = (role, content, status = "done") => ({ role, content, status });
   assert.deepEqual(
     history([m("user", "a"), m("assistant", "", "failed"), m("user", "b"), m("assistant", "c"), m("user", "d"), m("assistant", "", "pending")], 100),
-    [{ role: "user", content: "b" }, { role: "assistant", content: "c" }, { role: "user", content: "d" }],
+    [{ role: "user", content: "a" }, { role: "assistant", content: "(no answer)" }, { role: "user", content: "b" }, { role: "assistant", content: "c" }, { role: "user", content: "d" }],
   );
   assert.deepEqual(history([m("user", "xxxx"), m("assistant", "y"), m("user", "zz")], 3).map((x) => x.content), ["y", "zz"]);
   const answered = { ...m("assistant", "Yes [1]."), sources: [{ title: "", url: "" }] };

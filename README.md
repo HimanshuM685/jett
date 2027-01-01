@@ -167,7 +167,7 @@ The coordinator only sells what's listed in [`models.json`](models.json). Each e
 | `smollm2-1.7b-instruct` | 1.1 GB | 8,192 | Apache 2.0 | 0.10 | 0.015 USDC |
 | `llama-3.2-1b-instruct` | 0.8 GB | 131,072 | Llama 3.2 Community | 0.10 | 0.020 USDC |
 
-A node only takes calls it can handle: it works out from its memory how long a call fits, and with a graphics chip it times itself to see how long a call it can read before the coordinator gives up. Without one it stops at 32,768 tokens. `GET /v1/models` says in `context_online` how long a call the nodes online now take.
+A node only takes calls it can handle: it works out from its memory how long a call fits, and times itself to see how long a call it can read before the coordinator gives up. Without a graphics chip it stops at 32,768 tokens. `GET /v1/models` says in `context_online` how long a call the nodes online now take.
 
 In `models.json`, prices are written in USDC's smallest unit per 1,000 tokens. USDC has 7 decimal places, so `1000` there means 0.0001 USDC per 1,000 tokens, or 0.10 per million.
 
@@ -185,7 +185,7 @@ The earnings column is honest arithmetic. It's the speed we measured on an Apple
 | `JETT_NODE_SHARE` | `80` | Percent of each call's charge that goes to the node. Jett keeps the rest. |
 | `JETT_PAYOUT_MIN` | `1000000` | Pay a contributor once they're owed this much, in USDC's smallest unit (0.1 USDC). |
 | `JETT_PUBLIC_URL` | `http://127.0.0.1:8787` | The coordinator's address as callers and nodes see it. On a server behind NGINX, set it to `https://` plus your domain. |
-| `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. Long prompts get a second more for every 50 tokens, and long answers one for every 10 tokens of `max_tokens` above 1,024. A call paid without an account gets 180 seconds in all, whatever this says. |
+| `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. Long prompts get a second more for every 50 tokens, and long answers one for every 10 tokens of `max_tokens` above 1,024. A call paid without an account gets 180 seconds in all, whatever this says. It gets no extra time for a long answer while another node is free to take over. |
 | `JETT_WEB_PORT`, `JETT_API_PORT` | `3000`, `8787` | The ports on this machine, if those are taken. |
 
 A node's own settings are in the [jett-node README](https://github.com/HimanshuM685/jett-node#settings).

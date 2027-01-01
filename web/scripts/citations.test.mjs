@@ -25,4 +25,8 @@ test("source numbers are taken out, and nothing else", () => {
     ["Use `a[1]` here [2].\n```py\nx = [1, 2]\n```\nDone [1]", "Use `a[1]` here.\n```py\nx = [1, 2]\n```\nDone"],
     ["A [1](https://a.example) link.", "A [1](https://a.example) link."],
   ]) assert.equal(uncited(answer, 4), want);
+  const start = performance.now();
+  assert.equal(uncited(`x${" ".repeat(4 << 20)}[1]y`, 4), "xy"); // the most a computer may send
+  uncited(" ".repeat(4 << 20), 4);
+  assert.ok(performance.now() - start < 5000);
 });

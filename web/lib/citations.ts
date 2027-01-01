@@ -13,7 +13,17 @@ export function cited(answer: string, count: number): Set<number> {
 /** An answer without the numbers of its `count` sources. Code and other lists of numbers stay. */
 export function uncited(answer: string, count: number): string {
   const real = (list: string) => list.split(",").map(Number).every((n) => n >= 1 && n <= count);
-  const drop = (text: string) => text.replace(/ *\[(\d+(?:, ?\d+)*)\](?!\()/g, (all, list) => (real(list) ? "" : all));
+  const drop = (text: string) => {
+    let out = "", from = 0;
+    for (const m of text.matchAll(/\[(\d+(?:, ?\d+)*)\](?!\()/g)) {
+      if (!real(m[1])) continue;
+      let end = m.index; // the spaces before it go too; in the pattern, a long run of them would take minutes
+      while (end > from && text[end - 1] === " ") end--;
+      out += text.slice(from, end);
+      from = m.index + m[0].length;
+    }
+    return out + text.slice(from);
+  };
   let out = "", from = 0;
   for (const m of answer.matchAll(CODE)) {
     out += drop(answer.slice(from, m.index)) + m[0];

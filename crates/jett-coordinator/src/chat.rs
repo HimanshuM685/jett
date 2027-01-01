@@ -219,13 +219,10 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     // Before we add sources, so the caller can check it. serde_json maps are sorted, so this is deterministic.
     let body_hash = hex(&Sha256::digest(body.to_string()));
     let reading = Duration::from_secs(prompt_tokens / READ_PER_SEC);
-    // Not without an account: that time is limited, and a second node should get some of it.
-    let writing = match account {
-        Some(_) => max.saturating_sub(DEFAULT_MAX_TOKENS) / WRITE_PER_SEC,
-        None => 0,
-    };
+    let writing = max.saturating_sub(DEFAULT_MAX_TOKENS) / WRITE_PER_SEC;
     let answering = h.cfg.job_timeout + Duration::from_secs(writing);
-    let patience = answering + reading; // for one node
+    let mut patience = answering + reading; // for one node
+    let mut hurried = patience; // while another node could take over
     let mut budget = answering.saturating_mul(MAX_ATTEMPTS as u32) + reading;
     let mut amount = x402::price(reserve, model.price_per_1k);
     let query = plan.as_ref().and_then(|p| p.query.clone());
@@ -235,7 +232,7 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     };
     // Nobody pays for a search whose question no node can answer now.
     let search = h.search.as_ref().zip(query);
-    let search = search.filter(|_| found.is_none() && can_answer(&h, &model.id, reserve));
+    let search = search.filter(|_| found.is_none() && can_answer(&h, &model.id, reserve, &[]));
     let mut search_fee = 0;
     let mut talk = None;
     let pay = match account {
@@ -283,6 +280,9 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
                 return err(StatusCode::BAD_REQUEST, TOO_LONG_FOR_X402);
             }
             budget = budget.min(longest);
+            // That time is limited, so a second node should get some of it. One alone gets it all.
+            hurried = h.cfg.job_timeout + reading;
+            patience = budget;
             let reqs = x402::requirements(&h.cfg.pay, amount, budget.as_secs().max(1));
             match check_payment(&h, &headers, &reqs, &CHAT).await {
                 Ok((payment, guard, payer)) => Pay::X402 {
@@ -345,8 +345,8 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     let mut timed_out = false;
     let mut node_error = None;
     for _ in 0..MAX_ATTEMPTS {
-        let wait = patience.min(budget.saturating_sub(started.elapsed()));
-        if wait.is_zero() {
+        let left = budget.saturating_sub(started.elapsed());
+        if left.is_zero() {
             break;
         }
         let (served, ntx) = match pick(&h, &ctx.model, reserve, home.as_deref(), &tried) {
@@ -361,6 +361,8 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
         };
         let nid = served.node.clone();
         tried.push(nid.clone());
+        let another = can_answer(&h, &ctx.model, reserve, &tried);
+        let wait = left.min(if another { hurried } else { patience });
         let job_id = uuid::Uuid::new_v4().to_string();
         let (otx, mut orx) = oneshot::channel();
         h.pending

@@ -1,11 +1,21 @@
 "use client";
 import dynamic from "next/dynamic";
+import { catchError } from "next/error";
 import { useRouter } from "next/navigation";
 import { useEffect, useEffectEvent, useState, useSyncExternalStore } from "react";
 import type { Model } from "@/lib/models";
 
 // Loaded when it opens: it brings the Stellar SDK.
-const TopUpDialog = dynamic(() => import("./topup").then((m) => m.TopUpDialog), { ssr: false });
+const TopUpDialog = dynamic(() => import("./topup").then((m) => m.TopUpDialog), {
+  ssr: false,
+  loading: () => <span role="status" className="muted"> Opening…</span>,
+});
+/** Its file is gone after an update of the website, until the page is loaded again. */
+const TopUpBoundary = catchError(() => (
+  <span role="alert">
+    {" "}The top-up box couldn&apos;t open. <button type="button" className="link" onClick={() => location.reload()}>Reload the page</button>
+  </span>
+));
 
 const DRAFT = "jett:draft";
 /** A question kept while its writer signs in (`send`: ask it on arrival) or adds credit. */
@@ -71,7 +81,11 @@ export function AddCredit({ paid, start = false }: { paid?: () => void; start?: 
   return (
     <>
       <button type="button" className="link" onClick={() => setOpen(true)}>Add credit</button>
-      {open && <TopUpDialog close={() => setOpen(false)} paid={() => { setOpen(false); paid?.(); }} />}
+      {open && (
+        <TopUpBoundary>
+          <TopUpDialog close={() => setOpen(false)} paid={() => { setOpen(false); paid?.(); }} />
+        </TopUpBoundary>
+      )}
     </>
   );
 }

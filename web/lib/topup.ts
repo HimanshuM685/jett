@@ -6,16 +6,17 @@ import { units } from "./config.ts";
 /** The smallest top-up: MIN_PAYMENT in x402.rs. */
 export const MIN_TOPUP = BigInt(100_000);
 
-/** `unsure`: the money may have moved, so paying again could pay twice. */
+/** `unsure`: the money may have moved, so paying again could pay twice. `byHand`: if it did, we have to add the credit. */
 export type TopUp =
   | { ok: true; credit: string; tx: string }
-  | { ok: false; error: string; unsure?: boolean; tx?: string };
+  | { ok: false; error: string; unsure?: boolean; byHand?: boolean; tx?: string };
 
 const FREE = "You weren't charged.";
 const no = (why: string): TopUp => ({ ok: false, error: `${why} ${FREE}` });
-const unsure = (tx?: string): TopUp => ({
+const unsure = (tx?: string, byHand = false): TopUp => ({
   ok: false,
   unsure: true,
+  byHand,
   tx,
   error: "We can't tell yet if this payment went through. Don't pay again until you've checked.",
 });
@@ -24,14 +25,14 @@ const unsure = (tx?: string): TopUp => ({
 export function refused(status: number, body: { error?: unknown; x402_tx?: unknown } | null, sent: boolean): TopUp {
   const why = typeof body?.error === "string" ? body.error : "";
   const tx = typeof body?.x402_tx === "string" ? body.x402_tx : undefined;
-  if (status === 424) return unsure(tx);
+  if (status === 424) return unsure(tx, true);
   const paid = /paid in transaction (\w*)/.exec(why); // credits.rs: settled, but the database failed
   if (paid) {
-    return { ok: false, unsure: true, tx: paid[1] || undefined, error: "Your payment went through, but the credit isn't added yet. We'll add it by hand. Don't pay again." };
+    return { ok: false, unsure: true, byHand: true, tx: paid[1] || undefined, error: "Your payment went through, but the credit isn't added yet. Don't pay again." };
   }
   if (status === 401) return no("You're signed out. Sign in and try again.");
   if (status === 402) {
-    if (/already used|duplicate/i.test(why)) return unsure();
+    if (/already used|duplicate/i.test(why)) return unsure(undefined, /duplicate/i.test(why));
     if (/expir/i.test(why)) return no("The approval came too late. Try again and approve it within a minute.");
     if (/insufficient|balance/i.test(why)) return no("This wallet doesn't hold enough USDC.");
     return no("The payment was refused. Try again.");

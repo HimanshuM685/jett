@@ -307,10 +307,12 @@ pub struct Served {
 type Pick = Result<(Served, mpsc::UnboundedSender<ToNode>), String>;
 
 /// Whether `pick` would find a node now.
-pub fn can_answer(h: &Hub, model: &str, tokens: u64) -> bool {
+pub fn can_answer(h: &Hub, model: &str, tokens: u64, tried: &[String]) -> bool {
     let nodes = h.nodes.lock().unwrap();
-    let mut nodes = nodes.values().filter(|n| n.inflight < n.capacity);
-    nodes.any(|n| n.serves(model).is_some_and(|longest| longest >= tokens))
+    let mut free = nodes
+        .iter()
+        .filter(|(id, n)| n.inflight < n.capacity && !tried.contains(id));
+    free.any(|(_, n)| n.serves(model).is_some_and(|longest| longest >= tokens))
 }
 
 /// A random node with a free slot that serves `model` and takes calls of `tokens`; marks the slot

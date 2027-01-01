@@ -37,10 +37,13 @@ within about 20 seconds.
 Longer calls need more memory. Each computer works out how long a call it can take:
 
 - On the processor: up to 32,768 tokens, using at most three quarters of Docker's memory.
-- On a graphics chip: its memory less 1 GB, and as long a prompt as it can read before Jett stops waiting.
+- On a graphics chip: as much as fits in its memory less 1 GB.
 
-The page shows the length for each model. Models that don't fit in memory together take turns, which
-adds a few seconds per switch.
+Each computer also times how fast it reads, and takes only prompts it can read before Jett stops
+waiting. A slow one gets shorter calls.
+
+The page shows the length for each model. On the processor, one model is loaded at a time. On a
+graphics chip, models that don't fit in its memory together take turns. Each switch adds a few seconds.
 
 ## Commands
 

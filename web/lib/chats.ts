@@ -153,11 +153,11 @@ export function history(messages: (Pick<Message, "role" | "content" | "status"> 
   const out: { role: string; content: string }[] = [];
   let size = 0;
   for (const m of messages.filter((m) => m.status === "done").reverse()) {
-    // Its answer failed and something else was asked. Joined, the coordinator would take both for one question.
-    if (out[0]?.role === m.role) continue;
     const content = m.sources ? uncited(m.content, m.sources.length) : m.content;
     size += Buffer.byteLength(content);
     if (out.length && size > maxBytes) break;
+    // Its answer failed and something else was asked. Joined, the coordinator would take both for one question.
+    if (m.role === "user" && out[0]?.role === "user") out.unshift({ role: "assistant", content: "(no answer)" });
     out.unshift({ role: m.role, content });
   }
   return out;

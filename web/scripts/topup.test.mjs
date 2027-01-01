@@ -22,9 +22,10 @@ test("a refusal before any money moves says so", () => {
 
 test("whenever the money may have moved, it says not to pay again", () => {
   const tx = "ab".repeat(32);
-  assert.deepEqual([refused(424, { x402_tx: tx }, true)].map((r) => [r.unsure, r.tx]), [[true, tx]]);
+  assert.deepEqual([refused(424, { x402_tx: tx }, true)].map((r) => [r.unsure, r.byHand, r.tx]), [[true, true, tx]]);
+  assert.ok(!broke(new TypeError("fetch failed"), true).byHand); // the coordinator carries on and adds the credit itself
   const late = refused(500, { error: `paid in transaction ${tx} but not credited yet; it will be credited by hand` }, true);
-  assert.deepEqual([late.unsure, late.tx], [true, tx]);
+  assert.deepEqual([late.unsure, late.byHand, late.tx], [true, true, tx]);
   for (const r of [
     refused(504, null, true), // a proxy's error page
     refused(502, null, true),

@@ -4,7 +4,7 @@ use crate::catalog::Model;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Mutex,
     time::{Duration, Instant, SystemTime},
 };
@@ -83,7 +83,8 @@ pub fn plan(body: &serde_json::Map<String, Value>) -> Option<Plan> {
         let said: Vec<_> = messages[..messages.len() - 1].iter().map(text_of).collect();
         words(&said.join("\n"))
     };
-    if messages.iter().any(|m| m["role"] == "assistant") && reworks(&question, chat) {
+    let short = question.len() <= LONG_QUESTION; // a longer one isn't searched anyway
+    if short && messages.iter().any(|m| m["role"] == "assistant") && reworks(&question, chat) {
         // Our notes again, even if an earlier question had them: they aren't kept in the chat.
         let facts = own_facts(&question).0;
         return Some(Plan { facts, query: None });
@@ -193,7 +194,7 @@ const MAKE: [&str; 24] = [
     "tell me a joke",
 ];
 
-const POLITE: [&str; 9] = [
+const POLITE: [&str; 12] = [
     "please",
     "can you",
     "could you",
@@ -201,11 +202,14 @@ const POLITE: [&str; 9] = [
     "will you",
     "now",
     "ok",
+    "okay",
+    "then",
+    "also",
     "help me",
     "i want you to",
 ];
 /// Only in a chat: a first question such as "I need correct visa rules" asks for facts.
-const POLITE_IN_CHAT: [&str; 6] = ["okay", "then", "also", "give me", "i want", "i need"];
+const POLITE_IN_CHAT: [&str; 3] = ["give me", "i want", "i need"];
 
 /// What `s` (from `words`) asks, without the polite words before it.
 fn plainly<'a>(s: &'a str, polite: &[&str]) -> &'a str {
@@ -270,7 +274,15 @@ fn reworks(question: &str, chat: impl FnOnce() -> String) -> bool {
     if !asks && !SHAPE.iter().any(|s| w.contains(s)) {
         return false;
     }
-    starts(plain, &["add", "remove"]) || points_back(&w) || !new_subject(&w, &chat())
+    // "a table of that with today's prices". Not "of that with only the most recent models".
+    let narrows = [
+        " only the most recent ",
+        " only the latest ",
+        " only the newest ",
+    ];
+    let news = names_news(&narrows.iter().fold(w.clone(), |w, n| w.replace(n, " ")));
+    !news && (starts(plain, &["add", "remove"]) || points_back(&w))
+        || !names_news(&w) && !new_subject(&w, &chat())
 }
 
 /// "make it shorter", "a table of that", "a row for 2020 in the table". Not "films that won an Oscar"
@@ -302,9 +314,8 @@ fn points_back(w: &str) -> bool {
     THE.iter().any(|t| w.contains(t)) || (0..w_all.len()).any(it)
 }
 
-/// Whether a message names something that the chat hasn't, or that changes by the day.
-/// ponytail: a word missing from `FORM` only costs a search
-fn new_subject(w: &str, chat: &str) -> bool {
+/// Whether a message asks for something that changes by the day.
+fn names_news(w: &str) -> bool {
     const NEWS: [&str; 13] = [
         " latest ",
         " newest ",
@@ -320,6 +331,12 @@ fn new_subject(w: &str, chat: &str) -> bool {
         " this month ",
         " this year ",
     ];
+    NEWS.iter().any(|n| w.contains(n))
+}
+
+/// Whether a message names something that the chat hasn't.
+/// ponytail: a word missing from `FORM` only costs a search
+fn new_subject(w: &str, chat: &str) -> bool {
     // Words about how the answer should look, not what it is about.
     const FORM: &str = " a an the of in on to into as for with and or by between from out at is are be so \
         me my i you your we us it that this these those them one two three both each every all only just \
@@ -328,24 +345,33 @@ fn new_subject(w: &str, chat: &str) -> bool {
         sentence sentences paragraph paragraphs line lines step steps section sections answer short \
         shorter long longer brief simple simpler more less detail details detailed example examples \
         compare comparing comparison difference differences first second third last next again better \
-        nice good proper clean clear small big full complete quick new another same want need show ";
-    if NEWS.iter().any(|n| w.contains(n)) {
-        return true;
+        nice good proper clean clear small big full complete quick new another same want need show \
+        html yaml xml latex version versions diagram chart flowchart timeline outline pros cons item \
+        items part parts numbered plain ";
+    // What a number can count without being a subject: "3 columns". Not "2026 World Cup".
+    const UNITS: &str =
+        " column columns row rows bullet bullets point points item items part parts \
+        word words character characters token tokens sentence sentences paragraph paragraphs \
+        line lines step steps section sections heading headings ";
+    // The chat can be megabytes, so it is gone through once.
+    let mut known: HashSet<&str> = chat.split_whitespace().collect();
+    known.extend(FORM.split_whitespace());
+    for l in [&MAKE[..], &CHANGE, &POLITE, &POLITE_IN_CHAT] {
+        known.extend(l.iter().flat_map(|p| p.split_whitespace()));
     }
     let all: Vec<_> = w.split_whitespace().collect();
-    let has = |s: &str, x: &str| s.contains(&format!(" {x} "));
+    let number = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
     all.iter().enumerate().any(|(i, x)| {
-        let size = x.bytes().all(|b| b.is_ascii_digit())
-            && ["words", "characters", "tokens"].contains(all.get(i + 1).unwrap_or(&""));
+        // "2,000 words" is two numbers here
+        let counted = all[i..].iter().find(|x| !number(x));
+        let size = number(x)
+            && (counted.is_some_and(|c| UNITS.contains(&format!(" {c} ")))
+                || i > 0 && ["to", "into"].contains(&all[i - 1]));
         let one = x.strip_suffix('s').unwrap_or(x);
-        let lists = [&MAKE[..], &CHANGE, &POLITE, &POLITE_IN_CHAT];
-        let asking = || {
-            lists
-                .iter()
-                .any(|l| l.iter().any(|p| has(&format!(" {p} "), x)))
-        };
-        let said = || has(chat, x) || has(chat, one) || has(chat, &format!("{one}s"));
-        !(size || has(FORM, x) || asking() || said())
+        !(size
+            || known.contains(x)
+            || known.contains(one)
+            || known.contains(format!("{one}s").as_str()))
     })
 }
 
@@ -445,32 +471,6 @@ fn clean(s: &str, n: usize) -> String {
     clip(&s.join(" "), n).to_string()
 }
 
-/// An answer without the numbers of its sources: "It is 330 metres tall [2]." An answer with code in
-/// it stays as it is, because `[2]` can mean something there.
-fn uncited(answer: &str) -> String {
-    let mut out = String::new();
-    let mut rest = answer;
-    let mut dropped = false; // [1][2]
-    while let Some((before, from)) = rest.split_once('[').filter(|_| !answer.contains('`')) {
-        out += before;
-        let number = from.split_once(']').filter(|(n, after)| {
-            matches!(n.parse(), Ok(1..=99u8)) && !after.starts_with('(') // a link
-        });
-        dropped = number.is_some() && (out.ends_with(' ') || dropped && before.is_empty());
-        rest = match number {
-            Some((_, after)) if dropped => {
-                out.truncate(out.trim_end_matches(' ').len());
-                after
-            }
-            _ => {
-                out.push('[');
-                from
-            }
-        };
-    }
-    out + rest
-}
-
 impl Plan {
     /// Writes our rules, the date and the sources into the request, the sources next to the newest
     /// question: everything before it stays the same, so a node that has the chat loaded doesn't have
@@ -504,14 +504,6 @@ impl Plan {
         if let Some(last) = messages.last_mut().filter(|_| !used.is_empty()) {
             let question = text_of(last);
             last["content"] = json!(format!("Sources:\n\n{text}Question: {question}"));
-        }
-        if used.is_empty() {
-            // A model that sees source numbers but no sources makes up links for them.
-            for m in messages.iter_mut().filter(|m| m["role"] == "assistant") {
-                if let Some(said) = m["content"].as_str().filter(|s| s.contains('[')) {
-                    m["content"] = json!(uncited(said));
-                }
-            }
         }
         let rules = match (used.is_empty(), self.query) {
             (false, _) => WITH_SOURCES.to_string(),
@@ -656,6 +648,8 @@ mod tests {
             "what is 12% of 80?",
             "What's (3+4) x 5",
             "write a poem about the sea",
+            "Okay, write a poem about the sea",
+            "Also write one about the moon",
             "Please translate this: good morning",
             "can you please rewrite it",
             "```\nfn main() {}\n``` why does this fail?",
@@ -703,6 +697,11 @@ mod tests {
             "add a column for cost",
             "make a table of that with only the most recent models",
             "Create a table with LLMs on one side",
+            "Create a table with 3 columns",
+            "Turn into 5 bullet points",
+            "Expand to 2,000 words",
+            "Convert to HTML",
+            "Make a pros and cons list",
             "give me the differences as bullet points",
             "summarize it",
         ] {
@@ -720,6 +719,9 @@ mod tests {
             "Create a table of Bitcoin and Ethereum prices right now",
             "make a table of this week's IPOs",
             "make a table of the latest LLM",
+            "make a table of that with today's prices",
+            "add a row for the current price",
+            "make a table of LLM and SLM for 2026 and 2027",
             "Which one is cheaper?",
             "What is a periodic table?",
         ] {
@@ -741,25 +743,17 @@ mod tests {
     }
 
     #[test]
-    fn source_numbers_are_taken_out_and_nothing_else() {
-        for (answer, want) in [
-            (
-                "It is tall [2]. Built in 1889 [1][3], they say.",
-                "It is tall. Built in 1889, they say.",
-            ),
-            (
-                "Values in [0, 1], a[1] and [x] [",
-                "Values in [0, 1], a[1] and [x] [",
-            ),
-            (
-                "See [1](https://a.example) there",
-                "See [1](https://a.example) there",
-            ),
-            ("`a [1]` [2]", "`a [1]` [2]"),
-            ("नमस्ते [1]", "नमस्ते"),
+    fn a_long_chat_is_planned_quickly() {
+        let long = format!("{} qz", "ab ".repeat(1 << 18));
+        let t = Instant::now();
+        for last in [
+            "make ".to_string() + &"qz ".repeat(190),
+            "make ".to_string() + &"qz ".repeat(1 << 18),
         ] {
-            assert_eq!(uncited(answer), want);
+            planned(json!({"messages": [{"role": "user", "content": long},
+                {"role": "assistant", "content": "Yes."}, {"role": "user", "content": last}]}));
         }
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     }
 
     #[test]

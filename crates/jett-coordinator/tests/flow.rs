@@ -814,6 +814,20 @@ async fn node_error_is_retried_on_another_node() {
 }
 
 #[tokio::test]
+async fn a_long_answer_paid_per_call_can_take_its_time_on_the_only_node() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 300).await;
+    let slow = fake_node(&e, "m", Mode::Slow(600)).await;
+    let mut body = chat_body();
+    body["max_tokens"] = json!(2048);
+    let pr = payment_required(&e).await; // both cost the smallest payment
+    let call = e.http.post(url(&e)).json(&body);
+    let call = call.header("payment-signature", signature(&pr, "alone", None));
+    assert_eq!(call.send().await.unwrap().status(), 200);
+    assert_eq!(slow.jobs.load(SeqCst), 1);
+}
+
+#[tokio::test]
 async fn a_long_answer_paid_per_call_still_gets_a_second_node() {
     let (fu, _) = start_fac().await;
     let e = start(&fu, 300).await;
@@ -2391,7 +2405,7 @@ async fn the_model_gets_sources_and_the_caller_their_links() {
     let searches = "SELECT searches::bigint FROM accounts WHERE user_id = 'buyer'";
     assert_eq!(count(&e, searches).await, 1);
 
-    // a follow-up that reworks the chat: no search, and the model gets the chat, less the source numbers
+    // a follow-up that reworks the chat: no search, and the model gets the chat as it is
     let mut more = question("What is Firedancer?");
     let table = json!({"role": "user", "content": "Create a table of that in Markdown"});
     let said = json!({"role": "assistant", "content": "A validator [1]."});
@@ -2401,7 +2415,6 @@ async fn the_model_gets_sources_and_the_caller_their_links() {
     assert!(r.get("jett_sources").is_none());
     let seen = seen["messages"].as_array().unwrap();
     assert_eq!(seen[0]["role"], "system");
-    more["messages"][1]["content"] = json!("A validator.");
     assert_eq!(&seen[1..], more["messages"].as_array().unwrap());
     assert_eq!(web.asked.lock().unwrap().len(), 1);
 

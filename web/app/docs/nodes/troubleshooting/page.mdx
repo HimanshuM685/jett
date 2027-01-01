@@ -11,7 +11,7 @@ online, run `docker compose logs --tail 30 node` in its `jett-node` folder.
 |---|---|
 | Telling the computer | Wait about 20 seconds. |
 | Older version | Run `git pull && ./start.sh`. |
-| The program that runs the models isn't answering | Run `./start.sh`. If it persists, read `models/llama.log`, or `docker compose logs llama` if Docker runs llama.cpp. |
+| The program that runs the models isn't answering | Run `./start.sh`. If it persists, read `.llama/llama.log`, or `docker compose logs llama` if Docker runs llama.cpp. |
 | Not enough memory, or It couldn't be loaded | Pick a smaller model, close other programs, or give Docker more memory. |
 | The disk is too full | Free the space it names. It retries within 10 minutes. |
 | The download stopped | Nothing. It resumes where it stopped. |

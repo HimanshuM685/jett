@@ -1,6 +1,6 @@
 "use client";
-import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { unstable_isUnrecognizedActionError, useRouter } from "next/navigation";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import * as freighter from "@stellar/freighter-api";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
@@ -8,14 +8,37 @@ import { toUnits, units } from "@/lib/config";
 import { connect, connected, installed } from "@/lib/freighter";
 import { broke, MIN_TOPUP, payTopUp, type TopUp as Outcome } from "@/lib/topup";
 import type { Account, Holds } from "@/lib/wallet";
-import { topUpFromWallet } from "./actions";
-import { CopyButton } from "./ui";
+import { retryWallet, topUpFromWallet } from "./actions";
+import { ActionButton, CopyButton } from "./ui";
 
 export const shortAddress = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 
 async function read(query = ""): Promise<{ account?: Account; wallet: Holds | null } | null> {
   const r = await fetch(`/api/wallet/balance${query}`).catch(() => null);
   return r?.ok ? r.json().catch(() => null) : null;
+}
+
+const UNSURE = "jett:unsure";
+let unsureNow: string | null = null; // for browsers without storage
+/** A payment that may have gone through, as JSON. Kept until the person says they've checked, whatever they close. */
+function readUnsure(): string | null {
+  try {
+    return sessionStorage.getItem(UNSURE) ?? unsureNow;
+  } catch {
+    return unsureNow;
+  }
+}
+function keepUnsure(r: Outcome | null) {
+  unsureNow = r && JSON.stringify(r);
+  try {
+    if (unsureNow) sessionStorage.setItem(UNSURE, unsureNow);
+    else sessionStorage.removeItem(UNSURE);
+  } catch {}
+  window.dispatchEvent(new Event(UNSURE));
+}
+function onUnsure(run: () => void) {
+  window.addEventListener(UNSURE, run);
+  return () => window.removeEventListener(UNSURE, run);
 }
 
 /** Runs `look` now and whenever the person comes back to this tab: from Freighter, a faucet or an exchange. */
@@ -37,7 +60,9 @@ export function useAccount(start: Account | null = null) {
   const reload = useCallback(async () => {
     const now = await read();
     if (now?.account) setAccount(now.account);
-    setWallet(now ? now.wallet : { state: "unreachable" });
+    const wallet = now ? now.wallet : { state: "unreachable" as const };
+    setWallet(wallet);
+    return wallet;
   }, []);
   useLook(reload);
   return { account, wallet, reload };
@@ -80,17 +105,22 @@ export function TopUp({ account, wallet, reload, paid, onBusy }: {
   account: Account;
   /** What the account's own wallet holds. */
   wallet: Holds | null | undefined;
-  reload: () => Promise<void>;
+  /** Reads it again. */
+  reload: () => Promise<Holds | null>;
   paid?: () => void;
   onBusy?: (busy: boolean) => void;
 }) {
   const router = useRouter();
   const { code, held, passphrase, network } = account;
-  const [own, setOwn] = useState(!held); // pays from Freighter
+  const noWallet = !account.address; // a Google account whose wallet Jett couldn't make yet
+  const [picked, setPicked] = useState<boolean | null>(null);
+  const own = picked ?? !(held || noWallet); // pays from Freighter
   const [from, setFrom] = useState<Freighter>({ at: "looking" });
   const [amount, setAmount] = useState("1");
   const [step, setStep] = useState<keyof typeof STEPS | null>(null);
   const [result, setResult] = useState<Outcome | null>(null);
+  const kept = useSyncExternalStore(onUnsure, readUnsure, () => null);
+  const unsure: Extract<Outcome, { ok: false }> | null = kept && JSON.parse(kept);
 
   const show = useCallback(async (address: string): Promise<Holds> => {
     setFrom((f) => (f.at === "on" && f.address === address ? f : { at: "on", address, holds: null }));
@@ -167,14 +197,18 @@ export function TopUp({ account, wallet, reload, paid, onBusy }: {
     let r: Outcome | null;
     if (own) r = await payFromFreighter(n).catch((e) => broke(e, false));
     else {
-      const problem = short(wallet, n);
+      // USDC may have arrived since the balance was read
+      const problem = short(wallet, n) && short(await reload(), n);
       if (!problem) setStep("sending");
-      // no answer from our own server: it may have paid
-      r = problem ? { ok: false, error: problem } : await topUpFromWallet(amount).catch((e) => broke(e, true));
+      r = problem ? { ok: false, error: problem } : await topUpFromWallet(amount).catch((e): Outcome =>
+        unstable_isUnrecognizedActionError(e)
+          ? { ok: false, error: "This page is out of date. Reload it and try again. You weren't charged." }
+          : broke(e, true)); // no answer from our own server: it may have paid
     }
     setStep(null);
     onBusy?.(false);
-    if (r) setResult(r);
+    if (r && !r.ok && r.unsure) keepUnsure(r);
+    else if (r) setResult(r);
     if (!r?.ok) return;
     void reload();
     if (own && from.at === "on") void show(from.address);
@@ -183,14 +217,13 @@ export function TopUp({ account, wallet, reload, paid, onBusy }: {
   }
 
   const payer = own ? (from.at === "on" ? { address: from.address, holds: from.holds } : null) : { address: account.address ?? "", holds: wallet };
-  const unsure = result && !result.ok && result.unsure;
 
   return (
     <div className="flex flex-col gap-4">
-      {held && (
+      {(held || noWallet) && (
         <div role="group" aria-label="Pay from" className="flex flex-wrap gap-2">
           {[["Jett wallet", false], ["Freighter", true]].map(([label, mine]) => (
-            <button key={String(label)} type="button" className="pick" aria-pressed={own === mine} disabled={step !== null} onClick={() => { setOwn(Boolean(mine)); setResult(null); }}>
+            <button key={String(label)} type="button" className="pick" aria-pressed={own === mine} disabled={step !== null} onClick={() => { setPicked(Boolean(mine)); setResult(null); }}>
               {label}
             </button>
           ))}
@@ -228,6 +261,15 @@ export function TopUp({ account, wallet, reload, paid, onBusy }: {
             {from.at === "looking" ? "Looking for Freighter…" : "Connect Freighter"}
           </button>
         </div>
+      ) : !own && noWallet ? (
+        <div className="flex flex-col items-start gap-2">
+          <p className="small">Your Jett wallet isn&apos;t ready yet. You can set it up now, or pay with Freighter.</p>
+          <ActionButton label="Set up my wallet" run={async () => {
+            const r = await retryWallet();
+            await reload();
+            return r;
+          }} />
+        </div>
       ) : !unsure && (
         <form
           className="flex flex-col gap-3"
@@ -255,17 +297,26 @@ export function TopUp({ account, wallet, reload, paid, onBusy }: {
             <a className="tx" href={`${account.explorer}${result.tx}`} target="_blank" rel="noreferrer">See the transaction</a>
           </p>
         )}
-        {result && !result.ok && !result.unsure && <p className="error">{result.error}</p>}
-        {result && !result.ok && result.unsure && (
+        {result && !result.ok && <p className="error">{result.error}</p>}
+        {unsure && (
           <div className="notice notice-warn flex flex-col items-start gap-2">
             <p>
-              {result.error}{" "}
-              {result.tx ? (
-                <a className="link" href={`${account.explorer}${result.tx}`} target="_blank" rel="noreferrer">See the transaction</a>
+              {unsure.error}{" "}
+              {unsure.tx ? (
+                <a className="link" href={`${account.explorer}${unsure.tx}`} target="_blank" rel="noreferrer">See the transaction</a>
+              ) : unsure.byHand ? (
+                "Your wallet's balance shows it within a minute."
               ) : (
                 "Your credit and your wallet's balance show it within a minute."
               )}
             </p>
+            {unsure.byHand && (
+              <p>
+                If {code} left your wallet, don&apos;t pay again: we add this credit by hand.{" "}
+                <a className="link" href="https://github.com/HimanshuM685/jett/issues" target="_blank" rel="noreferrer">Tell us on GitHub</a>, with
+                the transaction or your wallet&apos;s address.
+              </p>
+            )}
             <button
               type="button"
               className="btn-quiet"
@@ -273,6 +324,7 @@ export function TopUp({ account, wallet, reload, paid, onBusy }: {
                 await reload();
                 router.refresh();
                 setResult(null);
+                keepUnsure(null);
               }}
             >
               I&apos;ve checked, continue
@@ -292,9 +344,16 @@ export function TopUpDialog({ close, paid }: { close: () => void; paid: () => vo
   useEffect(() => {
     if (!box.current?.open) box.current?.showModal();
   }, []);
+  // For browsers without `closedby`. On the window: a button that gets disabled loses the focus.
+  useEffect(() => {
+    if (!busy) return;
+    const stay = (e: KeyboardEvent) => e.key === "Escape" && e.preventDefault();
+    window.addEventListener("keydown", stay, true);
+    return () => window.removeEventListener("keydown", stay, true);
+  }, [busy]);
   // In the body: it may be opened from inside a paragraph.
   return createPortal(
-    <dialog ref={box} className="sheet" aria-labelledby="top-up-title" onCancel={(e) => busy && e.preventDefault()} onClose={close}>
+    <dialog ref={box} className="sheet" aria-labelledby="top-up-title" closedby={busy ? "none" : "closerequest"} onCancel={(e) => busy && e.preventDefault()} onClose={close}>
       <div className="flex items-center justify-between gap-4">
         <h2 id="top-up-title">Add credit</h2>
         <button type="button" className="btn-quiet px-2.5 py-1 text-sm" disabled={busy} onClick={() => box.current?.close()}>Close</button>

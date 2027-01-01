@@ -8,7 +8,7 @@ import { catalogModels } from "@/lib/catalog";
 import { removeChat } from "@/lib/chats";
 import { config, toUnits } from "@/lib/config";
 import { newSecret } from "@/lib/secrets";
-import { requireUser } from "@/lib/session";
+import { currentUser, requireUser } from "@/lib/session";
 import { balances, ensureHeldWallet, heldKey, payment, payoutProblem, submit } from "@/lib/stellar";
 import { MIN_TOPUP, payTopUp, type TopUp } from "@/lib/topup";
 import { withdraw } from "@/lib/withdraw";
@@ -122,23 +122,29 @@ export async function withdrawCredit(value: string): Promise<Result> {
 
 /** Buys credit with the USDC in the wallet Jett holds, paying over x402 like any other client. */
 export async function topUpFromWallet(value: string): Promise<TopUp> {
-  const user = await requireUser();
   const n = amount(value);
   if (typeof n === "string") return { ok: false, error: n };
   if (n < MIN_TOPUP) return { ok: false, error: "the smallest top-up is 0.01" };
-  const kp = await heldKey(user.id).catch((e) => {
-    console.error(`wallet of ${user.id}: ${e.message}`); // JETT_WALLET_KEY changed, or no database
-  });
-  if (kp === undefined) return { ok: false, error: "Jett can't open your wallet right now. You weren't charged." };
-  if (!kp) return { ok: false, error: "top up from your own wallet with Freighter" };
-  const network = config.network() as `${string}:${string}`;
-  const r = await payTopUp({
-    url: `${config.coordinator()}/v1/credits/topup`,
-    amount: n,
-    network,
-    client: new ExactStellarScheme(createEd25519Signer(kp.secret(), network)),
-    headers: { "x-jett-internal": config.internalToken(), "x-jett-user": user.id },
-  });
+  let payment: Parameters<typeof payTopUp>[0];
+  // Nothing is paid in here. If this action throws, the page has to assume that something was.
+  try {
+    if (!(await currentUser())) return { ok: false, error: "You're signed out. Sign in and try again. You weren't charged." };
+    const user = await requireUser();
+    const kp = await heldKey(user.id);
+    if (!kp) return { ok: false, error: "top up from your own wallet with Freighter" };
+    const network = config.network() as `${string}:${string}`;
+    payment = {
+      url: `${config.coordinator()}/v1/credits/topup`,
+      amount: n,
+      network,
+      client: new ExactStellarScheme(createEd25519Signer(kp.secret(), network)),
+      headers: { "x-jett-internal": config.internalToken(), "x-jett-user": user.id },
+    };
+  } catch (e) {
+    console.error(`top-up not started: ${(e as Error).message}`); // JETT_WALLET_KEY changed, or no database
+    return { ok: false, error: "Jett can't open your wallet right now. You weren't charged." };
+  }
+  const r = await payTopUp(payment);
   revalidatePath("/dashboard");
   return r;
 }
