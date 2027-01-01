@@ -1018,8 +1018,9 @@ async fn payment_without_a_parsable_transaction_is_rejected() {
 #[tokio::test]
 async fn terms_stay_within_the_facilitators_limits() {
     let (fu, _) = start_fac().await;
-    // (seconds per try, signature lifetime): every try plus 120 to verify and settle, at most 300
-    for (job, lifetime) in [(20, 180), (60, 300), (120, 300), (900, 300)] {
+    // (seconds per try, signature lifetime): every try plus 1 to read the prompt and 120 to verify and
+    // settle, at most 300
+    for (job, lifetime) in [(20, 181), (60, 300), (120, 300), (900, 300)] {
         let e = start(&fu, job * 1000).await;
         let a = payment_required(&e).await["accepts"][0].clone();
         assert_eq!(a["maxTimeoutSeconds"], lifetime, "{job}");
@@ -1838,6 +1839,40 @@ async fn a_long_chat_from_the_web_app_forgets_its_oldest_messages() {
     }
 }
 
+#[tokio::test]
+async fn a_long_chat_from_the_web_app_is_cut_to_what_the_nodes_online_take() {
+    let (fu, _) = start_fac().await;
+    let mut big = model("m", 1000);
+    big["context"] = json!(100_000);
+    let e = start_with(parse_catalog(json!([big])).unwrap(), &fu, 2000).await;
+    fake_node(&e, "m", Mode::Echo).await; // takes 4096
+    sql(&e, "UPDATE accounts SET balance = 1000000").await;
+    // one token per byte
+    let say = |role: &str, n: usize| json!({"role": role, "content": "x".repeat(n)});
+    let long: Vec<Value> = (0..9)
+        .map(|i| say(["user", "assistant"][i % 2], 900))
+        .collect();
+    let ask = |messages: &[Value], auth: [(&'static str, &'static str); 2]| {
+        let body =
+            json!({"model": "m", "max_tokens": 2048, "web_search": false, "messages": messages});
+        let r = e.http.post(url(&e)).json(&body);
+        auth.into_iter().fold(r, |r, (k, v)| r.header(k, v)).send()
+    };
+    let web = [("x-jett-internal", INTERNAL), ("x-jett-user", "buyer")];
+    let key = [("authorization", "Bearer jett_sk_test"), ("x-other", "")];
+
+    let (_, seen) = answered(ask(&long, web).await.unwrap()).await;
+    assert_eq!(seen["messages"], json!(long[6..])); // the newest three
+    assert_eq!(seen["max_tokens"], 1024); // a quarter
+
+    // one message that is too long by itself, and an API caller's long chat, are refused
+    for (m, auth) in [(&[say("user", 4000)][..], web), (&long[..], key)] {
+        let r = ask(m, auth).await.unwrap();
+        assert_eq!(r.status(), 503);
+        assert!(r.text().await.unwrap().contains("too long for the nodes"));
+    }
+}
+
 // ---- several models ----
 #[tokio::test]
 async fn requests_go_to_a_node_serving_the_model_at_its_own_price() {
@@ -2143,7 +2178,7 @@ async fn long_prompts_get_more_time_and_need_credit() {
     let e = start_with(parse_catalog(json!([long])).unwrap(), &fu, 2000).await;
     sql(&e, "UPDATE accounts SET balance = 1000000").await;
     sql(&e, "UPDATE node_tokens SET models = '{long}'").await;
-    // one token per byte: 600 seconds of reading, and 102 for the 1024 tokens over the usual answer
+    // one token per byte: 1200 seconds of reading, and 102 for the 1024 tokens over the usual answer
     let text = "x".repeat(30_000);
     let body = json!({"model": "long", "max_tokens": 2048, "messages": [{"role": "user", "content": text}]});
     let r = e.http.post(url(&e)).json(&body).send().await.unwrap();
@@ -2166,11 +2201,11 @@ async fn long_prompts_get_more_time_and_need_credit() {
         panic!("not a job")
     };
     let secs = j.timeout_secs.unwrap();
-    assert!((702..712).contains(&secs), "{secs}");
-    // 3 x (2 s + 102 s to write), 600 s to read, 120 s to spare: the hold outlives the call, and is not refunded before
+    assert!((1302..1312).contains(&secs), "{secs}");
+    // 3 x (2 s + 102 s to write), 1200 s to read, 120 s to spare: the hold outlives the call, and is not refunded before
     let left = "SELECT extract(epoch FROM expires_at - now())::bigint FROM holds";
     let left = count(&e, left).await;
-    assert!((1026..=1033).contains(&left), "{left}");
+    assert!((1626..=1633).contains(&left), "{left}");
     assert_eq!(e.hub.refund_lost_holds().await, Ok(0));
     let res =
         json!({"id": j.id, "ok": true, "body": {"choices": [{"message": {"content": "ok"}}]}});

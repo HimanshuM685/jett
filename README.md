@@ -185,7 +185,7 @@ The earnings column is honest arithmetic. It's the speed we measured on an Apple
 | `JETT_NODE_SHARE` | `80` | Percent of each call's charge that goes to the node. Jett keeps the rest. |
 | `JETT_PAYOUT_MIN` | `1000000` | Pay a contributor once they're owed this much, in USDC's smallest unit (0.1 USDC). |
 | `JETT_PUBLIC_URL` | `http://127.0.0.1:8787` | The coordinator's address as callers and nodes see it. On a server behind NGINX, set it to `https://` plus your domain. |
-| `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. Long prompts get a second more for every 50 tokens, and long answers one for every 10 tokens of `max_tokens` above 1,024. A call paid without an account gets 180 seconds in all, whatever this says. It gets no extra time for a long answer while another node is free to take over. |
+| `JETT_JOB_TIMEOUT_SECS` | `120` | How long one node gets to answer before the coordinator tries another. Long prompts get a second more for every 25 tokens, and long answers one for every 10 tokens of `max_tokens` above 1,024. A call paid without an account gets 180 seconds in all, whatever this says. It gets no extra time for a long answer while another node is free to take over. |
 | `JETT_WEB_PORT`, `JETT_API_PORT` | `3000`, `8787` | The ports on this machine, if those are taken. |
 
 A node's own settings are in the [jett-node README](https://github.com/HimanshuM685/jett-node#settings).

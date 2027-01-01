@@ -306,6 +306,12 @@ pub struct Served {
 
 type Pick = Result<(Served, mpsc::UnboundedSender<ToNode>), String>;
 
+/// The longest call a node that is online takes for `model`, busy or not. None: no node serves it.
+pub fn longest(h: &Hub, model: &str) -> Option<u64> {
+    let nodes = h.nodes.lock().unwrap();
+    nodes.values().filter_map(|n| n.serves(model)).max()
+}
+
 /// Whether `pick` would find a node now.
 pub fn can_answer(h: &Hub, model: &str, tokens: u64, tried: &[String]) -> bool {
     let nodes = h.nodes.lock().unwrap();

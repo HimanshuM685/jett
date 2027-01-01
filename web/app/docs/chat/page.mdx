@@ -24,7 +24,9 @@ again.
 - 50 web searches a day are free. After that, each costs 0.005 USDC, shown next to the answer's cost.
   A search that finds nothing is free.
 - Every message is sent with the conversation before it, so later messages in a long chat cost more.
-  The box shows the chat's length and the rough cost of the next message.
+  The box shows how much of the context is used and the rough cost of the next message.
+- When a chat outgrows its context, summing it up costs about as much as a message. The cost is shown with
+  the summary.
 
 Start a new chat for a new subject. It's cheaper, and small models do better with less to read.
 
@@ -33,12 +35,16 @@ Start a new chat for a new subject. It's cheaper, and small models do better wit
 | Limit | Value |
 |---|---|
 | Answers you can wait for at once | 1 per chat, 3 across all chats |
+| Context of a chat | 20,480 tokens, or less if the computers online take less |
 | Answer length | 2,048 tokens, about 1,500 words |
 | Message length | Up to the model's context, for example 500,000 tokens for Spark models |
 | Content | Text only. The answer appears when it's complete. |
 
-When a chat outgrows the model, the oldest messages are left out of what the model reads. They stay on
-your screen.
+When a chat outgrows its context, the model sums up the older messages and goes on from the summary and the
+newest ones. The chat on your screen stays as it is, and you can open the summary to see what the model still
+knows. Short messages of yours, the first and the newest, are also kept word for word. Small models can still
+miss details, so repeat what matters. If the context is under 8,192 tokens, or the
+summary fails, the oldest messages are left out instead.
 
 Long texts take time. On an Apple M5 laptop, `spark-x2.5-1.7b` took 60 minutes for a 499,320-token
 prompt. Calls only go to computers that take a call that long. If none is online, Jett says so and

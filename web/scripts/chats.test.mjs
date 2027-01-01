@@ -6,10 +6,11 @@ import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
 import pg from "pg";
-import { answer, ask, chatOf, chatsOf, fromOurPage, history, MAX_CHARS, removeChat } from "../lib/chats.ts";
+import { answer, ask, chatOf, chatsOf, fromOurPage, history, MAX_CHARS, removeChat, summarizeUpTo, summaryRequest } from "../lib/chats.ts";
 
 const admin = process.env.JETT_TEST_DATABASE_URL ?? "postgres://postgres@127.0.0.1:54329/postgres";
 let db, coordinator, server, reply, got;
+const asked = [];
 
 before(async () => {
   const name = `jett_test_${randomUUID().replaceAll("-", "")}`;
@@ -24,6 +25,7 @@ before(async () => {
     let raw = "";
     for await (const part of req) raw += part;
     got = { headers: req.headers, body: JSON.parse(raw) };
+    asked.push(got.body);
     const { status, body } = Array.isArray(reply) ? reply.shift() : reply;
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   });
@@ -42,7 +44,7 @@ async function person(balance) {
 }
 const model = "m";
 const good = { status: 200, body: { choices: [{ message: { content: "Hi!" } }], jett_receipt: { fields: { charged: "42", tokens: 7 } } } };
-const run = (user, q, more) => answer(db, coordinator, user, { ...q, model, context: 4096, patience: 0, search: true, ...more });
+const run = (user, q, more) => answer(db, coordinator, user, { ...q, model, window: 4096, patience: 0, search: true, ...more });
 const rows = async () => Number((await db.query("SELECT (SELECT count(*) FROM chats) + (SELECT count(*) FROM chat_messages) AS n")).rows[0].n);
 
 test("only our own pages may ask", () => {
@@ -143,7 +145,7 @@ test("a failed answer says why, costs nothing, and can be tried again", async ()
   const q = await ask(db, user, { text: "hi", model });
   for (const [status, error, says] of [
     [402, "insufficient credit", /enough credit/], [400, "exceeds the model's context", /too long/],
-    [503, "all nodes busy", /are busy/], [503, "too long for the nodes online now: this call needs 9 tokens", /Start a new chat/], [503, "no node available for this model", /No computer is online/], [502, "nodes unavailable", /weren't charged/], [500, "x", /went wrong/],
+    [503, "all nodes busy", /are busy/], [503, "too long for the nodes online now: this call needs 9 tokens", /Send less text/], [503, "no node available for this model", /No computer is online/], [502, "nodes unavailable", /weren't charged/], [500, "x", /went wrong/],
   ]) {
     reply = { status, body: { error } };
     await run(user, q);
@@ -159,7 +161,7 @@ test("a failed answer says why, costs nothing, and can be tried again", async ()
   assert.deepEqual(messages.map((m) => m.content), ["hi", "Hi!"]);
   assert.equal((await ask(db, user, { chat: q.chat, model })).status, 409, "a good answer isn't thrown away");
 
-  await answer(db, { url: "http://127.0.0.1:1", token: "" }, user, { ...(await ask(db, user, { chat: q.chat, text: "more", model })), model, context: 1, patience: 0 });
+  await answer(db, { url: "http://127.0.0.1:1", token: "" }, user, { ...(await ask(db, user, { chat: q.chat, text: "more", model })), model, window: 1, patience: 0 });
   assert.match((await chatOf(db, user, q.chat)).messages.at(-1).error, /can't be reached/);
 });
 
@@ -204,4 +206,76 @@ test("sources, the search fee and a cut-off are kept with the answer, and search
   const poor = await ask(db, user, { chat: q.chat, text: "again", model });
   await run(user, poor);
   assert.match((await chatOf(db, user, q.chat)).messages.at(-1).error, /Turn web search off, or add credit/);
+});
+
+test("what is summarized, and how", () => {
+  const m = (role, n, more) => ({ role, content: "x".repeat(n), status: "done", ...more });
+  const qa = (n) => [m("user", n), m("assistant", n)];
+  const upTo = (messages, room) => messages.indexOf(summarizeUpTo(messages, room));
+  assert.equal(upTo([...qa(10), m("user", 10)], 100), -1, "it fits");
+  assert.equal(upTo([m("user", 200)], 100), -1, "nothing before the question");
+  assert.equal(upTo([...qa(40), ...qa(20), m("user", 10)], 100), 1, "the last answer stays");
+  assert.equal(upTo([...qa(40), ...qa(4), ...qa(4), m("user", 4)], 90), 1, "and short ones before it");
+  assert.equal(upTo([...qa(30), ...qa(50), m("user", 10)], 100), 3, "unless it takes most of the room");
+  assert.equal(upTo([m("user", 500), m("assistant", 5), m("user", 5)], 100), 1, "a pasted text");
+
+  const long = [m("user", 500), m("assistant", 5), m("user", 5)];
+  const request = summaryRequest(long, long[1], 100);
+  assert.deepEqual(request.map((x) => x.role), ["user", "assistant", "user"]);
+  assert.equal(request[0].content, `${"x".repeat(50)}…`);
+
+  // the chat goes on from the summary, and roles take turns even if what follows it doesn't fit
+  const after = [...qa(50), m("user", 3)];
+  after[1].summary = "S";
+  const began = [{ role: "user", content: `Sum up our chat so far. This is what I wrote:\n- ${"x".repeat(50)}` }, { role: "assistant", content: "S" }];
+  assert.deepEqual(history(after, 1000), [...began, { role: "user", content: "xxx" }]);
+  assert.deepEqual(history([...after.slice(0, 2), m("user", 90), m("assistant", 2), m("user", 1)], 110), [...began, { role: "user", content: "x" }]);
+});
+
+test("a chat that outgrows the window goes on from a summary, paid for once", async () => {
+  const user = await person(100_000);
+  const say = (content, charged = "42") => ({ status: 200, body: { choices: [{ message: { content } }], jett_receipt: { fields: { charged, tokens: 7 } } } });
+  const down = { status: 502, body: { error: "nodes unavailable" } };
+  const turn = async (chat, text, replies, window = 8192) => {
+    asked.length = 0;
+    reply = replies;
+    const q = await ask(db, user, { chat, text, model });
+    await run(user, q, { window });
+    return q.chat;
+  };
+  const page = (chat) => chatOf(db, user, chat).then((c) => c.messages);
+  const big = "y".repeat(5000);
+
+  // too small a window for summaries: one call, without the oldest messages
+  const small = await turn(undefined, big, [say("one")], 4096);
+  await turn(small, "next", [say("two")], 4096);
+  assert.deepEqual(asked.map((b) => b.messages.length), [2]);
+
+  const chat = await turn(undefined, `first ${big}`, [say(big)]);
+  await turn(chat, "second", [say("2")]);
+  assert.equal(asked.length, 1); // 10 KB still fit
+  await turn(chat, big, [say("FACTS", "9"), down]);
+  assert.deepEqual(asked.map((b) => [b.web_search, b.max_tokens]), [[false, 512], [true, 2048]]);
+  let all = await page(chat);
+  assert.deepEqual(all.map((m) => [m.summary, m.summary_charged]).filter(([s]) => s), [["FACTS", "9"]]);
+  assert.equal(all[1].summary, "FACTS");
+  assert.equal(all.at(-1).status, "failed");
+
+  // trying again doesn't pay for it again
+  asked.length = 0;
+  reply = [say(big)];
+  await run(user, await ask(db, user, { chat, model }), { window: 8192 });
+  assert.equal(asked.length, 1);
+  assert.deepEqual(asked[0].messages.map((m) => m.content.slice(0, 6)), ["Sum up", "FACTS", "second", "2", "yyyyyy"]);
+  // the page hears of it when it asks for the newest message only
+  assert.deepEqual((await chatOf(db, user, chat, (await page(chat)).at(-1).id)).messages.map((m) => m.summary), ["FACTS", null]);
+
+  // without a summary there's still an answer, and the next summary starts from the last one
+  await turn(chat, `third ${big}`, [down, say("3")]);
+  assert.equal((await page(chat)).at(-1).content, "3");
+  await turn(chat, "fourth", [say("MORE FACTS"), say("4")]);
+  assert.equal(asked[0].messages[1].content, "FACTS");
+  assert.equal(asked[1].messages[1].content, "MORE FACTS");
+  // what the person wrote is there word for word, its start at least
+  assert.match(asked[1].messages[0].content, /\n- first y{294}…\n- second\n- y{300}…$/);
 });

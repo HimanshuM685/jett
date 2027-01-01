@@ -5,7 +5,7 @@ use crate::{
     db, db_down, err,
     ground::{self, Source},
     hex,
-    nodes::{can_answer, pick, Dispatch, Served},
+    nodes::{can_answer, longest, pick, Dispatch, Served},
     proto::{Job, ToNode},
     x402::{self, check_payment, PayGuard, Settlement, CHAT},
     Hub, MAX_ATTEMPTS, S,
@@ -27,7 +27,7 @@ use tokio::sync::oneshot;
 const DEFAULT_MAX_TOKENS: u64 = 1024;
 /// A node gets this much longer for long prompts: one second for every so many tokens. jett-node knows
 /// this number and offers only calls it can read in time, so change both together.
-const READ_PER_SEC: u64 = 50;
+const READ_PER_SEC: u64 = 25;
 /// And for long answers: one second for every so many tokens it may write beyond `DEFAULT_MAX_TOKENS`.
 const WRITE_PER_SEC: u64 = 10;
 /// The longest prompt to pay for without an account, whose payment expires within minutes.
@@ -175,23 +175,30 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     }
     let mut plan = ground::plan(&obj);
     let room = if plan.is_some() { ground::ROOM } else { 0 };
+    // A chat on the web app keeps growing, so it is cut to what the nodes online take. An API caller is
+    // told instead, below.
+    let trim = headers.contains_key("x-jett-internal");
+    let limit = match longest(&h, &model.id) {
+        Some(online) if trim => online.min(model.context),
+        _ => model.context,
+    };
     // We set the cost ceiling; callers cannot widen it. Streaming isn't supported yet.
     let max = ["max_tokens", "max_completion_tokens"]
         .iter()
         .find_map(|k| obj.get(*k).and_then(Value::as_u64).filter(|n| *n > 0))
         .unwrap_or(DEFAULT_MAX_TOKENS)
-        .min(model.max_output_tokens);
+        .min(model.max_output_tokens)
+        // most of a small limit is for the chat
+        .min(if trim { (limit / 4).max(1) } else { u64::MAX });
     obj.retain(|k, _| FORWARDED_FIELDS.contains(&k.as_str()));
     obj.insert("max_tokens".into(), json!(max));
     obj.insert("stream".into(), json!(false));
-    // A chat on the web app keeps growing. An API caller is told instead, below.
-    let trim = headers.contains_key("x-jett-internal");
     // Megabytes of text take seconds to count, so not on a thread that serves other requests.
     let (all, id) = (catalog.clone(), model.id.clone());
     let counted = tokio::task::spawn_blocking(move || {
         let model = all.get(&id).unwrap();
         if let (true, Some(m)) = (trim, obj.get_mut("messages").and_then(Value::as_array_mut)) {
-            forget_oldest(model, m, model.context.saturating_sub(max + room))?;
+            forget_oldest(model, m, limit.saturating_sub(max + room))?;
         }
         let n = prompt_tokens(model, &obj)?;
         Ok::<_, String>((obj, n))
@@ -204,7 +211,7 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
         }
     };
     let mut reserve = prompt_tokens + max + room;
-    if plan.is_some() && reserve > model.context {
+    if plan.is_some() && reserve > limit {
         plan = None; // the caller's own text comes first
         reserve -= room;
     }

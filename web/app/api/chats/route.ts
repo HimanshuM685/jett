@@ -2,7 +2,7 @@ import { after } from "next/server";
 import { answer, ask, fromOurPage } from "@/lib/chats";
 import { config } from "@/lib/config";
 import { db } from "@/lib/db";
-import { models } from "@/lib/models";
+import { chatWindow, models } from "@/lib/models";
 import { currentUser } from "@/lib/session";
 
 const refuse = (status: number, error: string) => Response.json({ error }, { status });
@@ -26,7 +26,7 @@ export async function POST(req: Request) {
   if ("error" in saved) return refuse(saved.status, saved.error);
   after(() =>
     answer(db, { url: config.coordinator(), token: config.internalToken() }, user.id, {
-      ...saved, model: model.id, context: model.context_length, patience: 60_000, search: q.search !== false,
+      ...saved, model: model.id, window: chatWindow(model), patience: 60_000, search: q.search !== false,
     }),
   );
   return Response.json({ chat: saved.chat });

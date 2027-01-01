@@ -37,7 +37,7 @@ Context is prompt plus answer. Not every computer takes a model's full context. 
 `GET /v1/models` is the longest call an online computer takes now. A longer call gets `503` and costs
 nothing.
 
-Jett waits one extra second for every 50 prompt tokens, and for every 10 tokens of `max_tokens` above
+Jett waits one extra second for every 25 prompt tokens, and for every 10 tokens of `max_tokens` above
 1,024. With an API key, a request can be up to 8 MB.
 [Calls without an account](/docs/api/x402) are limited to 8,192 prompt tokens.
 

@@ -13,6 +13,11 @@ export type Model = {
   memory_bytes: number;
 };
 
+/** The most tokens a chat on this website sends and gets back. A longer one costs more with every message. */
+const CHAT_WINDOW = 20_480;
+/** That, or what the computers online take if it's less. */
+export const chatWindow = (m: Model) => Math.min(CHAT_WINDOW, m.context_length, m.context_online || Infinity);
+
 /** 500000 -> "500K", 32768 -> "32K" */
 export const thousands = (tokens: number) => `${Math.round(tokens % 1024 === 0 ? tokens / 1024 : tokens / 1000)}K`;
 export const gigabytes = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
