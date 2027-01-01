@@ -16,7 +16,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use std::{
     net::IpAddr,
-    sync::{atomic::Ordering::Relaxed, Mutex},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use stellar_xdr::ScAddress;
@@ -313,8 +313,8 @@ pub fn can_answer(h: &Hub, model: &str, tokens: u64) -> bool {
     nodes.any(|n| n.serves(model).is_some_and(|longest| longest >= tokens))
 }
 
-/// Least-loaded node that serves `model` and takes calls of `tokens`, round-robin among ties; marks a
-/// slot busy. `home`, the node that has this conversation loaded, goes first if it has a free slot.
+/// A random node with a free slot that serves `model` and takes calls of `tokens`; marks the slot
+/// busy. `home`, the node that has this conversation loaded, goes first if it has a free slot.
 /// The error is a 503.
 pub fn pick(h: &Hub, model: &str, tokens: u64, home: Option<&str>, tried: &[String]) -> Pick {
     let mut nodes = h.nodes.lock().unwrap();
@@ -330,16 +330,17 @@ pub fn pick(h: &Hub, model: &str, tokens: u64, home: Option<&str>, tried: &[Stri
             "too long for the nodes online now: this call needs {tokens} tokens, prompt and answer together, and they take up to {longest}"
         ));
     }
-    let fits = serving.iter().filter(|(_, context)| *context >= tokens);
-    let mut c: Vec<String> = fits.map(|(id, _)| (*id).clone()).collect();
-    c.sort();
-    let off = h.rr.fetch_add(1, Relaxed) % c.len();
-    c.rotate_left(off);
-    let id = c
-        .into_iter()
-        .filter(|id| nodes[id].inflight < nodes[id].capacity)
-        .min_by_key(|id| (home != Some(&nodes[id].id), nodes[id].inflight))
-        .ok_or("all nodes busy")?;
+    let free: Vec<String> = serving
+        .iter()
+        .filter(|(id, context)| *context >= tokens && nodes[*id].inflight < nodes[*id].capacity)
+        .map(|(id, _)| (*id).clone())
+        .collect();
+    if free.is_empty() {
+        return Err("all nodes busy".into());
+    }
+    let at_home = free.iter().find(|id| home == Some(&nodes[*id].id));
+    let random = || &free[(uuid::Uuid::new_v4().as_u128() % free.len() as u128) as usize];
+    let id = at_home.unwrap_or_else(random).clone();
     let n = nodes.get_mut(&id).unwrap();
     n.inflight += 1;
     let served = Served {
@@ -356,7 +357,7 @@ mod tests {
     use super::*;
     use crate::{countries, PayCfg, TESTNET_USDC};
     use ed25519_dalek::SigningKey;
-    use std::collections::HashSet;
+    use std::collections::HashMap;
 
     fn hub() -> S {
         Hub::new(Config {
@@ -402,29 +403,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pick_prefers_least_loaded() {
+    async fn pick_spreads_randomly() {
         let h = hub();
-        add(&h, "a", "m", 4, 2);
-        add(&h, "b", "m", 4, 0);
-        for _ in 0..3 {
-            let (s, _) = pick(&h, "m", 100, None, &[]).unwrap();
-            assert_eq!(s.node, "b");
-            h.nodes.lock().unwrap().get_mut("b").unwrap().inflight = 0;
+        for id in ["a", "b", "c"] {
+            add(&h, id, "m", 1, 0);
         }
-    }
-
-    #[tokio::test]
-    async fn pick_rotates_on_ties() {
-        let h = hub();
-        add(&h, "a", "m", 100, 0);
-        add(&h, "b", "m", 100, 0);
-        let mut seen = HashSet::new();
-        for _ in 0..4 {
+        let mut seen = HashMap::<String, usize>::new();
+        for _ in 0..300 {
             let id = pick(&h, "m", 100, None, &[]).unwrap().0.node;
             h.nodes.lock().unwrap().get_mut(&id).unwrap().inflight = 0;
-            seen.insert(id);
+            *seen.entry(id).or_default() += 1;
         }
-        assert_eq!(seen.len(), 2);
+        assert!(
+            seen.len() == 3 && seen.values().all(|n| *n >= 50),
+            "{seen:?}"
+        );
     }
 
     #[tokio::test]

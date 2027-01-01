@@ -28,7 +28,7 @@ use sqlx::PgPool;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicUsize, Arc, Mutex},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use stellar_xdr::ScAddress;
@@ -189,7 +189,6 @@ pub struct Hub {
     /// Payments that are in flight or went to settlement (replay guard).
     /// ponytail: grows with paid requests; prune by expiry (maxTimeoutSeconds) if it matters.
     used_payments: Mutex<HashSet<PaymentKey>>,
-    rr: AtomicUsize,
     /// Which node (token id) answered a conversation last. It still has it loaded, so it reads only
     /// what's new. ponytail: in memory, and emptied when it gets big.
     homes: Mutex<HashMap<String, String>>,
@@ -214,7 +213,6 @@ impl Hub {
             nodes: Default::default(),
             pending: Default::default(),
             used_payments: Default::default(),
-            rr: Default::default(),
             homes: Default::default(),
         }))
     }

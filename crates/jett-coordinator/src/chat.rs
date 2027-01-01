@@ -330,7 +330,11 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
         pay,
     };
 
-    let home = talk.as_ref();
+    // Only a follow-up has anything loaded on a node. The same first question asked again is spread.
+    let follow_up = body["messages"]
+        .as_array()
+        .is_some_and(|m| m.iter().any(|m| m["role"] == "assistant"));
+    let home = talk.as_ref().filter(|_| follow_up);
     let home = home.and_then(|t| h.homes.lock().unwrap().get(t).cloned());
     let mut tried = vec![];
     let mut timed_out = false;

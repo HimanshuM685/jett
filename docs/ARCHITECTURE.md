@@ -107,7 +107,7 @@ Here's the same thing in words.
 
 4. **It looks the question up.** Unless the caller switched it off, the coordinator adds sources to the question (`ground.rs`): its own facts about Jett, x402, Stellar and USDC, and what a TinyFish web search finds. This happens after the money is secured, so nobody can use our searches for free. The price was worked out with room for 2,000 more tokens, so it doesn't depend on what's found. Text from web pages loses its angle brackets, because every model's control tokens start with one. The sources go next to the newest question, and the node is chosen by the original messages, so a follow-up still goes to the node that has the chat loaded. If the search fails, the question is answered without it.
 
-5. **It picks a node.** It looks for a node that serves the model and has a free slot, and takes the one with the fewest jobs running. Ties go round-robin.
+5. **It picks a node.** It looks for a node that serves the model and has a free slot, and picks one of them at random. A follow-up in a conversation (the messages already hold an answer) goes to the node that answered before, if it has a free slot.
 
 6. **It sends the job.** If the node returns an error, drops its connection or doesn't answer within `JETT_JOB_TIMEOUT_SECS`, the coordinator tries another node, up to three in all. Without an API key, all the tries together get 180 seconds, because the facilitator only takes payments signed for 300 seconds or less, and 120 of those are kept for verifying and settling. Nothing has been charged yet, so trying again is safe.
 

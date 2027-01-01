@@ -13,7 +13,7 @@ out. Money moves on Stellar.
 
 1. Jett counts the prompt's tokens and sets aside the most the call can cost: prompt plus `max_tokens`.
    With x402, it checks your signed payment instead.
-2. It sends the job to the least busy computer that serves the model and takes a call that long. A
+2. It sends the job to a random computer that serves the model, takes a call that long and has a free slot. A
    follow-up in a conversation goes back to the computer that answered before.
 3. If that computer fails or goes quiet, Jett tries another, up to three in all.
 4. Jett counts the answer's tokens itself. It never uses the computer's count.

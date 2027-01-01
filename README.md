@@ -60,7 +60,7 @@ Here's a call with an API key, start to finish:
 
 1. Your request reaches the coordinator. It counts the prompt's tokens with the model's own tokenizer and works out the most the call could cost (the prompt plus `max_tokens`).
 2. It sets that amount aside from your balance. We call this a hold.
-3. It sends the job to the least busy node serving that model. If the node fails or goes quiet, it tries another, up to three in all.
+3. It sends the job to a random node that serves that model and has a free slot. A follow-up in a conversation goes back to the node that answered before. If the node fails or goes quiet, it tries another, up to three in all.
 4. When the answer comes back, the coordinator counts its tokens. It never takes the node's word for that number.
 5. You're charged for the tokens actually used, and the rest of the hold goes back to your balance. If the call failed, you pay nothing.
 6. You get the answer with a receipt, signed by the coordinator, that you can check later.

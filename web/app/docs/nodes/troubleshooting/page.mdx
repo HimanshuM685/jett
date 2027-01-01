@@ -27,7 +27,7 @@ online, run `docker compose logs --tail 30 node` in its `jett-node` folder.
 
 ## Online but no calls
 
-Each call goes to the least busy computer serving the model. [Models](/models) shows how many serve each.
+Each call goes to a random computer among those that serve the model and have a free slot, so with several online, yours gets a share. [Models](/models) shows how many serve each.
 
 ## No payout
 
