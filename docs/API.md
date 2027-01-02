@@ -86,7 +86,7 @@ JSON `{"error": "..."}` unless noted.
 | 424 | Settlement outcome unknown: you **may have been charged**. Body has `"settlement": "unknown"` and `x402_tx` (the hash, or `null` if not known). The answer is withheld. Check the transaction or your balance before paying again. |
 | 502 | Every node tried failed (`error` holds the last node's error, if it sent one), invalid or empty node response, or the facilitator is unreachable or refusing requests. Nothing is settled. |
 | 503 | No node serves the model, none of them takes a call this long, all matching nodes are busy, or the database is unreachable. Nothing is settled or charged. |
-| 504 | No node answered within `JETT_JOB_TIMEOUT_SECS` (plus a second for every 25 prompt tokens and for every 10 tokens of `max_tokens` above 1024), or within 180 seconds in all for a call without a key, which moves on without the extra time for a long answer if another node is free. Nothing is settled. |
+| 504 | No node answered within `JETT_JOB_TIMEOUT_SECS` (plus a second for every 25 prompt tokens and for every 10 tokens of `max_tokens` above 1024), or within 180 seconds in all for a call without a key, which moves on without the extra time for a long answer, and with half of it for a long prompt, if another node is free. Nothing is settled. |
 
 For x402, a payment is only settled after a node returned a valid answer. If the job fails, the same signed payment can be retried until it expires. A payment the facilitator tried to settle can never be reused, even re-wrapped in another transaction: it is identified by the address and nonce of its signed auth entry.
 

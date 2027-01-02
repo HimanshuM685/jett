@@ -173,11 +173,15 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     ) {
         return err(StatusCode::BAD_REQUEST, "web_search must be true or false");
     }
-    let mut plan = ground::plan(&obj);
-    let room = if plan.is_some() { ground::ROOM } else { 0 };
     // A chat on the web app keeps growing, so it is cut to what the nodes online take. An API caller is
     // told instead, below.
     let trim = headers.contains_key("x-jett-internal");
+    if !trim {
+        obj.remove("summed_up"); // only the web app's chats start with a summary
+    }
+    let summary = if ground::summed_up(&obj) { 2 } else { 0 };
+    let mut plan = ground::plan(&obj);
+    let mut room = if plan.is_some() { ground::ROOM } else { 0 };
     let limit = match longest(&h, &model.id) {
         Some(online) if trim => online.min(model.context),
         _ => model.context,
@@ -197,19 +201,31 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
     let (all, id) = (catalog.clone(), model.id.clone());
     let counted = tokio::task::spawn_blocking(move || {
         let model = all.get(&id).unwrap();
+        let mut room = room;
         if let (true, Some(m)) = (trim, obj.get_mut("messages").and_then(Value::as_array_mut)) {
-            forget_oldest(model, m, limit.saturating_sub(max + room))?;
+            // Sources that don't fit next to the question and the summary are left out below, so the
+            // chat gets their room.
+            let needed = tokens_of(model, &m[..summary])? + tokens_of(model, m.last())?;
+            if 1 + needed + max + room > limit {
+                room = 0;
+            }
+            forget_oldest(model, m, summary, limit.saturating_sub(max + room))?;
         }
         let n = prompt_tokens(model, &obj)?;
-        Ok::<_, String>((obj, n))
+        Ok::<_, String>((obj, n, room))
     });
-    let (obj, mut prompt_tokens) = match counted.await.unwrap_or_else(|e| Err(e.to_string())) {
+    let (obj, mut prompt_tokens, left) = match counted.await.unwrap_or_else(|e| Err(e.to_string()))
+    {
         Ok(x) => x,
         Err(e) => {
             eprintln!("{e}");
             return err(StatusCode::INTERNAL_SERVER_ERROR, "cannot count tokens");
         }
     };
+    if left < room {
+        plan = None;
+        room = left;
+    }
     let mut reserve = prompt_tokens + max + room;
     if plan.is_some() && reserve > limit {
         plan = None; // the caller's own text comes first
@@ -288,7 +304,8 @@ pub async fn chat(State(h): State<S>, headers: HeaderMap, raw: Bytes) -> Respons
             }
             budget = budget.min(longest);
             // That time is limited, so a second node should get some of it. One alone gets it all.
-            hurried = h.cfg.job_timeout + reading;
+            // Half the reading time, or a prompt of 1,500 tokens would leave the second node nothing.
+            hurried = h.cfg.job_timeout + reading / 2;
             patience = budget;
             let reqs = x402::requirements(&h.cfg.pay, amount, budget.as_secs().max(1));
             match check_payment(&h, &headers, &reqs, &CHAT).await {
@@ -466,13 +483,31 @@ fn prompt_tokens(model: &Model, body: &serde_json::Map<String, Value>) -> Result
     Ok(model.count_tokens(&part("messages"))? + model.count_tokens(&part("tools"))?)
 }
 
+/// Messages as part of a prompt, with the comma after each.
+fn tokens_of<'a>(model: &Model, all: impl IntoIterator<Item = &'a Value>) -> Result<u64, String> {
+    all.into_iter()
+        .map(|m| Ok(model.count_tokens(&m.to_string())? + 1))
+        .sum()
+}
+
 /// Drops the oldest messages so that the rest fit in `room` tokens and start with a question.
-/// The newest always stays: if it is too long by itself, the caller is told.
-fn forget_oldest(model: &Model, messages: &mut Vec<Value>, room: u64) -> Result<(), String> {
+/// The newest always stays: if it is too long by itself, the caller is told. The first `summary`
+/// messages stand for what came before the others, so they stay too if they fit next to the newest.
+fn forget_oldest(
+    model: &Model,
+    messages: &mut Vec<Value>,
+    summary: usize,
+    room: u64,
+) -> Result<(), String> {
+    let mut summary: Vec<Value> = messages.drain(..summary).collect();
+    let mut size = 1 + tokens_of(model, &summary)?; // 1: the brackets around the messages
+    if size + tokens_of(model, messages.last())? > room {
+        summary.clear();
+        size = 1;
+    }
     let mut first = messages.len().saturating_sub(1);
-    let mut size = 1; // the brackets and commas around the messages count too
     for (i, m) in messages.iter().enumerate().rev() {
-        size += model.count_tokens(&m.to_string())? + 1;
+        size += tokens_of(model, [m])?;
         if size > room {
             break;
         }
@@ -480,7 +515,7 @@ fn forget_oldest(model: &Model, messages: &mut Vec<Value>, room: u64) -> Result<
             first = i;
         }
     }
-    messages.drain(..first);
+    messages.splice(..first, summary);
     Ok(())
 }
 
@@ -636,22 +671,22 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
     let earned = charged - c.search_fee;
     let node_share = (earned as u128 * h.cfg.node_share as u128 / 100) as u64;
     let held = match &c.pay {
-        Pay::Credit { hold } => Some((hold.id.as_str(), hold.user.as_str())),
+        Pay::Credit { hold } => Some((hold.id.clone(), hold.user.clone())),
         Pay::X402 { .. } => None,
     };
     let row = db::JobRow {
-        id: &job_id,
+        id: job_id.clone(),
         held,
         refund: c.amount - charged,
-        payer: &payer,
-        x402_tx: paid.is_some().then_some(tx.as_str()),
-        node_owner: &owner,
-        node_id: &node_id,
-        model: &c.model,
+        payer: payer.clone(),
+        x402_tx: paid.is_some().then(|| tx.clone()),
+        node_owner: owner,
+        node_id,
+        model: c.model.clone(),
         tokens,
         charged,
         node_share,
-        receipt: &msg,
+        receipt: msg.clone(),
     };
     let saved = db::record_job(&h.db, &row).await;
     match (saved, &mut c.pay) {
@@ -674,9 +709,11 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
                 "could not record the charge; you were not charged",
             );
         }
-        (Err(e), Pay::X402 { .. }) => eprintln!(
-            "EARNINGS NOT SAVED: job {job_id}, x402 tx {tx}, {node_share} to account {owner}: {e}"
-        ),
+        // The money is taken, so the caller gets the answer now and the node's share is saved later.
+        (Err(e), Pay::X402 { .. }) => {
+            eprintln!("job {job_id} not recorded, trying again: {e}");
+            tokio::spawn(record_later(h.clone(), row));
+        }
     }
     if !c.sources.is_empty() {
         let list = c.sources.iter();
@@ -696,6 +733,23 @@ async fn finish(h: S, mut c: Ctx, mut out: Value, served: Served, job_id: String
         resp.headers_mut().insert("payment-response", v);
     }
     resp
+}
+
+/// Keeps trying to save a paid call for about an hour, waiting twice as long each time. Saving it twice
+/// is not possible: the database takes each x402 transaction once.
+/// ponytail: in memory, so a restart loses it. The log has what is needed to add it by hand.
+async fn record_later(h: S, row: db::JobRow) {
+    let (share, owner, receipt) = (row.node_share, &row.node_owner, &row.receipt);
+    let what = format!("{share} to account {owner}, receipt {receipt}");
+    eprintln!("EARNINGS NOT SAVED YET: {what}");
+    for i in 0..12 {
+        tokio::time::sleep(Duration::from_secs(1 << i)).await;
+        match db::record_job(&h.db, &row).await {
+            Ok(_) => return println!("earnings saved: job {}", row.id),
+            Err(e) => eprintln!("job {} still not recorded: {e}", row.id),
+        }
+    }
+    eprintln!("EARNINGS NOT SAVED: {what}");
 }
 
 #[cfg(test)]

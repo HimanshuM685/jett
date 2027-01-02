@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, before, test } from "node:test";
 import pg from "pg";
-import { answer, ask, chatOf, chatsOf, fromOurPage, history, MAX_CHARS, removeChat, summarizeUpTo, summaryRequest } from "../lib/chats.ts";
+import { answer, ask, chatOf, chatsOf, fromOurPage, history, MAX_CHARS, removeChat, summarizeUpTo, toSummarize } from "../lib/chats.ts";
 
 const admin = process.env.JETT_TEST_DATABASE_URL ?? "postgres://postgres@127.0.0.1:54329/postgres";
 let db, coordinator, server, reply, got;
@@ -26,7 +26,7 @@ before(async () => {
     for await (const part of req) raw += part;
     got = { headers: req.headers, body: JSON.parse(raw) };
     asked.push(got.body);
-    const { status, body } = Array.isArray(reply) ? reply.shift() : reply;
+    const { status, body } = (Array.isArray(reply) ? reply.shift() : reply) ?? { status: 500, body: { error: "one call too many" } };
     res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -64,14 +64,14 @@ test("only our own pages may ask", () => {
 test("history keeps the newest messages, takes turns, and says where an answer failed", () => {
   const m = (role, content, status = "done") => ({ role, content, status });
   assert.deepEqual(
-    history([m("user", "a"), m("assistant", "", "failed"), m("user", "b"), m("assistant", "c"), m("user", "d"), m("assistant", "", "pending")], 100),
+    history([m("user", "a"), m("assistant", "", "failed"), m("user", "b"), m("assistant", "c"), m("user", "d"), m("assistant", "", "pending")], 1000),
     [{ role: "user", content: "a" }, { role: "assistant", content: "(no answer)" }, { role: "user", content: "b" }, { role: "assistant", content: "c" }, { role: "user", content: "d" }],
   );
-  assert.deepEqual(history([m("user", "xxxx"), m("assistant", "y"), m("user", "zz")], 3).map((x) => x.content), ["y", "zz"]);
+  assert.deepEqual(history([m("user", "xxxx"), m("assistant", "y"), m("user", "zz")], 21).map((x) => x.content), ["y", "zz"]);
   const answered = { ...m("assistant", "Yes [1]."), sources: [{ title: "", url: "" }] };
-  assert.deepEqual(history([m("user", "x"), answered, m("user", "y [1]")], 100).map((x) => x.content), ["x", "Yes.", "y [1]"]);
+  assert.deepEqual(history([m("user", "x"), answered, m("user", "y [1]")], 1000).map((x) => x.content), ["x", "Yes.", "y [1]"]);
   assert.equal(history([m("user", "too long by itself")], 3).length, 1);
-  assert.equal(history([m("user", "x"), m("assistant", "y"), m("user", "नमस्ते")], 18).length, 1, "bytes count, not letters");
+  assert.equal(history([m("user", "x"), m("assistant", "y"), m("user", "नमस्ते")], 29).length, 1, "Hindi takes more tokens per letter");
 });
 
 test("a question is answered, charged and remembered", async () => {
@@ -208,28 +208,51 @@ test("sources, the search fee and a cut-off are kept with the answer, and search
   assert.match((await chatOf(db, user, q.chat)).messages.at(-1).error, /Turn web search off, or add credit/);
 });
 
-test("what is summarized, and how", () => {
-  const m = (role, n, more) => ({ role, content: "x".repeat(n), status: "done", ...more });
-  const qa = (n) => [m("user", n), m("assistant", n)];
-  const upTo = (messages, room) => messages.indexOf(summarizeUpTo(messages, room));
-  assert.equal(upTo([...qa(10), m("user", 10)], 100), -1, "it fits");
-  assert.equal(upTo([m("user", 200)], 100), -1, "nothing before the question");
-  assert.equal(upTo([...qa(40), ...qa(20), m("user", 10)], 100), 1, "the last answer stays");
-  assert.equal(upTo([...qa(40), ...qa(4), ...qa(4), m("user", 4)], 90), 1, "and short ones before it");
-  assert.equal(upTo([...qa(30), ...qa(50), m("user", 10)], 100), 3, "unless it takes most of the room");
-  assert.equal(upTo([m("user", 500), m("assistant", 5), m("user", 5)], 100), 1, "a pasted text");
+const m = (role, content, more) => ({ role, content, status: "done", ...more });
+/** A message of about `n` tokens, by our estimate. */
+const long = (role, n, more) => m(role, "x".repeat((n - 10) * 4), more);
 
-  const long = [m("user", 500), m("assistant", 5), m("user", 5)];
-  const request = summaryRequest(long, long[1], 100);
-  assert.deepEqual(request.map((x) => x.role), ["user", "assistant", "user"]);
-  assert.equal(request[0].content, `${"x".repeat(50)}…`);
+test("what is summarized, and how", () => {
+  const qa = (n) => [long("user", n), long("assistant", n)];
+  const upTo = (messages, room) => messages.indexOf(summarizeUpTo(messages, room));
+  assert.equal(upTo([...qa(100), long("user", 100)], 1000), -1, "it fits");
+  assert.equal(upTo([long("user", 2000)], 1000), -1, "nothing before the question");
+  assert.equal(upTo([...qa(1000), ...qa(700), long("user", 20)], 3000), 1, "the last answer stays");
+  assert.equal(upTo([...qa(1500), ...qa(100), ...qa(100), long("user", 20)], 3000), 1, "and short ones before it");
+  assert.equal(upTo([...qa(1000), ...qa(1200), long("user", 20)], 3000), 3, "unless it doesn't fit next to the summary");
+  assert.equal(upTo([long("user", 9000), ...qa(20).slice(1), long("user", 20)], 3000), 1, "a pasted text");
+
+  // only the long message is shortened, to what the others leave
+  const mixed = [...Array.from({ length: 10 }, () => qa(20)).flat(), long("user", 9000), long("assistant", 20)];
+  const all = toSummarize(mixed, mixed.at(-1), 5000);
+  assert.ok(all.every((x, i) => i === 20 || x.content === mixed[i].content));
+  assert.ok(all[20].content.length > 4500 * 4 && all[20].content.length < 4600 * 4 && all[20].content.endsWith("…"), all[20].content.length);
+  // and never an earlier summary
+  mixed[1].summary = "S".repeat(3000);
+  assert.equal(toSummarize(mixed, mixed.at(-1), 2000)[1].content, mixed[1].summary);
 
   // the chat goes on from the summary, and roles take turns even if what follows it doesn't fit
-  const after = [...qa(50), m("user", 3)];
+  const after = [...qa(50), m("user", "xxx")];
   after[1].summary = "S";
-  const began = [{ role: "user", content: `Sum up our chat so far. This is what I wrote:\n- ${"x".repeat(50)}` }, { role: "assistant", content: "S" }];
+  const began = [{ role: "user", content: `Sum up our chat so far. This is what I wrote:\n- ${"x".repeat(160)}` }, { role: "assistant", content: "S" }];
   assert.deepEqual(history(after, 1000), [...began, { role: "user", content: "xxx" }]);
-  assert.deepEqual(history([...after.slice(0, 2), m("user", 90), m("assistant", 2), m("user", 1)], 110), [...began, { role: "user", content: "x" }]);
+  assert.deepEqual(history([...after.slice(0, 2), long("user", 290), m("assistant", "xx"), m("user", "x")], 300), [...began, { role: "user", content: "x" }]);
+  // in a small window, the newest messages come before the summary
+  const newest = [...qa(40), m("user", "x")];
+  assert.deepEqual(history([...after.slice(0, 2), ...newest], 100).map((x) => x.content), newest.map((x) => x.content));
+});
+
+test("the last answer is never lost between the summary and the newest messages", () => {
+  // what the coordinator leaves for the chat in the smallest window with summaries
+  const room = 8192 - 2048 - 2000;
+  for (let n = 1000; n < 12_000; n += 250) {
+    const chat = [...Array.from({ length: 12 }, () => [m("user", "q".repeat(300)), m("assistant", "a".repeat(700))]).flat(), m("user", "Write a report"), m("assistant", "r".repeat(n)), m("user", "continue")];
+    const upTo = summarizeUpTo(chat, room);
+    if (upTo) upTo.summary = "s".repeat(2300); // 512 tokens
+    const sent = history(chat, room);
+    assert.ok(upTo === chat.at(-2) || sent.at(-2).content === chat.at(-2).content, `${n}`);
+    if (n <= 9000) assert.notEqual(upTo, chat.at(-2), "the longest answer, 2048 tokens, stays word for word");
+  }
 });
 
 test("a chat that outgrows the window goes on from a summary, paid for once", async () => {
@@ -244,38 +267,93 @@ test("a chat that outgrows the window goes on from a summary, paid for once", as
     return q.chat;
   };
   const page = (chat) => chatOf(db, user, chat).then((c) => c.messages);
-  const big = "y".repeat(5000);
+  const big = "y".repeat(9000);
 
   // too small a window for summaries: one call, without the oldest messages
   const small = await turn(undefined, big, [say("one")], 4096);
   await turn(small, "next", [say("two")], 4096);
-  assert.deepEqual(asked.map((b) => b.messages.length), [2]);
+  assert.deepEqual(asked.map((b) => [b.summed_up, b.messages.length]), [[false, 2]]);
+  // without web search, nothing is kept free for sources
+  await turn(small, "n".repeat(8000), [say("three")], 4096);
+  reply = [say("four")];
+  await run(user, await ask(db, user, { chat: small, text: "more", model }), { window: 4096, search: false });
+  assert.deepEqual(got.body.messages.map((m) => m.content.slice(0, 4)), ["one", "next", "two", "nnnn", "thre", "more"]);
 
-  const chat = await turn(undefined, `first ${big}`, [say(big)]);
+  const chat = await turn(undefined, `first ${big}`, [say("1")]);
   await turn(chat, "second", [say("2")]);
-  assert.equal(asked.length, 1); // 10 KB still fit
+  assert.equal(asked.length, 1); // it still fits
   await turn(chat, big, [say("FACTS", "9"), down]);
-  assert.deepEqual(asked.map((b) => [b.web_search, b.max_tokens]), [[false, 512], [true, 2048]]);
+  assert.deepEqual(asked.map((b) => [b.web_search, b.max_tokens, b.temperature, b.summed_up]), [[false, 768, 0.3, false], [true, 2048, undefined, true]]);
   let all = await page(chat);
   assert.deepEqual(all.map((m) => [m.summary, m.summary_charged]).filter(([s]) => s), [["FACTS", "9"]]);
-  assert.equal(all[1].summary, "FACTS");
   assert.equal(all.at(-1).status, "failed");
+  assert.match(all.at(-1).error, /Only the summary of this chat was charged/);
 
   // trying again doesn't pay for it again
   asked.length = 0;
   reply = [say(big)];
   await run(user, await ask(db, user, { chat, model }), { window: 8192 });
   assert.equal(asked.length, 1);
-  assert.deepEqual(asked[0].messages.map((m) => m.content.slice(0, 6)), ["Sum up", "FACTS", "second", "2", "yyyyyy"]);
-  // the page hears of it when it asks for the newest message only
-  assert.deepEqual((await chatOf(db, user, chat, (await page(chat)).at(-1).id)).messages.map((m) => m.summary), ["FACTS", null]);
+  assert.deepEqual(asked[0].messages.map((m) => m.content.slice(0, 6)).slice(0, 2), ["Sum up", "FACTS"]);
+  assert.equal(asked[0].messages.at(-1).content, big);
 
   // without a summary there's still an answer, and the next summary starts from the last one
   await turn(chat, `third ${big}`, [down, say("3")]);
   assert.equal((await page(chat)).at(-1).content, "3");
   await turn(chat, "fourth", [say("MORE FACTS"), say("4")]);
   assert.equal(asked[0].messages[1].content, "FACTS");
+  assert.equal(asked[0].summed_up, true);
   assert.equal(asked[1].messages[1].content, "MORE FACTS");
   // what the person wrote is there word for word, its start at least
-  assert.match(asked[1].messages[0].content, /\n- first y{294}…\n- second\n- y{300}…$/);
+  assert.match(asked[1].messages[0].content, /\n- first y+…\n- second\n- y+…/);
+  // the page hears of the newest summary, and only of that, when it asks for the newest message
+  assert.deepEqual((await chatOf(db, user, chat, (await page(chat)).at(-1).id)).messages.map((m) => m.summary), ["MORE FACTS", null]);
+});
+
+test("summaries that are cut off, take too long, or belong to a deleted chat", async () => {
+  const user = await person(100_000);
+  const say = (content, charged = "42", finish_reason = "stop") => ({ status: 200, body: { choices: [{ message: { content }, finish_reason }], jett_receipt: { fields: { charged, tokens: 7 } } } });
+  const big = `${"y".repeat(8000)}, 1.`; // sizes that aren't whole numbers
+  /** A chat that needs a summary for its next question. */
+  const full = async () => {
+    reply = [say(big), say("2")];
+    const q = await ask(db, user, { text: big, model });
+    await run(user, q, { window: 8192 });
+    await run(user, await ask(db, user, { chat: q.chat, text: "second", model }), { window: 1_000_000 });
+    asked.length = 0;
+    return q.chat;
+  };
+  const next = async (chat, replies) => {
+    asked.length = 0;
+    reply = replies;
+    await run(user, await ask(db, user, { chat, text: big, model }), { window: 8192 });
+    return asked.length;
+  };
+  const summaries = async (chat) => (await chatOf(db, user, chat)).messages.filter((m) => m.summary).map((m) => [m.summary, m.summary_charged]);
+
+  // one that hit its limit is asked for again, shorter, and both are paid
+  let chat = await full();
+  assert.equal(await next(chat, [say("half a sent", "9", "length"), say("short", "5"), say("ok")]), 3);
+  assert.deepEqual(asked.slice(0, 2).map((b) => b.messages.at(-1).content.match(/\d+ words/)[0]), ["150 words", "50 words"]);
+  assert.deepEqual(await summaries(chat), [["short", "14"]]);
+
+  // a computer too slow for it isn't asked for one again at the next question
+  chat = await full();
+  const slow = { status: 504, body: { error: "timeout" } };
+  assert.equal(await next(chat, [slow, say("ok")]), 2);
+  for (let i = 0; i < 5; i++) assert.equal(await next(chat, [say("ok")]), 1, `question ${i}`);
+  assert.equal(await next(chat, [say("FACTS"), say("ok")]), 2);
+  assert.equal((await summaries(chat))[0][0], "FACTS");
+
+  // nobody would see the answer
+  chat = await full();
+  const q = await ask(db, user, { chat, text: big, model });
+  const reads = db.query;
+  db.query = async function (sql, args) {
+    if (/SET summary/.test(sql)) await removeChat({ query: reads.bind(db) }, user, chat);
+    return reads.call(db, sql, args);
+  };
+  reply = [say("FACTS"), say("unseen")];
+  await run(user, q, { window: 8192 }).finally(() => { db.query = reads; });
+  assert.equal(asked.length, 1);
 });

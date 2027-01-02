@@ -22,7 +22,7 @@ export type Message = {
   search_fee: string | null;
   /** The answer stopped at its length limit. */
   cut_off: boolean;
-  /** What the model reads in place of the chat up to and including this answer, and what it cost. */
+  /** What the model reads in place of the chat up to and including this answer, and what it cost. "" on a question: no summary could be made for it. */
   summary: string | null;
   summary_charged: string | null;
 };
@@ -35,14 +35,19 @@ export const MAX_CHARS = 4_000_000;
 const MAX_ANSWER_TOKENS = 2048;
 /** What the coordinator keeps free for sources: `ROOM` in ground.rs. */
 const SOURCE_TOKENS = 2000;
-/** Text has at least this many bytes per token, in most languages. The coordinator counts exactly. */
-const BYTES_PER_TOKEN = 3;
 /** In a smaller window, a summary would leave too little room for the newest messages. */
 const SUMMARY_WINDOW = 8192;
-const SUMMARY_TOKENS = 512;
-/** Bytes of the person's own earlier messages to send along with a summary. */
-const OWN_WORDS = 2000;
-const SUM_UP = "Sum up our chat so far in at most 250 words, so that you can go on from the summary alone. Keep every name, number, date and decision, what I want, and what is still open. Write only the summary.";
+const SUMMARY_TOKENS = 768;
+/** Tokens of the person's own earlier messages to send along with a summary: of each message, and in all. */
+const OWN_MESSAGE = 80;
+const OWN_WORDS = 500;
+const SUMMARY_OF = "Sum up our chat so far. This is what I wrote:";
+const sumUp = (words: number) =>
+  `Write a summary of our chat so far, in at most ${words} words. Include every name, number, date and decision, what I want, and what is still open. Write only the summary.`;
+/** How long one computer gets for a summary, besides a second for every 25 tokens, as in chat.rs. */
+const SUMMARY_MS = 150_000;
+/** When that wasn't enough, this many questions are asked without trying again. */
+const SKIP_SUMMARY = 5;
 /** As in ground.rs, which leaves chats without web search alone: small models can repeat themselves up to the limit. */
 const REPEAT_PENALTY = 1.1;
 /** Answers one account can wait for at the same time, over all its chats. */
@@ -70,7 +75,7 @@ export async function chatsOf(db: Pool, user: string): Promise<Chat[]> {
   return r.rows;
 }
 
-/** One chat of this user, or null if it doesn't exist or is someone else's. `from`: only messages from this one on, and those with a summary. */
+/** One chat of this user, or null if it doesn't exist or is someone else's. `from`: only messages from this one on, and the one with the newest summary. */
 export async function chatOf(db: Pool, user: string, id: string, from = "0"): Promise<{ title: string; messages: Message[] } | null> {
   if (!UUID.test(id) || !/^\d{1,18}$/.test(from)) return null;
   const chat = await db.query("SELECT title FROM chats WHERE id = $1 AND user_id = $2", [id, user]);
@@ -79,7 +84,7 @@ export async function chatOf(db: Pool, user: string, id: string, from = "0"): Pr
     `SELECT id, role, content, model, charged, tokens, sources, search_fee, cut_off, summary, summary_charged,
             CASE WHEN lost THEN 'failed' ELSE status END AS status, CASE WHEN lost THEN $2 ELSE error END AS error
      FROM (SELECT *, status = 'pending' AND created_at < now() - $3::interval AS lost
-           FROM chat_messages WHERE chat_id = $1 AND (id >= $4 OR summary IS NOT NULL)) m ORDER BY id`,
+           FROM chat_messages WHERE chat_id = $1 AND (id >= $4 OR id = (SELECT max(id) FROM chat_messages WHERE chat_id = $1 AND summary <> ''))) m ORDER BY id`,
     [id, LOST_TEXT, LOST, from],
   );
   return { title: chat.rows[0].title, messages: r.rows };
@@ -158,40 +163,68 @@ async function save(c: PoolClient, user: string, chat: string | null, text: stri
 
 type Said = { role: string; content: string };
 type Kept = Pick<Message, "role" | "content" | "status"> & { sources?: Source[] | null; summary?: string | null };
-const bytes = (all: { content: string }[]) => all.reduce((n, m) => n + Buffer.byteLength(m.content), 0);
-
-/** The start of a text, at most `n` bytes of it. */
-const start = (s: string, n: number) =>
-  Buffer.byteLength(s) > n ? `${Buffer.from(s).subarray(0, n).toString().replace(/\uFFFD$/, "")}…` : s;
 
 /**
- * The newest summary, as a question and its answer, and the finished messages since. The question repeats
- * what the person wrote, the first message and the newest: small models mostly sum up their own answers.
+ * About how many tokens a character is. Measured with the models' tokenizers, this is mostly 0 to 40% too
+ * many, up to 20% too few for some data. The coordinator counts exactly, and keeps the summary if it cuts.
  */
-function sinceSummary<T extends Kept>(messages: T[]): { summary: Said[]; rest: T[] } {
-  const at = messages.findLastIndex((m) => m.summary);
-  const rest = messages.slice(at + 1).filter((m) => m.status === "done");
-  if (at < 0) return { summary: [], rest };
-  const [first, ...wrote] = messages.slice(0, at).filter((m) => m.role === "user").map((m) => `- ${start(m.content, 300)}`);
-  let free = OWN_WORDS;
-  const newest = wrote.reverse().filter((line) => (free -= Buffer.byteLength(line)) >= 0).reverse();
-  const asked = ["Sum up our chat so far. This is what I wrote:", first, ...newest].join("\n");
-  return { summary: [{ role: "user", content: asked }, { role: "assistant", content: messages[at].summary! }], rest };
+function cost(code: number): number {
+  if (code > 127) return 1.5;
+  if (code === 32 || (code | 32) >= 97 && (code | 32) <= 122) return 0.25; // spaces and letters
+  return 1.05;
+}
+/** About how many tokens messages take. 10: what is around each of them. */
+function size(all: { content: string }[]): number {
+  let n = 0;
+  for (const m of all) {
+    n += 10;
+    for (let i = 0; i < m.content.length; i++) n += cost(m.content.charCodeAt(i));
+  }
+  return n;
+}
+
+/** The start of a text, about `max` tokens of it. */
+function start(s: string, max: number): string {
+  for (let i = 0, n = 0; i < s.length; i++) {
+    n += cost(s.charCodeAt(i));
+    if (n > max) return `${s.slice(0, i).replace(/[\uD800-\uDBFF]$/, "")}…`; // no half characters
+  }
+  return s;
 }
 
 /**
- * What the model gets: the summary, if there is one, and the newest messages, with roles taking turns,
- * which some models insist on.
+ * The question a summary of these messages answers. It repeats what the person wrote, the first message and
+ * the newest: small models mostly sum up their own answers.
+ */
+function summaryOf(messages: Kept[]): Said {
+  const [first, ...wrote] = messages.filter((m) => m.role === "user").map((m) => `- ${start(m.content, OWN_MESSAGE)}`);
+  let free = OWN_WORDS;
+  const newest = wrote.reverse().filter((line) => (free -= size([{ content: line }])) >= 0).reverse();
+  return { role: "user", content: [SUMMARY_OF, first, ...newest].join("\n") };
+}
+
+/** The newest summary, as a question and its answer, and the finished messages since. */
+function sinceSummary<T extends Kept>(messages: T[]): { summary: Said[]; rest: T[] } {
+  const at = messages.findLastIndex((m) => m.summary);
+  const rest = messages.slice(at + 1).filter((m) => m.status === "done");
+  return { summary: at < 0 ? [] : [summaryOf(messages.slice(0, at)), { role: "assistant", content: messages[at].summary! }], rest };
+}
+
+/**
+ * What the model gets, at most about `max` tokens: the summary, if there is one, and the newest messages, with
+ * roles taking turns, which some models insist on. A summary that takes most of a small window is left out:
+ * the newest messages matter more.
  * Without source numbers: the sources aren't sent again, and a model that sees numbers makes links up for them.
  */
-export function history(messages: Kept[], maxBytes: number): Said[] {
-  const { summary, rest } = sinceSummary(messages);
+export function history(messages: Kept[], max: number): Said[] {
+  let { summary, rest } = sinceSummary(messages);
+  if (size(summary) > max / 2) [summary, rest] = [[], messages.filter((m) => m.status === "done")];
   const out: Said[] = [];
-  let size = bytes(summary);
+  let n = size(summary);
   for (const m of rest.reverse()) {
     const content = m.sources ? uncited(m.content, m.sources.length) : m.content;
-    size += Buffer.byteLength(content);
-    if (out.length && size > maxBytes) break;
+    n += size([{ content }]);
+    if (out.length && n > max) break;
     // Its answer failed and something else was asked. Joined, the coordinator would take both for one question.
     if (m.role === "user" && out[0]?.role === "user") out.unshift({ role: "assistant", content: "(no answer)" });
     out.unshift({ role: m.role, content });
@@ -202,28 +235,40 @@ export function history(messages: Kept[], maxBytes: number): Said[] {
 
 /**
  * The answer to summarize up to, or null if the chat fits or there is nothing to summarize. Keeps the last
- * question and answer as they are if there's room for them, and the ones before while they are short.
+ * question and answer as they are if there's room for them next to the summary, and the ones before while
+ * they are short.
  */
-export function summarizeUpTo<T extends Kept>(messages: T[], maxBytes: number): T | null {
+export function summarizeUpTo<T extends Kept>(messages: T[], max: number): T | null {
   const { summary, rest } = sinceSummary(messages);
-  if (bytes(summary) + bytes(rest) <= maxBytes) return null;
+  if (size(summary) + size(rest) <= max) return null;
   let found: T | null = null;
   for (let i = rest.length - 2; i >= 0; i--) {
     if (rest[i].role !== "assistant") continue;
     const kept = rest.slice(i + 1);
     const answers = kept.filter((m) => m.role === "assistant").length;
-    if (found && bytes(kept) > maxBytes * (answers > 1 ? 0.25 : 0.75)) break;
+    const room = max - size([summaryOf(messages.slice(0, messages.indexOf(rest[i])))]) - 1.2 * SUMMARY_TOKENS;
+    if (found && size(kept) > (answers > 1 ? Math.min(room, max / 4) : room)) break;
     found = rest[i];
   }
   return found;
 }
 
-/** The chat up to `last`, and the request to sum it up. Long messages are shortened if it's too much to read. */
-export function summaryRequest<T extends Kept>(messages: T[], last: T, maxBytes: number): Said[] {
+/** The chat up to `last`, for a request to sum it up. If it's too much to read, the longest messages are shortened. */
+export function toSummarize<T extends Kept>(messages: T[], last: T, max: number): Said[] {
   const all = history(messages.slice(0, messages.indexOf(last) + 1), Infinity);
-  const most = bytes(all) > maxBytes ? Math.floor(maxBytes / all.length) : Infinity;
-  return [...all.map((m) => ({ ...m, content: start(m.content, most) })), { role: "user", content: SUM_UP }];
+  const before = isSummary(all) ? 2 : 0; // an earlier summary stays whole
+  const sizes = all.slice(before).map((m) => size([m])).sort((a, b) => a - b);
+  let free = max - size(all.slice(0, before));
+  let most = Infinity;
+  for (const [i, n] of sizes.entries()) {
+    // the short ones leave the others what they don't need
+    if (n > free / (sizes.length - i)) { most = Math.max(free / (sizes.length - i) - 12, 1); break; } // 12: around it, and the dots
+    free -= n;
+  }
+  return all.map((m, i) => (i < before ? m : { ...m, content: start(m.content, most) }));
 }
+
+const isSummary = (messages: Said[]) => messages.length > 2 && messages[0].content.startsWith(SUMMARY_OF);
 
 /** Why the coordinator gave no answer, in words for the person waiting. */
 function problem(status: number, error: string): string {
@@ -237,10 +282,10 @@ function problem(status: number, error: string): string {
   return "Something went wrong. You weren't charged.";
 }
 
-/** POST that waits as long as it takes. `fetch` gives up after 5 minutes, and a long chat can take longer to read. */
-function post(url: string, headers: Record<string, string>, body: string): Promise<{ status: number; body: string }> {
+/** POST that waits as long as it takes, or until `signal`. `fetch` gives up after 5 minutes, and a long chat can take longer to read. */
+function post(url: string, headers: Record<string, string>, body: string, signal?: AbortSignal): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
-    const req = (url.startsWith("https:") ? https : http)(url, { method: "POST", headers }, (res) => {
+    const req = (url.startsWith("https:") ? https : http)(url, { method: "POST", headers, signal }, (res) => {
       let text = "";
       res.setEncoding("utf8").on("data", (part) => (text += part));
       res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text })).on("error", reject);
@@ -261,33 +306,57 @@ export async function answer(
   q: { chat: string; answer: string; model: string; window: number; patience: number; search: boolean },
 ): Promise<void> {
   let done: { content: string; charged: string; tokens: number; sources: Source[] | null; fee: string | null; cut: boolean } | { error: string };
+  let paid = false; // for a summary
   const waiting = setInterval(() => {
     db.query("UPDATE chat_messages SET created_at = now() WHERE id = $1 AND status = 'pending'", [q.answer]).catch(() => {});
   }, STILL_WAITING_MS);
   try {
     const messages = (await chatOf(db, user, q.chat))?.messages ?? [];
     const headers = { "content-type": "application/json", "x-jett-internal": coordinator.token, "x-jett-user": user };
-    const call = async (messages: Said[], max_tokens: number, web_search: boolean) => {
-      const request = JSON.stringify({ model: q.model, max_tokens, repeat_penalty: REPEAT_PENALTY, web_search, messages });
+    const call = async (messages: Said[], more: { max_tokens: number; web_search: boolean; temperature?: number }, ms?: number) => {
+      const request = JSON.stringify({ model: q.model, repeat_penalty: REPEAT_PENALTY, ...more, summed_up: isSummary(messages), messages });
       // ponytail: whoever asks again first gets the next free computer; a queue in the coordinator if many wait
       for (const start = Date.now(); ; await new Promise((next) => setTimeout(next, 1000))) {
-        const r = await post(`${coordinator.url}/v1/chat/completions`, headers, request);
+        const signal = ms ? AbortSignal.timeout(ms) : undefined;
+        const r = await post(`${coordinator.url}/v1/chat/completions`, headers, request, signal).catch((e) => {
+          if (signal?.aborted) return { status: 504, body: '{"error":"timeout"}' };
+          throw e;
+        });
         const body = JSON.parse(r.body);
         if (r.status !== 503 || !/busy/.test(body.error) || Date.now() - start >= q.patience) return { status: r.status, body };
       }
     };
-    // the coordinator does the same with the answer's share of a small window
-    const room = (q.window - Math.min(MAX_ANSWER_TOKENS, q.window / 4) - SOURCE_TOKENS) * BYTES_PER_TOKEN;
-    const upTo = q.window >= SUMMARY_WINDOW ? summarizeUpTo(messages, room) : null;
+    // The coordinator does the same: the answer's share of a small window, and sources if the question leaves room.
+    const space = q.window - Math.min(MAX_ANSWER_TOKENS, q.window / 4);
+    const question = messages.findLast((m) => m.role === "user");
+    const room = space - (q.search && size(question ? [question] : []) + SOURCE_TOKENS <= space ? SOURCE_TOKENS : 0);
+    const tooSlow = messages.findLastIndex((m) => m.summary === "");
+    const skip = tooSlow >= 0 && messages.slice(tooSlow + 1).filter((m) => m.role === "user").length <= SKIP_SUMMARY;
+    const upTo = q.window >= SUMMARY_WINDOW && !skip ? summarizeUpTo(messages, room) : null;
     if (upTo) {
-      const r = await call(summaryRequest(messages, upTo, (q.window - 2 * SUMMARY_TOKENS) * BYTES_PER_TOKEN), SUMMARY_TOKENS, false);
-      const text: string = r.status === 200 ? (r.body.choices?.[0]?.message?.content ?? "").replaceAll("\0", "").trim() : "";
-      if (text) {
-        upTo.summary = text;
-        await db.query("UPDATE chat_messages SET summary = $2, summary_charged = $3 WHERE id = $1", [upTo.id, text, r.body.jett_receipt.fields.charged]);
-      } else console.error(`chat ${q.chat}: no summary, so its oldest messages are left out: ${r.status} ${r.body.error ?? ""}`);
+      const chat = toSummarize(messages, upTo, q.window - 2 * SUMMARY_TOKENS);
+      const ask = async (words: number) => {
+        // Facts, not variety, as in ground.rs: what a summary makes up stays for the rest of the chat.
+        const r = await call([...chat, { role: "user", content: sumUp(words) }], { max_tokens: SUMMARY_TOKENS, web_search: false, temperature: 0.3 }, SUMMARY_MS + Math.ceil(size(chat) / 25) * 1000);
+        const said = r.status === 200 ? r.body.choices?.[0] : null;
+        if (r.status === 200) paid = true;
+        return { ...r, text: String(said?.message?.content ?? "").replaceAll("\0", "").trim(), cut: said?.finish_reason === "length" };
+      };
+      let r = await ask(150);
+      let charged = BigInt(r.body.jett_receipt?.fields.charged ?? 0);
+      if (r.cut) { // some languages take many tokens per word
+        const shorter = await ask(50);
+        charged += BigInt(shorter.body.jett_receipt?.fields.charged ?? 0);
+        if (shorter.text) r = shorter;
+      }
+      if (!r.text) console.error(`chat ${q.chat}: no summary, so its oldest messages are left out: ${r.status} ${r.body.error ?? ""}`);
+      if (r.text) upTo.summary = r.text;
+      const saved = r.text
+        ? await db.query("UPDATE chat_messages SET summary = $2, summary_charged = $3 WHERE id = $1", [upTo.id, r.text, String(charged)])
+        : await db.query("UPDATE chat_messages SET summary = CASE WHEN $2 THEN '' END WHERE id = $1", [question!.id, r.status === 504]);
+      if (!saved.rowCount) return clearInterval(waiting); // the chat was deleted: nobody would see the answer
     }
-    const r = await call(history(messages, room), MAX_ANSWER_TOKENS, q.search);
+    const r = await call(history(messages, room), { max_tokens: MAX_ANSWER_TOKENS, web_search: q.search });
     if (r.status === 200) {
       const { charged, tokens, search_fee } = r.body.jett_receipt.fields;
       const said = r.body.choices?.[0];
@@ -295,7 +364,10 @@ export async function answer(
         content: said?.message?.content ?? "", charged, tokens,
         sources: r.body.jett_sources ?? null, fee: search_fee ?? null, cut: said?.finish_reason === "length",
       };
-    } else done = { error: problem(r.status, String(r.body.error)) };
+    } else {
+      const text = problem(r.status, String(r.body.error));
+      done = { error: paid ? text.replace("You weren't charged.", "Only the summary of this chat was charged.") : text };
+    }
   } catch (e) {
     console.error(`chat ${q.chat}: ${(e as Error).message}`);
     done = { error: "Jett can't be reached right now. Try again in a minute." };

@@ -196,27 +196,27 @@ pub async fn refund_expired(db: &PgPool) -> sqlx::Result<u64> {
     Ok(r.rows_affected())
 }
 
-pub struct JobRow<'a> {
-    pub id: &'a str,
+pub struct JobRow {
+    pub id: String,
     /// (hold id, user) when paid from credit: the hold ends and the user gets `refund` back in the
     /// same transaction.
-    pub held: Option<(&'a str, &'a str)>,
+    pub held: Option<(String, String)>,
     pub refund: u64,
-    pub payer: &'a str,
-    pub x402_tx: Option<&'a str>,
-    pub node_owner: &'a str,
-    pub node_id: &'a str,
-    pub model: &'a str,
+    pub payer: String,
+    pub x402_tx: Option<String>,
+    pub node_owner: String,
+    pub node_id: String,
+    pub model: String,
     pub tokens: u64,
     pub charged: u64,
     pub node_share: u64,
-    pub receipt: &'a str,
+    pub receipt: String,
 }
 
 /// false: its x402 transaction already paid for another call or a top-up, so nothing is recorded.
-pub async fn record_job(db: &PgPool, j: &JobRow<'_>) -> sqlx::Result<bool> {
+pub async fn record_job(db: &PgPool, j: &JobRow) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
-    if let Some((hold, user)) = j.held {
+    if let Some((hold, user)) = &j.held {
         let ended = sqlx::query("DELETE FROM holds WHERE id = $1::uuid")
             .bind(hold)
             .execute(&mut *tx)
@@ -236,18 +236,18 @@ pub async fn record_job(db: &PgPool, j: &JobRow<'_>) -> sqlx::Result<bool> {
          WHERE NOT EXISTS (SELECT 1 FROM topups WHERE tx_hash = $4)
          ON CONFLICT (x402_tx) DO NOTHING",
     )
-    .bind(j.id)
-    .bind(j.held.map(|(_, user)| user))
-    .bind(j.payer)
-    .bind(j.x402_tx)
-    .bind(j.node_owner)
-    .bind(j.model)
+    .bind(&j.id)
+    .bind(j.held.as_ref().map(|(_, user)| user))
+    .bind(&j.payer)
+    .bind(&j.x402_tx)
+    .bind(&j.node_owner)
+    .bind(&j.model)
     .bind(big(j.tokens))
     .bind(big(j.charged))
     .bind(big(j.node_share))
     .bind(big(j.charged - j.node_share))
-    .bind(j.receipt)
-    .bind(j.node_id)
+    .bind(&j.receipt)
+    .bind(&j.node_id)
     .execute(&mut *tx)
     .await?
     .rows_affected()

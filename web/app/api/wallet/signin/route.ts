@@ -1,8 +1,11 @@
 import { cookies } from "next/headers";
+import { fromOurPage } from "@/lib/chats";
 import { db } from "@/lib/db";
 import { checkChallenge, COOKIE, SESSION_SECONDS, sessionCookie } from "@/lib/wallet-session";
 
 export async function POST(req: Request) {
+  // A cross-site form could otherwise sign a visitor into someone else's account.
+  if (!fromOurPage(req.headers)) return Response.json({ error: "sign in on this website" }, { status: 403 });
   const body = await req.json().catch(() => ({}));
   const c = {
     address: String(body.address ?? ""),

@@ -19,7 +19,7 @@ message box turns search off until you turn it back on.
 
 Each answer costs the tokens sent and received, at the model's [price](/docs/reference/models), taken from
 your credit. The cost is shown under the answer. A failed answer costs nothing, and **Try again** asks
-again.
+again. If a summary was made first, that one is charged.
 
 - 50 web searches a day are free. After that, each costs 0.005 USDC, shown next to the answer's cost.
   A search that finds nothing is free.
@@ -43,8 +43,8 @@ Start a new chat for a new subject. It's cheaper, and small models do better wit
 When a chat outgrows its context, the model sums up the older messages and goes on from the summary and the
 newest ones. The chat on your screen stays as it is, and you can open the summary to see what the model still
 knows. Short messages of yours, the first and the newest, are also kept word for word. Small models can still
-miss details, so repeat what matters. If the context is under 8,192 tokens, or the
-summary fails, the oldest messages are left out instead.
+miss details, so repeat what matters. If the context is under 8,192 tokens, or the summary fails, the oldest
+messages are left out instead.
 
 Long texts take time. On an Apple M5 laptop, `spark-x2.5-1.7b` took 60 minutes for a 499,320-token
 prompt. Calls only go to computers that take a call that long. If none is online, Jett says so and

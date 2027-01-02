@@ -1038,8 +1038,13 @@ async fn terms_stay_within_the_facilitators_limits() {
 #[tokio::test]
 async fn x402_calls_stop_at_their_deadline_and_credit_calls_get_every_try() {
     let (fu, fac) = start_fac().await;
-    // (paid with credit, how long each try lasts)
-    for (credit, tries) in [(false, vec![120, 60]), (true, vec![120, 120, 120])] {
+    // (paid with credit, tokens in the prompt, how long each try lasts). A longer prompt must leave the
+    // second node some of the 180 seconds.
+    for (credit, tokens, tries) in [
+        (false, 0, vec![120, 60]),
+        (false, 1500, vec![150, 30]),
+        (true, 0, vec![120, 120, 120]),
+    ] {
         let e = Arc::new(start(&fu, 120_000).await);
         sql(&e, "UPDATE accounts SET balance = 10000").await;
         let mut nodes = vec![];
@@ -1051,7 +1056,14 @@ async fn x402_calls_stop_at_their_deadline_and_credit_calls_get_every_try() {
         let call = tokio::spawn(async move {
             match credit {
                 true => credit_call(&e2, KEY, &chat_body()).await,
-                false => pay(&e2, "deadline").await,
+                false => {
+                    let pr = payment_required(&e2).await;
+                    let mut body = chat_body();
+                    body["messages"][0]["content"] = json!("x".repeat(tokens));
+                    let r = e2.http.post(url(&e2)).json(&body);
+                    let r = r.header("payment-signature", signature(&pr, "deadline", None));
+                    r.send().await.unwrap()
+                }
             }
         });
         for (i, secs) in tries.iter().enumerate() {
@@ -1334,6 +1346,31 @@ async fn node_is_credited_even_if_the_caller_hangs_up_during_settlement() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("earnings were lost");
+}
+
+#[tokio::test]
+async fn earnings_are_saved_once_the_database_is_back() {
+    let (fu, _) = start_fac().await;
+    let e = start(&fu, 3000).await;
+    fake_node(&e, "m", reply("hello")).await;
+    sql(&e, "ALTER TABLE jobs RENAME TO gone").await;
+    let r = pay(&e, "outage").await;
+    assert_eq!(r.status(), 200, "the caller paid, so they get the answer");
+    let v: Value = r.json().await.unwrap();
+    let share = v["jett_receipt"]["fields"]["charged"].as_str().unwrap();
+    let share = share.parse::<i64>().unwrap() * 80 / 100;
+    tokio::time::sleep(Duration::from_millis(1500)).await; // the first try fails too
+    sql(&e, "ALTER TABLE gone RENAME TO jobs").await;
+    let saved = "SELECT count(*) FROM jobs WHERE x402_tx = 'abc123'";
+    for _ in 0..100 {
+        if count(&e, saved).await == 1 {
+            let owed = "SELECT owed FROM contributor_totals WHERE user_id = 'owner'";
+            assert_eq!(count(&e, owed).await, share);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("earnings were lost");
 }
@@ -1871,6 +1908,38 @@ async fn a_long_chat_from_the_web_app_is_cut_to_what_the_nodes_online_take() {
         assert_eq!(r.status(), 503);
         assert!(r.text().await.unwrap().contains("too long for the nodes"));
     }
+}
+
+#[tokio::test]
+async fn a_summary_stays_and_sources_make_room_for_the_chat() {
+    let (fu, _) = start_fac().await;
+    let mut big = model("m", 1000);
+    big["context"] = json!(100_000);
+    let e = start_with(parse_catalog(json!([big])).unwrap(), &fu, 2000).await;
+    fake_node(&e, "m", Mode::Echo).await; // takes 4096, so 3072 next to the answer
+    sql(&e, "UPDATE accounts SET balance = 1000000").await;
+    // one token per byte
+    let say = |role: &str, n: usize| json!({"role": role, "content": "x".repeat(n)});
+    let (u, a) = (|n| say("user", n), |n| say("assistant", n));
+    let ask = |messages: &Value, search: bool, summed_up: bool| {
+        let body = json!({"model": "m", "max_tokens": 2048, "web_search": search, "summed_up": summed_up, "messages": messages});
+        let r = e.http.post(url(&e)).header("x-jett-internal", INTERNAL);
+        r.header("x-jett-user", "buyer").json(&body).send()
+    };
+    let chat = json!([u(300), a(300), u(900), a(900), u(900)]);
+    let (_, seen) = answered(ask(&chat, false, true).await.unwrap()).await;
+    assert_eq!(seen["messages"], json!([chat[0], chat[1], chat[4]])); // what it covers is gone for good
+    assert!(seen["summed_up"].is_null());
+    let (_, seen) = answered(ask(&chat, false, false).await.unwrap()).await;
+    assert_eq!(seen["messages"], json!([chat[2], chat[3], chat[4]]));
+    // it goes if the question leaves it no room
+    let long = json!([u(300), a(300), u(2800)]);
+    let (_, seen) = answered(ask(&long, false, true).await.unwrap()).await;
+    assert_eq!(seen["messages"], json!([long[2]]));
+    // sources wouldn't fit next to this question, so the chat gets their 2000 tokens
+    let chat = json!([u(300), a(300), u(1300)]);
+    let (_, seen) = answered(ask(&chat, true, false).await.unwrap()).await;
+    assert_eq!(seen["messages"], chat);
 }
 
 // ---- several models ----

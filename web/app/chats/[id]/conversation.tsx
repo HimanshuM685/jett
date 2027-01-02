@@ -66,9 +66,10 @@ export function Conversation({ chat, start, models, code, canSearch, low }: {
   const last = messages.at(-1);
   const waiting = last?.status === "pending";
   const from = last?.id ?? "0";
-  // Every message sends the chat again, so a long one costs more each time.
-  const tokens = Number(messages.findLast((m) => m.tokens !== null)?.tokens ?? 0);
   const model = models.find((m) => m.id === last?.model);
+  // Every message sends the chat again, so a long one costs more each time. But never more than the window:
+  // the last answer may be from a model, or a time, with a larger one.
+  const tokens = Math.min(Number(messages.findLast((m) => m.tokens !== null)?.tokens ?? 0), model ? chatWindow(model) : Infinity);
   const long = (messages.findLast((m) => m.role === "user")?.content.length ?? 0) > LONG;
   const next = model && tokens > 0 ? units(Math.ceil((tokens * Number(model.pricing.per_1k_tokens)) / 1000)) : null;
 

@@ -1,8 +1,10 @@
 import { config } from "@/lib/config";
+import { fromOurPage } from "@/lib/chats";
 import { currentUser } from "@/lib/session";
 
 // Forwards an x402 top-up for the signed-in user to the coordinator, which holds the payment logic.
 export async function POST(req: Request) {
+  if (!fromOurPage(req.headers)) return Response.json({ error: "top up on this website, or use /v1/credits/topup" }, { status: 403 });
   const user = await currentUser();
   if (!user) return Response.json({ error: "sign in first" }, { status: 401 });
   const headers = new Headers({

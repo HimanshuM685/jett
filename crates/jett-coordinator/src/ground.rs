@@ -57,6 +57,13 @@ pub struct Plan {
     pub query: Option<String>,
 }
 
+/// Whether a chat from the web app starts with a question and answer that sum up what came before
+/// (`sinceSummary` in web/lib/chats.ts), and a question of the person's own follows.
+pub fn summed_up(body: &serde_json::Map<String, Value>) -> bool {
+    let messages = body.get("messages").and_then(Value::as_array);
+    body.get("summed_up") == Some(&Value::Bool(true)) && messages.is_some_and(|m| m.len() > 2)
+}
+
 /// None: leave the request exactly as it was sent. By default that is so for callers who give the
 /// model their own instructions or tools, because ours could break what they built.
 pub fn plan(body: &serde_json::Map<String, Value>) -> Option<Plan> {
@@ -68,13 +75,17 @@ pub fn plan(body: &serde_json::Map<String, Value>) -> Option<Plan> {
     }
     let last = messages.last().filter(|m| m["role"] == "user")?;
     let question = text_of(last);
+    let summed_up = summed_up(body);
+    // The question for the summary is ours: nothing to search for, and its length says nothing.
     let asked: Vec<String> = messages
         .iter()
+        .skip(if summed_up { 2 } else { 0 })
         .filter(|m| m["role"] == "user")
         .map(text_of)
         .collect();
     let before = asked.iter().rev().nth(1).map(String::as_str).unwrap_or("");
-    let full = match follows_up(&question) && !before.is_empty() {
+    let follows = follows_up(&question);
+    let full = match follows && !before.is_empty() {
         true => format!("{} {question}", clip(before, BEFORE)),
         false => question.clone(),
     };
@@ -90,7 +101,9 @@ pub fn plan(body: &serde_json::Map<String, Value>) -> Option<Plan> {
         return Some(Plan { facts, query: None });
     }
     let (facts, enough) = own_facts(&full);
-    let search = !enough && !long && wants_facts(&question);
+    // "What does it say about that?" right after a summary is about something the web doesn't know.
+    let about_summary = summed_up && follows && before.is_empty();
+    let search = !enough && !long && !about_summary && wants_facts(&question);
     let query = search.then(|| full.split_whitespace().collect::<Vec<_>>().join(" "));
     Some(Plan { facts, query })
 }
@@ -740,6 +753,39 @@ mod tests {
         assert_eq!((p.facts.len(), p.query), (1, None));
         let p = chat(first, "write a post about Jett");
         assert_eq!((p.facts.len(), p.query), (1, None));
+    }
+
+    #[test]
+    fn a_summary_is_not_searched_for() {
+        let chat = |summed_up: bool, last: &[&str]| {
+            let mut m = vec![
+                json!({"role": "user", "content": "Sum up our chat. ".repeat(150)}), // over LONG_MESSAGE
+                json!({"role": "assistant", "content": "We spoke about a contract."}),
+            ];
+            let roles = ["user", "assistant"].into_iter().cycle();
+            m.extend(
+                last.iter()
+                    .zip(roles)
+                    .map(|(t, r)| json!({"role": r, "content": t})),
+            );
+            planned(json!({"summed_up": summed_up, "messages": m}))
+                .unwrap()
+                .query
+        };
+        let new = "Who won the 2026 World Cup?";
+        assert_eq!(chat(true, &[new]).as_deref(), Some(new));
+        assert_eq!(chat(false, &[new]), None);
+        // it's about what was summed up, which the web doesn't know
+        let follow_up = "what does it say about notice periods?";
+        assert_eq!(chat(true, &[follow_up]), None);
+        let after = chat(
+            true,
+            &["Who is Ada Lovelace?", "A writer.", "where did she live?"],
+        );
+        assert_eq!(
+            after.as_deref(),
+            Some("Who is Ada Lovelace? where did she live?")
+        );
     }
 
     #[test]
